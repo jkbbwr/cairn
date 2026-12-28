@@ -63,102 +63,125 @@ use crate::{
     bump_ud, submit_checked,
 };
 
-/// Auditable least-privilege capability policy applied by `init` when spawning programs.
+/// Default capability profile for unsealed / ad-hoc user binaries that carry no declared
+/// `caps` metadata tag (no `SYS_INSPECT`, no `PROC_SPAWN`).
+pub(crate) const DEFAULT_USER_PROC_CAPS: ProcCaps = ProcCaps::DEFAULT_USER;
+
+/// Declarative launch & capability policy resolved from `cairn-store` object tags (stamped
+/// from `[package.metadata.cairn]` by `cairn-store-seed` or from `.stone` manifests by
+/// `stone install`) or Stage-1 `initrd.tar` `caps.conf`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProgramPolicy {
+    pub(crate) tier: TrustTier,
+    pub(crate) caps: ProcCaps,
+    pub(crate) direct_pty: bool,
+}
+
+/// Parses a comma-separated capability list (e.g. `"fs,store:r,net"` or `"stdio,fs,store"`).
+pub(crate) fn parse_caps_spec(spec: &str) -> ProcCaps {
+    let mut caps = ProcCaps::NONE;
+    for raw in spec.split(',') {
+        match raw.trim() {
+            "" | "none" | "stdio" | "gui" | "audio" => {}
+            "fs" | "fs:rw" => caps = caps | ProcCaps::FS_READ | ProcCaps::FS_WRITE,
+            "fs:r" | "fs_read" => caps = caps | ProcCaps::FS_READ,
+            "fs:w" | "fs_write" => caps = caps | ProcCaps::FS_WRITE,
+            "store" | "store:rw" => caps = caps | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
+            "store:r" | "store_read" => caps = caps | ProcCaps::STORE_READ,
+            "store:w" | "store_write" => caps = caps | ProcCaps::STORE_WRITE,
+            "net" => caps = caps | ProcCaps::NET,
+            "proc" | "proc_spawn" => caps = caps | ProcCaps::PROC_SPAWN,
+            "sys" | "sys_inspect" => caps = caps | ProcCaps::SYS_INSPECT,
+            _ => {}
+        }
+    }
+    caps
+}
+
+/// Evaluates declarative metadata tags into an attenuated [`ProgramPolicy`].
 ///
-/// Every program receives only the exact [`ProcCaps`] required for its role — eliminating
-/// ambient filesystem, object-store, network, and domain-inspection authority.
-pub(crate) fn proc_caps_for_program(stem: &str, tier: TrustTier, args: &[&str]) -> ProcCaps {
-    let mut caps = match stem {
-        // System inspection tools: zero net, zero FS write, zero store write.
-        "dmesg" | "lspci" | "top" => ProcCaps::SYS_INSPECT,
-        // Live SPSC ring tracer: minimal inspection caps; live tapping requires an explicit TAP endpoint.
-        "trace" => ProcCaps::SYS_INSPECT,
-        // Native Git client: filesystem rw + network (zero store, zero spawning).
-        "git" => ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::NET,
-        // L0 native ports (SQLite 3, QuickJS-ng, TinyCC): storage rw only (zero net, zero spawning).
-        "sqlite3" | "qjs" | "tcc" => {
-            ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE
-        }
-        // Interactive text editor: storage only, zero net, zero child spawning.
-        "edit" => {
-            ProcCaps::FS_READ | ProcCaps::FS_WRITE | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE
-        }
-        // Benchmark harness: read-only storage + network, zero writes, zero spawning.
-        "bench" => ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::NET,
-        // HTTP server: strictly read-only unless `--allow-upload` is explicitly passed.
-        "httpd" => {
-            let mut c = ProcCaps::NET | ProcCaps::FS_READ | ProcCaps::STORE_READ;
-            if args.contains(&"--allow-upload") {
-                c = c | ProcCaps::FS_WRITE | ProcCaps::STORE_WRITE;
-            }
-            c
-        }
-        // SSH server: network + store rw + read-only FS + child spawning (zero FS write).
-        "sshd" => {
-            ProcCaps::NET
-                | ProcCaps::STORE_READ
-                | ProcCaps::STORE_WRITE
-                | ProcCaps::FS_READ
-                | ProcCaps::PROC_SPAWN
-        }
-        // Package manager: network + FS rw (SDK/src unpack) + store rw + child spawning (tcc -src builds).
-        "stone" => {
-            ProcCaps::NET
-                | ProcCaps::FS_READ
-                | ProcCaps::FS_WRITE
-                | ProcCaps::STORE_READ
-                | ProcCaps::STORE_WRITE
-                | ProcCaps::PROC_SPAWN
-        }
-        // Pure-C L0 DOOM: read WAD from store/fs and persist CoW savegames in cairn-store.
-        "doom" => ProcCaps::FS_READ | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
-        // SSH client: network + store rw for known_hosts/keys (zero FS write, zero spawning).
-        "ssh" => ProcCaps::NET | ProcCaps::STORE_READ | ProcCaps::STORE_WRITE,
-        // HTTP/HTTPS client: network only unless `-o`/`--output` writes a file/object.
-        "curl" => {
-            let mut c = ProcCaps::NET;
-            if args.contains(&"-o") || args.contains(&"--output") {
-                c = c | ProcCaps::FS_WRITE | ProcCaps::STORE_WRITE;
-            }
-            c
-        }
-        // Raw TCP/UDP & DNS diagnostic tools: network only, zero storage/spawning.
-        "nc" | "dig" => ProcCaps::NET,
-        // Archive tool: filesystem read/write only, zero network/spawning.
-        "tar" => ProcCaps::FS_READ | ProcCaps::FS_WRITE,
-        // Binary inspector: read-only filesystem & object store, zero writes/network/spawning.
-        "hexdump" => ProcCaps::FS_READ | ProcCaps::STORE_READ,
-        // Terminal & shell: storage + child spawning (zero direct proc-net).
-        "term" | "sh" => {
-            ProcCaps::FS_READ
-                | ProcCaps::FS_WRITE
-                | ProcCaps::STORE_READ
-                | ProcCaps::STORE_WRITE
-                | ProcCaps::PROC_SPAWN
-        }
-        // L0 Cairn-Native MicroPython (`import cairn`): full user capabilities (store, fs, net, proc).
-        "python" => {
-            ProcCaps::FS_READ
-                | ProcCaps::FS_WRITE
-                | ProcCaps::STORE_READ
-                | ProcCaps::STORE_WRITE
-                | ProcCaps::NET
-                | ProcCaps::PROC_SPAWN
-        }
-        // `linux-emu` and custom user binaries from `cairn-store`/`/ext4`:
-        _ => {
-            ProcCaps::FS_READ
-                | ProcCaps::FS_WRITE
-                | ProcCaps::STORE_READ
-                | ProcCaps::STORE_WRITE
-                | ProcCaps::NET
-        }
+/// Only sealed `owner=sys` objects (or trusted Stage-1 `initrd.tar` `caps.conf` entries)
+/// may request `TrustTier::System`, `SYS_INSPECT`, or a direct `pty-svc` channel; only
+/// `owner=sys` or signed `owner=stone` packages may request `PROC_SPAWN`.
+pub(crate) fn eval_program_policy(
+    tags: &[(String, String)],
+    trusted_sys: bool,
+    trusted_pkg: bool,
+    args: &[&str],
+) -> ProgramPolicy {
+    let tier = if trusted_sys
+        && tags
+            .iter()
+            .any(|(k, v)| (k == "tier" || k == "launch_tier") && v == "system")
+    {
+        TrustTier::System
+    } else {
+        TrustTier::User
     };
-    // Defense in depth: never grant `SYS_INSPECT` to a non-System domain.
+
+    let mut caps = match tags.iter().rev().find(|(k, _)| k == "caps") {
+        Some((_, spec)) => parse_caps_spec(spec),
+        None => DEFAULT_USER_PROC_CAPS,
+    };
+
+    for (k, v) in tags {
+        if k == "caps_if_flag"
+            && let Some((flags_part, extra_caps)) = v.split_once(':')
+            && flags_part
+                .split(',')
+                .any(|flag| !flag.is_empty() && args.contains(&flag.trim()))
+        {
+            caps = caps | parse_caps_spec(extra_caps);
+        }
+    }
+
+    // Defense in depth: never grant `SYS_INSPECT` to a non-System domain, and never grant
+    // `PROC_SPAWN` to unverified user-uploaded objects.
     if tier != TrustTier::System {
         caps = caps.without(ProcCaps::SYS_INSPECT);
     }
-    caps
+    if !(trusted_sys || trusted_pkg) {
+        caps = caps.without(ProcCaps::PROC_SPAWN);
+    }
+
+    let direct_pty = trusted_sys && tags.iter().any(|(k, v)| k == "pty" && v == "direct");
+
+    ProgramPolicy {
+        tier,
+        caps,
+        direct_pty,
+    }
+}
+
+/// Looks up a binary's declarative tags from Stage-1 `initrd.tar`'s auto-generated `caps.conf`.
+pub(crate) fn lookup_archive_policy_tags(
+    archive: cairn_std::TarArchive<'_>,
+    stem: &str,
+) -> Vec<(String, String)> {
+    let Some(bytes) = archive.find("caps.conf") else {
+        return Vec::new();
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        if fields.next() != Some(stem) {
+            continue;
+        }
+        let mut tags = Vec::new();
+        for kv in fields {
+            if let Some((k, v)) = kv.split_once('=') {
+                tags.push((String::from(k), String::from(v)));
+            }
+        }
+        return tags;
+    }
+    Vec::new()
 }
 
 /// Active asynchronous background `&` program managed over a dedicated `cairn.proc.v1` SPSC ring.
@@ -345,6 +368,52 @@ impl InitShellHost {
             active_pty_io: None,
             ring_va_pool: cairn_rt::RingVaPool::new(),
         }
+    }
+
+    /// Resolves declarative launch/capability metadata tags for `stem` from `cairn-store`
+    /// (`kind=bin, name=<stem>`), falling back to Stage-1 `initrd.tar`'s auto-generated
+    /// `caps.conf`. Returns `(tags, trusted_sys, trusted_pkg)`.
+    pub(crate) fn resolve_program_tags(&mut self, stem: &str) -> (Vec<(String, String)>, bool, bool) {
+        let store_match = self
+            .store_query_impl(&[("kind", "bin"), ("name", stem)])
+            .ok()
+            .and_then(|objs| {
+                let has_owner = |o: &cairn_sh::ShellStoreObj, want: &str| {
+                    o.tags.iter().any(|(k, v)| k == "owner" && v == want)
+                };
+                if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "sys")) {
+                    Some((o.tags.clone(), true, false))
+                } else if let Some(o) = objs.iter().find(|o| has_owner(o, "stone")) {
+                    Some((o.tags.clone(), false, true))
+                } else {
+                    objs.first().map(|o| (o.tags.clone(), false, false))
+                }
+            });
+
+        if let Some((tags, t_sys, t_pkg)) = store_match {
+            let has_policy_tag = tags.iter().any(|(k, _)| {
+                matches!(
+                    k.as_str(),
+                    "caps" | "tier" | "launch_tier" | "audio" | "pty" | "ui"
+                )
+            });
+            if has_policy_tag || self.find_archive_elf(stem).is_none() {
+                return (tags, t_sys, t_pkg);
+            }
+        }
+
+        let arch_tags = lookup_archive_policy_tags(self.archive, stem);
+        if !arch_tags.is_empty() {
+            return (arch_tags, true, false);
+        }
+        (Vec::new(), false, false)
+    }
+
+    /// Evaluates the full declarative [`ProgramPolicy`] (trust tier, `ProcCaps`, direct PTY)
+    /// for `stem` with `args` from store tags or Stage-1 `initrd.tar` `caps.conf`.
+    pub(crate) fn resolve_program_policy(&mut self, stem: &str, args: &[&str]) -> ProgramPolicy {
+        let (tags, trusted_sys, trusted_pkg) = self.resolve_program_tags(stem);
+        eval_program_policy(&tags, trusted_sys, trusted_pkg, args)
     }
 
     /// Allocates a free direct client slot (`0..MAX_PTY_CLIENTS`) on `pty-svc`, creates an
@@ -641,11 +710,9 @@ impl InitShellHost {
             return Ok(Some(126));
         }
 
-        let tier = match stem {
-            "dmesg" | "lspci" | "top" => TrustTier::System,
-            _ => TrustTier::User,
-        };
-        let caps = proc_caps_for_program(stem, tier, args);
+        let policy = self.resolve_program_policy(stem, args);
+        let tier = policy.tier;
+        let caps = policy.caps;
 
         let mut typed_props: Vec<LaunchProp<'_>> = raw_props
             .iter()
@@ -663,11 +730,11 @@ impl InitShellHost {
             })
             .collect();
 
-        // Provision a direct `pty-svc` capability channel for `sshd` so SSH sessions run on
-        // real capability-isolated PTYs (`cairn.pty.v1`).
+        // Provision a direct `pty-svc` capability channel for programs declaring `pty=direct`
+        // (e.g. `sshd`) so sessions run on capability-isolated PTYs (`cairn.pty.v1`).
         let mut pty_slot_owned: Option<(usize, CapId, u64)> = None;
         let mut escrow_reqs: Vec<crate::proc_host::EscrowGrantReq> = Vec::new();
-        if stem == "sshd"
+        if policy.direct_pty
             && let Some((pslot, pep, pgen)) = self.attach_pty_client_slot()
         {
             let pty_seq = self.alloc_ud();
@@ -817,11 +884,9 @@ impl InitShellHost {
         };
 
         let stem = name.strip_suffix(".elf").unwrap_or(name);
-        let tier = match stem {
-            "dmesg" | "lspci" | "top" => TrustTier::System,
-            _ => TrustTier::User,
-        };
-        let caps = proc_caps_for_program(stem, tier, args);
+        let policy = self.resolve_program_policy(stem, args);
+        let tier = policy.tier;
+        let caps = policy.caps;
         let caps_summary = caps.format_summary();
 
         let mut typed_props: Vec<LaunchProp<'_>> = raw_props
@@ -845,9 +910,9 @@ impl InitShellHost {
             value: LaunchPropValue::Str(caps_summary.as_str()),
         });
 
-        // Provision a direct `pty-svc` channel when launching `sshd &` in the background.
+        // Provision a direct `pty-svc` channel for background programs declaring `pty=direct`.
         let mut pty_client_slot: Option<(usize, CapId, u64)> = None;
-        if stem == "sshd"
+        if policy.direct_pty
             && let Some((pslot, pep, pgen)) = self.attach_pty_client_slot()
         {
             let pty_seq = self.alloc_ud();

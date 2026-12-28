@@ -436,10 +436,10 @@ cairn_build_and_seed_stage2() {
 
     if [[ "$force_format" == "1" ]]; then
         echo "[$tag] Formatting & seeding Stage-2 CairnStore ($store_img, ${store_mb} MiB)..."
-        "$seed_bin" pack "$store_img" --size-mb "$store_mb" --format "$stage2_stage"
+        "$seed_bin" pack "$store_img" --size-mb "$store_mb" --workspace "$ROOT_DIR" --format "$stage2_stage"
     else
         echo "[$tag] Reseeding Stage-2 binaries into $store_img..."
-        "$seed_bin" pack "$store_img" --size-mb "$store_mb" "$stage2_stage"
+        "$seed_bin" pack "$store_img" --size-mb "$store_mb" --workspace "$ROOT_DIR" "$stage2_stage"
     fi
     "$seed_bin" put "$store_img" --size-mb "$store_mb" \
         --name net.conf --kind config --space system --tag role=network --tag schema=cairn.net.v1 \
@@ -449,17 +449,6 @@ cairn_build_and_seed_stage2() {
             --name cairn-boot-jingle --kind audio --space system --tag format=wav --tag role=boot-jingle \
             "$ROOT_DIR/assets/audio/cairn-boot-jingle.wav"
     fi
-    # Tag GUI binaries with live Start Menu & launch capability metadata in cairn-store.
-    "$seed_bin" tag "$store_img" term \
-        ui=gui "label=Terminal" "desc=Interactive Cairn shell" "icon=>_"
-    "$seed_bin" tag "$store_img" mixer \
-        ui=gui "label=Volume Mixer" "desc=Master & stream volume" "icon=EQ" audio=mixer gui_args=--gui
-    "$seed_bin" tag "$store_img" tracker \
-        ui=gui "label=MIDI Tracker" "desc=4-ch synth & sequencer" "icon=♪" audio=play gui_args=--gui
-    "$seed_bin" tag "$store_img" clock \
-        ui=gui "label=Clock" "desc=Analog clock & stopwatch" "icon=◷" gui_args=--gui
-    "$seed_bin" tag "$store_img" top \
-        ui=gui "label=System Monitor" "desc=Live CPU, RAM & domains" "icon=▤" tier=system gui_args=--gui
 }
 
 # cairn_seed_store_cli <arch> [--format]
@@ -566,6 +555,8 @@ cairn_stage_esp() {
 
     cp "$ROOT_DIR/userspace/boot.tree" "$initrd_stage/boot.tree"
     cp "$ROOT_DIR/userspace/net.conf" "$initrd_stage/net.conf"
+    cairn_ensure_store_seed_bin
+    "$SEED_BIN" emit-caps --workspace "$ROOT_DIR" "$initrd_stage/caps.conf" >/dev/null
     for b in "${stage1_bins[@]}"; do
         cp "$bin_dir/$b" "$initrd_stage/$b"
     done

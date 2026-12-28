@@ -18,3 +18,12 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "fs:r,store"
+ui = "gui"
+label = "MIDI Tracker"
+desc = "4-ch synth & sequencer"
+icon = "♪"
+audio = "play"
+gui_args = "--gui"

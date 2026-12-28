@@ -1,0 +1,2 @@
+name = "python"
+caps = "fs,store,net,proc"

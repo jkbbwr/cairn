@@ -16,3 +16,7 @@ httparse = { version = "1.10", default-features = false }
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "net,fs:r,store:r"
+caps_if_flag = "--allow-upload:fs:w,store:w"

@@ -15,3 +15,6 @@ cairn-net.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "fs,net"

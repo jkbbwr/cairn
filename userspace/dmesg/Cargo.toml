@@ -13,3 +13,7 @@ cairn.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+tier = "system"
+caps = "sys"

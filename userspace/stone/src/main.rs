@@ -1690,20 +1690,20 @@ fn install_verified_bundle(
 
         let bin_existed = find_store_obj(bin_obj)?.is_some();
         store::put(bin_obj, primary_bin.data)?;
-        set_tags(
-            bin_obj,
-            &[
-                ("owner", "stone"),
-                ("kind", "bin"),
-                ("pkg", &bundle.manifest.name),
-                ("version", &bundle.manifest.version),
-                ("layer", bundle.layer_str()),
-                ("blob", actual_blob.as_str()),
-                ("sha256", &bin_digest_hex),
-                ("signed_by", pubkey_hex),
-            ],
-            bin_existed,
-        )?;
+        let mut bin_tags: Vec<(&str, &str)> = vec![
+            ("owner", "stone"),
+            ("kind", "bin"),
+            ("pkg", &bundle.manifest.name),
+            ("version", &bundle.manifest.version),
+            ("layer", bundle.layer_str()),
+            ("blob", actual_blob.as_str()),
+            ("sha256", &bin_digest_hex),
+            ("signed_by", pubkey_hex),
+        ];
+        if !bundle.manifest.caps.is_empty() {
+            bin_tags.push(("caps", bundle.manifest.caps.as_str()));
+        }
+        set_tags(bin_obj, &bin_tags, bin_existed)?;
         apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
 
         let mut asset_names: Vec<&str> = Vec::new();
@@ -1775,20 +1775,20 @@ fn install_verified_bundle(
 
     let bin_existed = find_store_obj(bin_obj)?.is_some();
     store::put(bin_obj, bundle.payload)?;
-    set_tags(
-        bin_obj,
-        &[
-            ("owner", "stone"),
-            ("kind", "bin"),
-            ("pkg", &bundle.manifest.name),
-            ("version", &bundle.manifest.version),
-            ("layer", bundle.layer_str()),
-            ("blob", actual_blob.as_str()),
-            ("sha256", digest_hex),
-            ("signed_by", pubkey_hex),
-        ],
-        bin_existed,
-    )?;
+    let mut bin_tags: Vec<(&str, &str)> = vec![
+        ("owner", "stone"),
+        ("kind", "bin"),
+        ("pkg", &bundle.manifest.name),
+        ("version", &bundle.manifest.version),
+        ("layer", bundle.layer_str()),
+        ("blob", actual_blob.as_str()),
+        ("sha256", digest_hex),
+        ("signed_by", pubkey_hex),
+    ];
+    if !bundle.manifest.caps.is_empty() {
+        bin_tags.push(("caps", bundle.manifest.caps.as_str()));
+    }
+    set_tags(bin_obj, &bin_tags, bin_existed)?;
     apply_custom_tags(bin_obj, &bundle.manifest.tags)?;
 
     let meta_existed = find_store_obj(meta_obj)?.is_some();

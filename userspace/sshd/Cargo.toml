@@ -14,3 +14,7 @@ cairn-ssh.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "net,store,fs:r,proc"
+pty = "direct"

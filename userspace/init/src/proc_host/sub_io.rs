@@ -12,7 +12,7 @@ use cairn_test::{CapId, SystemRing, TrustTier, boot_module_id, errno, sqe_boot_m
 
 use super::io_trait::{ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap};
 use super::runner::run_proc_program_on_channel;
-use crate::sh_host::proc_caps_for_program;
+use crate::sh_host::{eval_program_policy, lookup_archive_policy_tags};
 use crate::{INITRD_VA, MAX_BOOT_MODULES, bump_ud};
 
 /// Dedicated secondary ring VA for single-level nested `PROC_SPAWN`
@@ -423,39 +423,48 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
     }
     let _guard = SubExecGuard;
 
+    let stem = name.strip_suffix(".elf").unwrap_or(name);
     let owned_elf: Vec<u8>;
-    let elf_slice: &[u8] = if let Some(bytes) =
-        cached_initrd_archive(sys, next_ud).and_then(|arch| find_initrd_elf(arch, name))
-    {
-        bytes
-    } else {
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
-        if stem.is_empty() {
-            return Err(errno::ERR_INVAL);
-        }
-        let scoped_filter = format!("kind=bin name={stem}");
-        let has_owner = |o: &ProcStoreObj, want: &str| {
-            o.tags.iter().any(|(k, v)| k == "owner" && v == want)
-        };
-        let scoped_match = io
-            .store_query(sys, next_ud, Some(&scoped_filter))
-            .ok()
-            .and_then(|objs| {
-                objs.iter()
-                    .find(|o| o.sealed && has_owner(o, "sys"))
-                    .or_else(|| objs.iter().find(|o| o.sealed && has_owner(o, "stone")))
-                    .or_else(|| objs.first())
-                    .map(|o| o.name.clone())
-            })
-            .and_then(|obj_name| io.store_get(sys, next_ud, &obj_name).ok())
-            .filter(|b| b.starts_with(b"\x7fELF"));
-        if let Some(b) = scoped_match {
-            owned_elf = b;
+    let (elf_slice, meta_tags, trusted_sys, trusted_pkg): (&[u8], Vec<(String, String)>, bool, bool) =
+        if let Some(arch) = cached_initrd_archive(sys, next_ud)
+            && let Some(bytes) = find_initrd_elf(arch, name)
+        {
+            let tags = lookup_archive_policy_tags(arch, stem);
+            (bytes, tags, true, false)
         } else {
-            return Err(errno::ERR_INVAL);
-        }
-        &owned_elf
-    };
+            if stem.is_empty() {
+                return Err(errno::ERR_INVAL);
+            }
+            let scoped_filter = format!("kind=bin name={stem}");
+            let has_owner = |o: &ProcStoreObj, want: &str| {
+                o.tags.iter().any(|(k, v)| k == "owner" && v == want)
+            };
+            let matched = io
+                .store_query(sys, next_ud, Some(&scoped_filter))
+                .ok()
+                .and_then(|objs| {
+                    if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "sys")) {
+                        Some((o.name.clone(), o.tags.clone(), true, false))
+                    } else if let Some(o) = objs.iter().find(|o| has_owner(o, "stone")) {
+                        Some((o.name.clone(), o.tags.clone(), false, true))
+                    } else {
+                        objs.first()
+                            .map(|o| (o.name.clone(), o.tags.clone(), false, false))
+                    }
+                });
+            let Some((obj_name, tags, t_sys, t_pkg)) = matched else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(b) = io
+                .store_get(sys, next_ud, &obj_name)
+                .ok()
+                .filter(|b| b.starts_with(b"\x7fELF"))
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            owned_elf = b;
+            (&owned_elf, tags, t_sys, t_pkg)
+        };
 
     // Detect static non-PIE foreign Linux ELFs (ET_EXEC, e.g. `hello-linux`) before attempting
     // native Cairn PIE execution so the user gets an immediate actionable Layer-2 hint instead
@@ -478,8 +487,8 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
 
     // Attenuate nested child capabilities monotonically: never exceed parent capabilities,
     // never grant `SYS_INSPECT`, and never allow recursive `PROC_SPAWN`.
-    let stem = name.strip_suffix(".elf").unwrap_or(name);
-    let child_caps = proc_caps_for_program(stem, TrustTier::User, &arg_refs)
+    let child_caps = eval_program_policy(&meta_tags, trusted_sys, trusted_pkg, &arg_refs)
+        .caps
         .intersection(parent_caps)
         .without(ProcCaps::PROC_SPAWN | ProcCaps::SYS_INSPECT);
 

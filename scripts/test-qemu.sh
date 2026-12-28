@@ -129,6 +129,11 @@ run_arch() {
     dd if=/dev/zero of="$NVME_IMG" bs=1048576 count=2 status=none
 
     cp "$ROOT_DIR/userspace/boot.tree" "$INITRD_STAGE/boot.tree"
+    local SEED_BIN="$ROOT_DIR/tools/cairn-store-seed/target/release/cairn-store-seed"
+    if [[ ! -x "$SEED_BIN" || "$ROOT_DIR/tools/cairn-store-seed/src/main.rs" -nt "$SEED_BIN" ]]; then
+        cargo build --quiet --release --manifest-path "$ROOT_DIR/tools/cairn-store-seed/Cargo.toml"
+    fi
+    "$SEED_BIN" emit-caps --workspace "$ROOT_DIR" "$INITRD_STAGE/caps.conf" >/dev/null
     cp "$BIN_DIR/ping" "$INITRD_STAGE/ping"
     cp "$BIN_DIR/pong" "$INITRD_STAGE/pong"
     cp "$BIN_DIR/fault-probe" "$INITRD_STAGE/fault-probe"

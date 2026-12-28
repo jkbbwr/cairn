@@ -14,3 +14,7 @@ cairn-net.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "net"
+caps_if_flag = "-o,--output:fs:w,store:w"

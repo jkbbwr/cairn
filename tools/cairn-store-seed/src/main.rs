@@ -6,6 +6,7 @@
 //! authoritative unspoofable automatic KV metadata, and lists/inspects `store.img` volumes
 //! directly from the host.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -142,7 +143,215 @@ pub struct PackOptions {
     pub image_path: PathBuf,
     pub size_mb: u64,
     pub force_format: bool,
+    pub workspace_root: Option<PathBuf>,
     pub inputs: Vec<PathBuf>,
+}
+
+fn unquote_toml_str(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return Some(String::from(&s[1..s.len() - 1]));
+    }
+    None
+}
+
+fn parse_toml_value(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(q) = unquote_toml_str(s) {
+        return Some(q);
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let inner = &s[1..s.len() - 1];
+        let mut parts: Vec<String> = Vec::new();
+        for item in inner.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(q) = unquote_toml_str(trimmed) {
+                parts.push(q);
+            } else {
+                parts.push(String::from(trimmed));
+            }
+        }
+        return Some(parts.join(","));
+    }
+    // Strip trailing inline comment for bare values.
+    let bare = s.split('#').next().unwrap_or("").trim();
+    if bare.is_empty() {
+        None
+    } else {
+        Some(String::from(bare))
+    }
+}
+
+fn parse_cargo_cairn_metadata(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut section = "";
+    let mut pkg_name: Option<String> = None;
+    let mut bin_name: Option<String> = None;
+    let mut tags: Vec<(String, String)> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let Some(val) = parse_toml_value(v_raw) else {
+            continue;
+        };
+        match section {
+            "[package]" if key == "name" => {
+                pkg_name = Some(val);
+            }
+            "[[bin]]" if key == "name" && bin_name.is_none() => {
+                bin_name = Some(val);
+            }
+            "[package.metadata.cairn]" => {
+                tags.push((String::from(key), val));
+            }
+            _ => {}
+        }
+    }
+
+    if tags.is_empty() {
+        return None;
+    }
+    let name = bin_name.or(pkg_name)?;
+    Some((name, tags))
+}
+
+fn parse_port_cairn_meta(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut name: Option<String> = None;
+    let mut tags: Vec<(String, String)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let Some(val) = parse_toml_value(v_raw) else {
+            continue;
+        };
+        if key == "name" {
+            name = Some(val);
+        } else {
+            tags.push((String::from(key), val));
+        }
+    }
+    let name = name?;
+    if tags.is_empty() {
+        return None;
+    }
+    Some((name, tags))
+}
+
+/// Scans `userspace/*/Cargo.toml` (`[package.metadata.cairn]`) and `ports/*/cairn-meta.toml`
+/// to collect per-binary declarative capability and UI tags with zero hardcoded app lists.
+pub fn load_workspace_cairn_metadata(
+    root: &Path,
+) -> Result<BTreeMap<String, Vec<(String, String)>>, String> {
+    let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+
+    let userspace_dir = root.join("userspace");
+    if userspace_dir.is_dir() {
+        let rd = fs::read_dir(&userspace_dir)
+            .map_err(|e| format!("failed to read '{}': {e}", userspace_dir.display()))?;
+        for entry in rd.flatten() {
+            let cargo_toml = entry.path().join("Cargo.toml");
+            if !cargo_toml.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(&cargo_toml)
+                .map_err(|e| format!("failed to read '{}': {e}", cargo_toml.display()))?;
+            if let Some((bin, tags)) = parse_cargo_cairn_metadata(&text) {
+                map.insert(bin, tags);
+            }
+        }
+    }
+
+    let ports_dir = root.join("ports");
+    if ports_dir.is_dir() {
+        let rd = fs::read_dir(&ports_dir)
+            .map_err(|e| format!("failed to read '{}': {e}", ports_dir.display()))?;
+        for entry in rd.flatten() {
+            let meta_toml = entry.path().join("cairn-meta.toml");
+            if !meta_toml.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(&meta_toml)
+                .map_err(|e| format!("failed to read '{}': {e}", meta_toml.display()))?;
+            if let Some((bin, tags)) = parse_port_cairn_meta(&text) {
+                map.insert(bin, tags);
+            }
+        }
+    }
+
+    Ok(map)
+}
+
+/// Emits a deterministic tab-separated `caps.conf` (`<bin>\t<k>=<v>\t...`) from workspace
+/// `[package.metadata.cairn]` and `ports/*/cairn-meta.toml` declarations for Stage-1 `initrd.tar`.
+pub fn run_emit_caps(workspace_root: &Path, out_path: &Path) -> Result<String, String> {
+    let meta = load_workspace_cairn_metadata(workspace_root)?;
+    let mut out = String::from("# Auto-generated from [package.metadata.cairn] & ports/*/cairn-meta.toml\n");
+    for (name, tags) in &meta {
+        out.push_str(name);
+        for (k, v) in tags {
+            out.push('\t');
+            out.push_str(k);
+            out.push('=');
+            out.push_str(v);
+        }
+        out.push('\n');
+    }
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
+    }
+    fs::write(out_path, out.as_bytes())
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+    Ok(format!(
+        "emitted {} program policy entries to {}",
+        meta.len(),
+        out_path.display()
+    ))
 }
 
 /// Summary returned by [`run_pack`].
@@ -249,6 +458,10 @@ fn open_or_format_store(
 /// Executes `cairn-store-seed pack`, returning structured summary telemetry.
 pub fn run_pack(opts: &PackOptions) -> Result<PackSummary, String> {
     let files = collect_input_files(&opts.inputs)?;
+    let workspace_meta = match opts.workspace_root.as_deref() {
+        Some(root) => load_workspace_cairn_metadata(root)?,
+        None => BTreeMap::new(),
+    };
     let (mut store, formatted) =
         open_or_format_store(&opts.image_path, opts.size_mb, opts.force_format)?;
 
@@ -277,7 +490,7 @@ pub fn run_pack(opts: &PackOptions) -> Result<PackSummary, String> {
             now_ns,
             default_tier: "admin",
             default_space: None,
-            sealed: true,
+            sealed: false,
         };
 
         let obj_id = store
@@ -289,6 +502,27 @@ pub fn run_pack(opts: &PackOptions) -> Result<PackSummary, String> {
                 PolicyMode::Strict,
             )
             .map_err(|e| format!("failed to write '{name}' into store: errno {e}"))?;
+
+        if let Some(tags) = workspace_meta.get(name) {
+            for (k, v) in tags {
+                let existing_vals: Vec<String> = store
+                    .meta(obj_id)
+                    .map(|m| {
+                        m.tags
+                            .iter()
+                            .filter(|t| t.key == *k && t.val != *v)
+                            .map(|t| t.val.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for old_val in existing_vals {
+                    let _ = store.remove_tag(obj_id, k, &old_val);
+                }
+                store.add_tag(obj_id, k, v).map_err(|e| {
+                    format!("failed to add metadata tag {k}={v} on '{name}': errno {e}")
+                })?;
+            }
+        }
 
         store
             .seal(obj_id)
@@ -552,9 +786,10 @@ fn print_usage() {
 Cairn OS host-side CairnStore disk image seeder & inspector
 
 Usage:
-  cairn-store-seed pack <store.img> [--size-mb <N>] [--format] <dir_or_files...>
+  cairn-store-seed pack <store.img> [--size-mb <N>] [--format] [--workspace <dir>] <dir_or_files...>
   cairn-store-seed put  <store.img> --name <name> [--kind <kind>] [--owner <owner>] [--space <space>] [--tag k=v]... [--seal] <file>
   cairn-store-seed tag  <store.img> <name> [--owner <owner>] [--kind <kind>] <k=v>...
+  cairn-store-seed emit-caps --workspace <dir> <out_caps.conf>
   cairn-store-seed list <store.img>"
     );
 }
@@ -574,6 +809,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
             let mut image_path: Option<PathBuf> = None;
             let mut size_mb: u64 = DEFAULT_SIZE_MB;
             let mut force_format = false;
+            let mut workspace_root: Option<PathBuf> = None;
             let mut inputs: Vec<PathBuf> = Vec::new();
 
             let mut i = 1;
@@ -581,6 +817,13 @@ fn dispatch(args: &[String]) -> Result<String, String> {
                 match args[i].as_str() {
                     "--format" => {
                         force_format = true;
+                    }
+                    "--workspace" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("pack: --workspace requires a path"))?;
+                        workspace_root = Some(PathBuf::from(val));
                     }
                     "--size-mb" => {
                         i += 1;
@@ -613,7 +856,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
 
             let image_path = image_path.ok_or_else(|| {
                 String::from(
-                    "usage: cairn-store-seed pack <store.img> [--size-mb <N>] [--format] <dir_or_files...>",
+                    "usage: cairn-store-seed pack <store.img> [--size-mb <N>] [--format] [--workspace <dir>] <dir_or_files...>",
                 )
             })?;
             if inputs.is_empty() {
@@ -626,10 +869,43 @@ fn dispatch(args: &[String]) -> Result<String, String> {
                 image_path: image_path.clone(),
                 size_mb,
                 force_format,
+                workspace_root,
                 inputs,
             };
             let summary = run_pack(&opts)?;
             Ok(format_pack_summary(&image_path, &summary))
+        }
+        "emit-caps" => {
+            let mut workspace_root: Option<PathBuf> = None;
+            let mut out_path: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--workspace" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| String::from("emit-caps: --workspace requires a path"))?;
+                        workspace_root = Some(PathBuf::from(val));
+                    }
+                    flag if flag.starts_with('-') => {
+                        return Err(format!("emit-caps: unknown flag '{flag}'"));
+                    }
+                    pos => {
+                        if out_path.is_none() {
+                            out_path = Some(PathBuf::from(pos));
+                        } else {
+                            return Err(format!("emit-caps: unexpected argument '{pos}'"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let root = workspace_root
+                .ok_or_else(|| String::from("usage: cairn-store-seed emit-caps --workspace <dir> <out>"))?;
+            let out = out_path
+                .ok_or_else(|| String::from("usage: cairn-store-seed emit-caps --workspace <dir> <out>"))?;
+            run_emit_caps(&root, &out)
         }
         "put" => {
             let mut image_path: Option<PathBuf> = None;
@@ -882,6 +1158,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 4,
             force_format: false,
+            workspace_root: None,
             inputs: vec![bin_dir.clone()],
         })
         .expect("pack should succeed");
@@ -959,6 +1236,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 2,
             force_format: true,
+            workspace_root: None,
             inputs: vec![bin1.clone()],
         })
         .expect("initial pack");
@@ -987,6 +1265,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 2,
             force_format: false,
+            workspace_root: None,
             inputs: vec![bin1, bin2],
         })
         .expect("incremental pack");
@@ -1031,6 +1310,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 2,
             force_format: false,
+            workspace_root: None,
             inputs: vec![bin.clone()],
         })
         .expect("auto-format unformatted image");
@@ -1046,6 +1326,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 2,
             force_format: true,
+            workspace_root: None,
             inputs: vec![bin2],
         })
         .expect("force format image");
@@ -1071,6 +1352,7 @@ mod tests {
             image_path: img.clone(),
             size_mb: 2,
             force_format: true,
+            workspace_root: None,
             inputs: vec![bin],
         })
         .expect("pack tracker");

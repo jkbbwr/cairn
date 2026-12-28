@@ -45,7 +45,7 @@ use super::{RestartPolicy, TrackedDomain};
 use crate::proc_host::{
     MAX_PROC_SQE_BATCH, PendingStorePut, ProcCaps, ShellProcIo, dispatch_proc_sqe, push_proc_cqe,
 };
-use crate::sh_host::{FbChannelMeta, InitShellHost, proc_caps_for_program};
+use crate::sh_host::{FbChannelMeta, InitShellHost};
 use crate::{
     AUDIO_SVC_RING_VA, BROKER_RING_VA, CAP_AUDIO_SVC_QUOTA, CAP_CRASH_SVC_QUOTA,
     CAP_DEV_SVC_QUOTA, CAP_DNS_SVC_QUOTA, CAP_FB_SVC_QUOTA,
@@ -206,7 +206,7 @@ fn find_boot_node<'a>(nodes: &'a [BootNode], name: &str) -> Option<&'a BootNode>
 }
 
 impl InitShellHost {
-    pub(super) fn find_archive_elf(&self, name: &str) -> Option<&'static [u8]> {
+    pub(crate) fn find_archive_elf(&self, name: &str) -> Option<&'static [u8]> {
         if let Some(bytes) = self.archive.find(name) {
             return Some(bytes);
         }
@@ -1263,26 +1263,12 @@ impl InitShellHost {
         // Normalize legacy "monitor" alias to the `top` binary name.
         let name = if raw == "monitor" { "top" } else { raw };
 
-        // Query `cairn-store` metadata tags for this binary (if present). Only sealed objects
-        // owned by `sys` (or initrd-bundled fallbacks) may grant `TrustTier::System` or
-        // privileged audio rights (`mixer`, `duplex`, `all`); sealed `stone` packages may
-        // additionally request unprivileged `audio=play`.
-        let (meta_tags, is_trusted_sys_obj, is_trusted_stone_obj) = self
-            .store_query_impl(&[("kind", "bin"), ("name", name)])
-            .ok()
-            .and_then(|objs| {
-                let has_owner = |o: &cairn_sh::ShellStoreObj, want: &str| {
-                    o.tags.iter().any(|(k, v)| k == "owner" && v == want)
-                };
-                if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "sys")) {
-                    Some((o.tags.clone(), true, false))
-                } else if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "stone")) {
-                    Some((o.tags.clone(), false, true))
-                } else {
-                    objs.first().map(|o| (o.tags.clone(), false, false))
-                }
-            })
-            .unwrap_or_else(|| (Vec::new(), false, false));
+        // Query declarative metadata tags from `cairn-store` (or Stage-1 `initrd.tar` `caps.conf`).
+        // Only sealed `owner=sys` objects (or trusted Stage-1 archive entries) may grant
+        // `TrustTier::System` or privileged audio rights (`mixer`, `duplex`, `all`); signed
+        // `stone` packages may additionally request unprivileged `audio=play`.
+        let (meta_tags, is_trusted_sys_obj, is_trusted_stone_obj) =
+            self.resolve_program_tags(name);
 
         let tag_val = |key: &str| -> Option<&str> {
             meta_tags
@@ -1292,12 +1278,10 @@ impl InitShellHost {
                 .map(|(_, v)| v.as_str())
         };
 
-        let in_initrd = self.find_archive_elf(name).is_some();
-        let tier = if (is_trusted_sys_obj
+        let tier = if is_trusted_sys_obj
             && meta_tags
                 .iter()
-                .any(|(k, v)| (k == "tier" || k == "launch_tier") && v == "system"))
-            || (in_initrd && meta_tags.is_empty() && name == "top")
+                .any(|(k, v)| (k == "tier" || k == "launch_tier") && v == "system")
         {
             TrustTier::System
         } else {
@@ -1315,12 +1299,6 @@ impl InitShellHost {
                 cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::CAPTURE
             }
             Some("all") if is_trusted_sys_obj => cairn_svc::audio::audio_rights::ALL,
-            _ if in_initrd && meta_tags.is_empty() && name == "tracker" => {
-                cairn_svc::audio::audio_rights::PLAY
-            }
-            _ if in_initrd && meta_tags.is_empty() && name == "mixer" => {
-                cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::MIXER_CTRL
-            }
             _ => 0,
         };
 
@@ -1635,7 +1613,10 @@ impl InitShellHost {
                 return None;
             }
         };
-        let caps = proc_caps_for_program(elf_name, tier, args);
+        let mut caps = self.resolve_program_policy(elf_name, args).caps;
+        if tier != TrustTier::System {
+            caps = caps.without(crate::proc_host::ProcCaps::SYS_INSPECT);
+        }
         let grant_rights =
             (cap_rights::READ | cap_rights::WRITE | cap_rights::MAP | cap_rights::GRANT) as u64;
 

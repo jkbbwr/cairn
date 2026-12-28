@@ -18,3 +18,12 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "store:r"
+ui = "gui"
+label = "Volume Mixer"
+desc = "Master & stream volume"
+icon = "EQ"
+audio = "mixer"
+gui_args = "--gui"

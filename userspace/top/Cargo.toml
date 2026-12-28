@@ -18,3 +18,12 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+tier = "system"
+caps = "sys"
+ui = "gui"
+label = "System Monitor"
+desc = "Live CPU, RAM & domains"
+icon = "▤"
+gui_args = "--gui"

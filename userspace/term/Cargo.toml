@@ -17,3 +17,10 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "fs,store,proc"
+ui = "gui"
+label = "Terminal"
+desc = "Interactive Cairn shell"
+icon = ">_"

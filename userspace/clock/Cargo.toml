@@ -17,3 +17,11 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "none"
+ui = "gui"
+label = "Clock"
+desc = "Analog clock & stopwatch"
+icon = "◷"
+gui_args = "--gui"

@@ -35,6 +35,19 @@ impl ProcCaps {
     /// `LIFECYCLE_POST`; additionally requires `TrustTier::System`).
     pub(crate) const SYS_INSPECT: Self = Self(1 << 6);
 
+    /// Empty capability set (zero ambient storage/network/spawning authority).
+    pub(crate) const NONE: Self = Self(0);
+
+    /// Default capability set for ad-hoc / untagged user binaries (excludes `PROC_SPAWN` and
+    /// `SYS_INSPECT`).
+    pub(crate) const DEFAULT_USER: Self = Self(
+        Self::NET.0
+            | Self::FS_READ.0
+            | Self::FS_WRITE.0
+            | Self::STORE_READ.0
+            | Self::STORE_WRITE.0,
+    );
+
     /// Convenience default for unknown user programs and self-tests (excludes `SYS_INSPECT`).
     pub(crate) const ALL_USER: Self = Self(
         Self::NET.0
