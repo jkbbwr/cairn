@@ -136,7 +136,7 @@ pub(crate) fn format_uptime(uptime_ns: u64) -> String {
 }
 
 #[cfg(not(test))]
-#[cairn::main(heap = "512K")]
+#[cairn::main]
 fn main() -> Result<()> {
     let mut force_gui = false;
     let mut force_cli = false;

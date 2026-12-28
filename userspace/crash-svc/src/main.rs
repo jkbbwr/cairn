@@ -26,7 +26,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Idle `OP_WAIT_ANY` wakeup horizon (`50 ms`) after Dekker `arm_notify_and_check_empty`.
 const IDLE_WAIT_ANY_TIMEOUT_NS: u64 = 50_000_000;

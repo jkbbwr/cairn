@@ -38,7 +38,7 @@ use cairn_usb::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 512 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum simultaneous claimed USB HID interfaces managed by `hid-svc`.
 const MAX_HID_DEVICES: usize = 8;
@@ -521,7 +521,7 @@ impl HidServiceState {
         } else {
             target_ms.saturating_sub(now_ms).clamp(25, 100)
         };
-        now_ms.saturating_add(delta_ms).saturating_mul(1_000_000)
+        delta_ms.saturating_mul(1_000_000)
     }
 }
 
@@ -842,7 +842,6 @@ fn discover_sinks(
 pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let boot = unsafe { UserBootstrap::from_entry_arg(boot_ptr) };
     let mut sys = unsafe { boot.system_ring() };
-    let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud = 1u64;
 
     if HEAP
@@ -884,10 +883,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         if !activity {
-            let _ = active_bitmap.drain_range(1, |_| {});
-            let _ = sys.drain_cq(|_| {});
-            let deadline_ns = state.next_timeout_ns(now_ms, next_rescan_ms);
-            let _ = sys.wait(1, deadline_ns);
+            let wait_ns = state.next_timeout_ns(now_ms, next_rescan_ms);
+            let _ = sys.park_until_wakeup(wait_ns, bump_ud(&mut next_ud));
         }
     }
 }

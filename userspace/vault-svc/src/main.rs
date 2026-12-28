@@ -29,7 +29,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 16 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x564C_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0C00;

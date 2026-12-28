@@ -178,7 +178,9 @@ impl UserBootstrap {
         unsafe { core::ptr::read_volatile(addr as *const Self) }
     }
 
-    /// Constructs the VCore's `SystemRing` handle from bootstrap mappings.
+    /// Constructs the VCore's `SystemRing` handle from bootstrap mappings, automatically
+    /// attaching the VCore's `ActiveBitmap` page so safe idle-parking helpers (`sleep_ns`,
+    /// `park_until_wakeup`) enforce wakeup-drain invariants by construction.
     ///
     /// # Safety
     /// Must be called at most once per VCore; the system ring mappings must be valid.
@@ -189,7 +191,12 @@ impl UserBootstrap {
         let cq = unsafe { NonNull::new_unchecked(self.sys_cq_va as *mut Cqe) };
         let inner =
             unsafe { RingProducer::new(prod, cons, sq, self.sys_sq_len, cq, self.sys_cq_len) };
-        SystemRing::new(inner)
+        if self.active_bitmap_va != 0 {
+            let bm = unsafe { self.active_bitmap() };
+            SystemRing::with_active_bitmap(inner, bm)
+        } else {
+            SystemRing::new(inner)
+        }
     }
 
     /// Returns a reference to the VCore's kernel-RW / consumer-RW `ActiveBitmap` page.
@@ -261,15 +268,47 @@ impl UserBootstrap {
     }
 }
 
-/// High-level wrapper around a VCore's kernel-mapped System SQ/CQ ring pair.
+/// High-level wrapper around a VCore's kernel-mapped System SQ/CQ ring pair, optionally
+/// paired with its `ActiveBitmap` so idle-parking primitives cannot leak stale watch CQEs.
 pub struct SystemRing {
     ring: RingProducer,
+    active_bitmap: Option<&'static ActiveBitmap>,
 }
 
 impl SystemRing {
     #[inline]
     pub const fn new(ring: RingProducer) -> Self {
-        Self { ring }
+        Self {
+            ring,
+            active_bitmap: None,
+        }
+    }
+
+    #[inline]
+    pub const fn with_active_bitmap(
+        ring: RingProducer,
+        active_bitmap: &'static ActiveBitmap,
+    ) -> Self {
+        Self {
+            ring,
+            active_bitmap: Some(active_bitmap),
+        }
+    }
+
+    /// Returns the attached VCore `ActiveBitmap`, if constructed from [`UserBootstrap`].
+    #[inline]
+    pub const fn active_bitmap(&self) -> Option<&'static ActiveBitmap> {
+        self.active_bitmap
+    }
+
+    /// Drains any pending watch bits in the attached `ActiveBitmap` and any stale CQEs in the
+    /// System CQ so subsequent `OP_WAIT_ANY(SELF_SYSTEM_RING)` parks cannot spin on old wakeups.
+    #[inline]
+    pub fn drain_wakeups(&mut self) {
+        if let Some(bm) = self.active_bitmap {
+            let _ = bm.drain_range(1, |_| {});
+        }
+        let _ = self.drain_cq(|_| {});
     }
 
     /// Direct mutable access to the underlying `RingProducer`.
@@ -514,6 +553,48 @@ impl SystemRing {
         }
     }
 
+    /// Pure kernel timer sleep for `timeout_ns` nanoseconds (`OP_WAIT_ANY([INVALID; 3], timeout_ns)`).
+    ///
+    /// Physically immune to stale doorbell `watch_cqe`s or `ActiveBitmap` bits — never busy-spins
+    /// even when peer services have recently rung this VCore's doorbell.
+    #[inline]
+    pub fn sleep_ns(&mut self, timeout_ns: u64, user_data: u64) {
+        if timeout_ns == 0 {
+            let _ = self.yield_now();
+            return;
+        }
+        let _ = self.drain_cq(|_| {});
+        let _ = self.submit_sync(sqe_sleep_ns(timeout_ns, user_data));
+    }
+
+    /// Safe idle park waiting for any doorbell/IRQ/lifecycle wakeup on `SELF_SYSTEM_RING` or
+    /// `timeout_ns` expiration.
+    ///
+    /// Atomically drains stale `ActiveBitmap` bits and `SystemRing` watch CQEs before and after
+    /// `OP_WAIT_ANY(SELF_SYSTEM_RING, timeout_ns)` so callers cannot accidentally busy-spin.
+    #[inline]
+    pub fn park_until_wakeup(&mut self, timeout_ns: u64, user_data: u64) -> Result<u32, i64> {
+        self.park_until_wakeup_with_caps([CapId::INVALID, CapId::INVALID], timeout_ns, user_data)
+    }
+
+    /// Safe idle park waiting on `SELF_SYSTEM_RING` plus up to two extra capabilities.
+    #[inline]
+    pub fn park_until_wakeup_with_caps(
+        &mut self,
+        extra_caps: [CapId; 2],
+        timeout_ns: u64,
+        user_data: u64,
+    ) -> Result<u32, i64> {
+        self.drain_wakeups();
+        let res = self.wait_any(
+            [CapId::SELF_SYSTEM_RING, extra_caps[0], extra_caps[1]],
+            timeout_ns,
+            user_data,
+        );
+        self.drain_wakeups();
+        res
+    }
+
     /// Convenience synchronous `OP_CAP_SEND`, returning the assigned `grant_id`.
     pub fn cap_send(
         &mut self,
@@ -564,6 +645,8 @@ impl SystemRing {
 ///   - `0`: non-blocking instant readiness check returning ready bitmask `(1 << i)` or `ERR_AGAIN`
 ///   - `> 0`: wait up to `timeout_ns` nanoseconds until any listed capability is ready,
 ///     returning ready bitmask `(1 << i)` in `Cqe.result` or `ERR_TIMEOUT` on expiry.
+///     Passing `[CapId::INVALID; 3]` with `timeout_ns > 0` performs a pure timer sleep
+///     that ignores `SystemRing` watch CQEs and `ActiveBitmap` bits.
 #[inline]
 pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> Sqe {
     Sqe {
@@ -583,6 +666,14 @@ pub const fn sqe_wait_any(caps: [CapId; 3], timeout_ns: u64, user_data: u64) -> 
             timeout_ns,
         ],
     }
+}
+
+/// Builds a pure timer sleep SQE (`OP_WAIT_ANY([CapId::INVALID; 3], timeout_ns)`).
+///
+/// Ignores `SystemRing` watch CQEs and `ActiveBitmap` bits so sleeps cannot spuriously wake.
+#[inline]
+pub const fn sqe_sleep_ns(timeout_ns: u64, user_data: u64) -> Sqe {
+    sqe_wait_any([CapId::INVALID; 3], timeout_ns, user_data)
 }
 
 /// Builds an `OP_SYSCALL_TRAP_REGISTER` SQE registering the calling domain as the
@@ -1180,6 +1271,14 @@ mod tests {
         assert_eq!(poll_sqe.args[0], CapId::SELF_DOMAIN.raw() as u64);
         assert_eq!(poll_sqe.args[3], 0);
         assert_eq!(poll_sqe.user_data, 7);
+
+        let sleep_sqe = sqe_sleep_ns(12_500_000, 99);
+        assert_eq!(sleep_sqe.opcode, opcode::OP_WAIT_ANY);
+        assert_eq!(sleep_sqe.args[0], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[1], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[2], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[3], 12_500_000);
+        assert_eq!(sleep_sqe.user_data, 99);
     }
 
     #[test]

@@ -46,7 +46,7 @@ pub const CAIRN_ABI_VERSION: u32 = 0x0001_0000;
 pub const DEFAULT_HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
 
 /// Default demand-zero heap virtual reservation size (8 MiB, lazily faulted on demand).
-pub const DEFAULT_HEAP_SIZE_BYTES: usize = 8 * 1024 * 1024;
+pub const DEFAULT_HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Capacity of the internal line-buffered stdout staging buffer used by `cairn_write`/`cairn_puts`.
 pub(crate) const APP_OUT_BUF_CAP: usize = 512;
@@ -698,10 +698,12 @@ mod tests {
         assert_eq!(tsqe.args[0], 3);
 
         cairn_sleep_ms(10);
-        let _ = consumer.pop_sqe(); // OP_SYS_INFO(3)
-        let arm_sqe = consumer.pop_sqe().expect("expected OP_TIMER_ARM");
-        assert_eq!(arm_sqe.opcode, opcode::OP_TIMER_ARM);
-        assert_eq!(arm_sqe.args[0], 10_000_000);
+        let sleep_sqe = consumer.pop_sqe().expect("expected pure timer OP_WAIT_ANY");
+        assert_eq!(sleep_sqe.opcode, opcode::OP_WAIT_ANY);
+        assert_eq!(sleep_sqe.args[0], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[1], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[2], CapId::INVALID.raw() as u64);
+        assert_eq!(sleep_sqe.args[3], 10_000_000);
 
         // Back GLOBAL_HEAP with aligned host RAM and exercise cairn_alloc / cairn_free.
         let mut backing = Box::new(AlignedBacking([0u8; 64 * 1024]));

@@ -26,7 +26,7 @@ const BOLD_WHITE: &str = "\x1b[1;37m";
 const BOLD_RED: &str = "\x1b[1;31m";
 const DIM_GRAY: &str = "\x1b[90m";
 
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 fn print_help() {

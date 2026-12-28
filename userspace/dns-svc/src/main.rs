@@ -29,7 +29,7 @@ use cairn_svc::{
 static HEAP: DemandZeroHeap = DemandZeroHeap::new();
 
 const HEAP_BASE_VA: usize = 0x0000_0000_1000_0000;
-const HEAP_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const HEAP_SIZE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Virtual address used when attaching to `CapId::BOOTSTRAP_ENDPOINT` via `OP_RING_CREATE`.
 const BOOTSTRAP_RING_VA: u64 = 0x0000_0000_0400_0000;

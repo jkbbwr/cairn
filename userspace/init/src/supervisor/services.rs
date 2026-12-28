@@ -1229,7 +1229,6 @@ impl InitShellHost {
                 TrustTier::System,
                 &["--title", "SAK Admin Console", "--sak"],
                 0,
-                None,
             );
         }
         let name = match app_kind {
@@ -1327,10 +1326,6 @@ impl InitShellHost {
             args_owned.push(String::from("--gui"));
         }
 
-        // Let all GUI apps inherit the generous default user quota so full-tile surfaces
-        // never fall back to tiny scaled/pillarboxed buffers on 1280x800+ displays.
-        let quota_override: Option<u64> = None;
-
         let elf_bytes = self.load_elf_bytes(name)?;
         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
         let display_label = if args_owned.iter().any(|a| a == "--gui") {
@@ -1345,7 +1340,6 @@ impl InitShellHost {
             tier,
             &arg_refs,
             audio_rights_mask,
-            quota_override,
         )
         .map(|p| (p, display_label))
     }
@@ -1576,7 +1570,6 @@ impl InitShellHost {
         tier: TrustTier,
         args: &[&str],
         audio_rights_mask: u32,
-        quota_override: Option<u64>,
     ) -> Option<GuiClientProc> {
         if slot >= MAX_FB_CLIENTS {
             return None;
@@ -1814,8 +1807,7 @@ impl InitShellHost {
             return None;
         }
 
-        let quota_bytes =
-            quota_override.unwrap_or_else(|| proportional_child_quota(self.sys_info().total_frames));
+        let quota_bytes = proportional_child_quota(self.sys_info().total_frames);
         let Ok(quota_cap) = self.split_quota_auto(quota_bytes) else {
             self.rollback_gui_spawn(
                 Some(slot),
@@ -2345,14 +2337,15 @@ impl InitShellHost {
                 if handled {
                     any_proc_work = true;
                     sh.peer_cons.commit_sq();
-                    sh.peer_cons.flush_cq();
-                    let ud = self.alloc_ud();
-                    let _ = self.submit(Sqe {
-                        opcode: opcode::OP_DOORBELL_RING,
-                        cap_or_grant: sh.db_cap.raw(),
-                        user_data: ud,
-                        ..Sqe::default()
-                    });
+                    if sh.peer_cons.flush_cq_needs_notify() {
+                        let ud = self.alloc_ud();
+                        let _ = self.submit(Sqe {
+                            opcode: opcode::OP_DOORBELL_RING,
+                            cap_or_grant: sh.db_cap.raw(),
+                            user_data: ud,
+                            ..Sqe::default()
+                        });
+                    }
                 }
                 if let Some(p) = gui_clients[slot].as_mut() {
                     p.sh_session = Some(sh);
@@ -2459,16 +2452,12 @@ impl InitShellHost {
                 let _ = ring_enter(enter_flags::YIELD, 0, 0);
                 continue;
             }
-            let now = self.monotonic_ns();
-            let active_bitmap = unsafe { self.boot.active_bitmap() };
-            let _ = active_bitmap.drain_range(1, |_| {});
-            if let Some(sys) = self.sys.as_mut() {
-                let _ = sys.drain_cq(|_| {});
-            }
             // Wakes immediately on any client `cairn.proc.v1` / `cairn.sh.v1` doorbell via
-            // `active_bitmap`; 35 ms fallback timer polls `fb-svc` spawn/close queue cleanly.
-            let deadline = now.saturating_add(35_000_000).max(1);
-            let _ = ring_enter(enter_flags::WAIT, 1, deadline);
+            // `SELF_SYSTEM_RING`, or after 35 ms to poll `fb-svc` spawn/close queue cleanly.
+            let wait_ud = self.alloc_ud();
+            if let Some(sys) = self.sys.as_mut() {
+                let _ = sys.park_until_wakeup(35_000_000, wait_ud);
+            }
         }
     }
 

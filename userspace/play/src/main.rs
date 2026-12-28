@@ -14,7 +14,7 @@ use cairn_audio::{encode_wav_s16, generate_chime_s16, generate_chord_s16, genera
 const USAGE: &str = "usage: play [--tone <hz> [ms] | --chord | --melody | --chime | --gen-wav <target> | <name|#id|/path>]";
 
 #[cfg(not(test))]
-#[cairn::main(heap = "4M")]
+#[cairn::main]
 fn main() -> Result<()> {
     let args = env::args();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {

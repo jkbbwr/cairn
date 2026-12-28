@@ -334,19 +334,16 @@ pub fn wake_vcore(target_vcore_idx: usize) {
     });
 }
 
-/// Sleeps the calling VCore for `duration_ns` nanoseconds using Ring-0's tickless timer
-/// deadline on THIS VCore's own `SystemRing` (zero `GLOBAL_RT` lock!).
+/// Sleeps the calling VCore for `duration_ns` nanoseconds using Ring-0's pure timer
+/// `OP_WAIT_ANY([INVALID; 3], duration_ns)` on THIS VCore's `SystemRing` (zero `GLOBAL_RT`
+/// lock, physically immune to stale doorbell watch CQEs).
 pub fn vcore_sleep_ns(duration_ns: u64) {
     if duration_ns == 0 {
         return;
     }
-    let now = read_vdso_mono_ns().unwrap_or_else(vcore_monotonic_ns_syscall);
-    let deadline = now.saturating_add(duration_ns).max(1);
     let _ = with_vcore_sys(|sys, vc| {
-        vc.drain_active_bitmap();
-        let _ = sys.drain_cq(|_| {});
-        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
-        let _ = sys.drain_cq(|_| {});
+        let ud = vc.alloc_ud();
+        sys.sleep_ns(duration_ns, ud);
     });
 }
 
@@ -601,17 +598,13 @@ impl RuntimeState<'_> {
         Ok((boot_mode, iommu, cqe.aux64))
     }
 
-    /// Sleep for `duration_ns` nanoseconds using Ring-0's tickless `ring_enter` timer deadline.
+    /// Sleep for `duration_ns` nanoseconds using Ring-0's pure timer `OP_WAIT_ANY`.
     pub fn sleep_ns(&mut self, duration_ns: u64) {
         if duration_ns == 0 {
             return;
         }
-        let now = self.monotonic_ns();
-        let deadline = now.saturating_add(duration_ns).max(1);
-        let _ = self.active_bitmap.drain_range(1, |_| {});
-        let _ = self.sys.drain_cq(|_| {});
-        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
-        let _ = self.sys.drain_cq(|_| {});
+        let ud = self.alloc_ud();
+        self.sys.sleep_ns(duration_ns, ud);
     }
 
     /// Flush stdout, send `PROC_OP_EXIT` (if attached to a supervisor), and park forever.

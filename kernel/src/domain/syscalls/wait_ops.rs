@@ -418,7 +418,7 @@ impl KernelRuntime {
             };
         }
 
-        if active_count == 0 {
+        if active_count == 0 && timeout_ns == 0 {
             return Some(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
         }
 

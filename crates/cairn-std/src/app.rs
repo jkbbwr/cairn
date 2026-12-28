@@ -7,9 +7,9 @@
 use core::fmt::{self, Write};
 
 use cairn_abi::{
-    ActiveBitmap, CLOCK_VDSO_MAGIC, ClockVdsoPage, PAGE_SIZE, Sqe, enter_flags, errno, opcode,
+    ActiveBitmap, CLOCK_VDSO_MAGIC, ClockVdsoPage, PAGE_SIZE, Sqe, errno, opcode,
 };
-use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter, sqe_clock_vdso_map};
+use cairn_rt::{SlabView, SystemRing, UserBootstrap, sqe_clock_vdso_map};
 
 use crate::alloc_heap::DemandZeroHeap;
 use crate::slab::SlabPool;
@@ -474,29 +474,15 @@ impl Runtime {
         0
     }
 
-    /// Parks the calling VCore for at least `ns` nanoseconds using relative `OP_TIMER_ARM`
-    /// combined with `ring_enter(WAIT, 1, deadline)`.
+    /// Parks the calling VCore for `ns` nanoseconds using Ring-0's pure timer sleep
+    /// (`OP_WAIT_ANY([INVALID; 3], ns)` — immune to stale doorbell watch CQEs).
     pub fn sleep_ns(&mut self, ns: u64) {
         if ns == 0 {
             self.yield_now();
             return;
         }
-        let start = self.monotonic_ns();
-        let deadline = start.saturating_add(ns);
         let ud = self.next_user_data();
-        if self.sys.submit_sync(sqe_timer_arm(ns, true, ud)).is_err() {
-            return;
-        }
-        loop {
-            let rc = ring_enter(enter_flags::WAIT, 1, deadline);
-            self.sys.drain_cq(|_| {});
-            if rc == errno::ERR_NOSYS || rc == errno::ERR_TIMEOUT || rc < 0 {
-                break;
-            }
-            if deadline == 0 || self.monotonic_ns() >= deadline {
-                break;
-            }
-        }
+        self.sys.sleep_ns(ns, ud);
     }
 
     /// Parks the calling VCore for at least `ms` milliseconds.
@@ -941,14 +927,14 @@ mod tests {
         assert_eq!(sqe_time.opcode, opcode::OP_SYS_INFO);
         assert_eq!(sqe_time.args[0], SYS_INFO_BOOT_MODE_AND_CLOCK);
 
-        // sleep_ms -> OP_SYS_INFO(3) + OP_TIMER_ARM(relative)
+        // sleep_ms -> pure timer OP_WAIT_ANY([INVALID; 3], 25_000_000)
         rt.sleep_ms(25);
-        let sqe_t0 = fx.consumer.pop_sqe().expect("sleep start clock SQE");
-        assert_eq!(sqe_t0.opcode, opcode::OP_SYS_INFO);
-        let sqe_timer = fx.consumer.pop_sqe().expect("OP_TIMER_ARM SQE");
-        assert_eq!(sqe_timer.opcode, opcode::OP_TIMER_ARM);
-        assert_eq!(sqe_timer.flags, TIMER_FLAG_RELATIVE);
-        assert_eq!(sqe_timer.args[0], 25_000_000);
+        let sqe_sleep = fx.consumer.pop_sqe().expect("pure timer OP_WAIT_ANY SQE");
+        assert_eq!(sqe_sleep.opcode, opcode::OP_WAIT_ANY);
+        assert_eq!(sqe_sleep.args[0], cairn_abi::CapId::INVALID.raw() as u64);
+        assert_eq!(sqe_sleep.args[1], cairn_abi::CapId::INVALID.raw() as u64);
+        assert_eq!(sqe_sleep.args[2], cairn_abi::CapId::INVALID.raw() as u64);
+        assert_eq!(sqe_sleep.args[3], 25_000_000);
 
         // read_console_byte -> OP_CONSOLE_READ inline
         assert_eq!(rt.read_console_byte(), None);

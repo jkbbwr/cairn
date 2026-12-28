@@ -77,7 +77,7 @@ fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
 }
 
 #[cfg(not(test))]
-#[cairn::main(heap = "2M")]
+#[cairn::main]
 fn main() -> Result<()> {
     let mut single_shot = false;
     let mut gui_mode = false;

@@ -20,7 +20,7 @@ use core::panic::PanicInfo;
 use core::ptr::NonNull;
 
 use cairn_abi::{
-    ActiveBitmap, CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl,
+    CapId, ConsumerControl, Cqe, FlightRecord, PAGE_SIZE, ProducerControl,
     RingProducer, Sqe, TrustTier, enter_flags, errno, iommu_kind, opcode,
 };
 use cairn_rt::{ClockVdso, SlabView, SystemRing, UserBootstrap, bump_ud, ring_enter};
@@ -157,7 +157,6 @@ fn connect_pty_slave(sys: &mut SystemRing, rpc: &ShellRpcClient) -> Option<PtySl
 
 struct RpcShellHost {
     sys: SystemRing,
-    active_bitmap: &'static ActiveBitmap,
     clock: ClockVdso,
     next_sys_ud: u64,
     rpc: ShellRpcClient,
@@ -170,7 +169,7 @@ struct RpcShellHost {
 }
 
 impl RpcShellHost {
-    fn new(mut sys: SystemRing, active_bitmap: &'static ActiveBitmap, rpc: ShellRpcClient) -> Self {
+    fn new(mut sys: SystemRing, rpc: ShellRpcClient) -> Self {
         let cap = rpc.slab_slot_size().max(SH_SCRATCH_MIN_CAP);
         let is_admin = rpc.launch_view().is_some_and(|v| {
             matches!(
@@ -183,7 +182,6 @@ impl RpcShellHost {
         let pty = connect_pty_slave(&mut sys, &rpc);
         Self {
             sys,
-            active_bitmap,
             clock,
             next_sys_ud,
             rpc,
@@ -218,15 +216,8 @@ impl RpcShellHost {
 
     #[inline]
     fn sleep_park_ns(&mut self, wait_ns: u64) {
-        // Compute deadline BEFORE draining wakeups so no IPC doorbell can fire between drain
-        // and `ring_enter(WAIT)`.
-        let now = self.local_monotonic_ns();
-        let deadline = now.saturating_add(wait_ns).max(1);
-        let _ = self.active_bitmap.drain_range(1, |_| {});
-        let _ = self.sys.drain_cq(|_| {});
-        let _ = ring_enter(enter_flags::WAIT, 1, deadline);
-        let _ = self.active_bitmap.drain_range(1, |_| {});
-        let _ = self.sys.drain_cq(|_| {});
+        let ud = bump_ud(&mut self.next_sys_ud);
+        self.sys.sleep_ns(wait_ns, ud);
     }
 
     fn refill_rx(&mut self) -> usize {
@@ -1017,8 +1008,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     };
 
-    let active_bitmap = unsafe { boot.active_bitmap() };
-    let mut host = RpcShellHost::new(sys, active_bitmap, rpc);
+    let mut host = RpcShellHost::new(sys, rpc);
     if host.is_admin {
         cairn_sh::run_admin_session(&mut host);
         if let Some(pty) = host.pty.as_mut() {

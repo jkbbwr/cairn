@@ -1128,7 +1128,7 @@ fn run_gui() -> Result<()> {
 }
 
 #[cfg(not(test))]
-#[cairn::main(heap = "512K")]
+#[cairn::main]
 fn main() -> Result<()> {
     let mut force_gui = false;
     let mut force_cli = false;
