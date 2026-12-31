@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/scripts/lib-common.sh"
 MODE="${1:-all}"
 CAIRN_PROFILE="${CAIRN_PROFILE:-cairn-slim}"
 LIMINE_DIR="$ROOT_DIR/build/limine"
@@ -80,19 +81,19 @@ run_arch() {
             TARGET="aarch64-unknown-none"
             EFI_SRC="$LIMINE_DIR/BOOTAA64.EFI"
             EFI_DST="BOOTAA64.EFI"
-            EDK2_FW="/opt/homebrew/share/qemu/edk2-aarch64-code.fd"
+            EDK2_FW="$(cairn_find_edk2_fw aarch64)"
             ;;
         x86_64)
             TARGET="x86_64-unknown-none"
             EFI_SRC="$LIMINE_DIR/BOOTX64.EFI"
             EFI_DST="BOOTX64.EFI"
-            EDK2_FW="/opt/homebrew/share/qemu/edk2-x86_64-code.fd"
+            EDK2_FW="$(cairn_find_edk2_fw x86_64)"
             ;;
         riscv64)
             TARGET="riscv64gc-unknown-none-elf"
             EFI_SRC="$LIMINE_DIR/BOOTRISCV64.EFI"
             EFI_DST="BOOTRISCV64.EFI"
-            EDK2_FW="/opt/homebrew/share/qemu/edk2-riscv-code.fd"
+            EDK2_FW="$(cairn_find_edk2_fw riscv64)"
             ;;
         *)
             echo "Unsupported arch: $ARCH" >&2
@@ -276,7 +277,7 @@ EOF
             ;;
         riscv64)
             local RISCV_VARS="$ROOT_DIR/build/edk2-riscv-vars.fd"
-            cp /opt/homebrew/share/qemu/edk2-riscv-vars.fd "$RISCV_VARS"
+            cp "$(cairn_find_edk2_fw riscv64-vars)" "$RISCV_VARS"
             QEMU_CMD=(
                 qemu-system-riscv64
                 -M virt

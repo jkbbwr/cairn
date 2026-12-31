@@ -6,6 +6,10 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 default:
     @just --list
 
+# Check all build/test/runtime prerequisites and report everything missing at once (arch: aarch64 | x86_64 | riscv64 | all)
+doctor arch="aarch64" *ARGS:
+    ./scripts/doctor.sh {{arch}} {{ARGS}}
+
 # Run all host unit tests and doc-tests across workspace crates
 test:
     cargo test

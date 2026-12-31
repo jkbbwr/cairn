@@ -134,7 +134,11 @@ cairn_find_edk2_fw() {
         "/usr/share/qemu" \
         "/usr/share/OVMF" \
         "/usr/share/AAVMF" \
-        "/usr/share/qemu-efi-aarch64"; do
+        "/usr/share/qemu-efi-aarch64" \
+        "/usr/share/qemu-efi-riscv64" \
+        "/usr/share/edk2/aarch64" \
+        "/usr/share/edk2/ovmf" \
+        "/usr/share/edk2/riscv"; do
         for name in "${names[@]}"; do
             if [[ -f "$dir/$name" ]]; then
                 echo "$dir/$name"
@@ -415,9 +419,15 @@ cairn_build_and_seed_stage2() {
         "${stage2_pkg_flags[@]}" \
         --target "$target"
 
-    "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
-    "$ROOT_DIR/scripts/build-micropython.sh" "$arch"
-    "$ROOT_DIR/scripts/build-linux-guest.sh" "$arch"
+    local has_zig=0
+    if command -v zig >/dev/null 2>&1; then
+        has_zig=1
+        "$ROOT_DIR/scripts/build-sdk-examples.sh" "$arch"
+        "$ROOT_DIR/scripts/build-micropython.sh" "$arch"
+        "$ROOT_DIR/scripts/build-linux-guest.sh" "$arch"
+    else
+        echo "[$tag] Skipping C/C++/Zig SDK examples, MicroPython & Linux guest (zig not installed)"
+    fi
 
     local stage2_stage="$ROOT_DIR/build/stage2-stage-$arch"
     rm -rf "$stage2_stage"
@@ -427,13 +437,15 @@ cairn_build_and_seed_stage2() {
     for prog in "${CAIRN_STAGE2_BINS[@]}"; do
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
-    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
-    cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-ping.elf" "$stage2_stage/ipc-ping"
-    cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-pong.elf" "$stage2_stage/ipc-pong"
-    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-cpp.elf" "$stage2_stage/hello-cpp"
-    cp "$ROOT_DIR/build/sdk-bins-$arch/hello-zig.elf" "$stage2_stage/hello-zig"
-    cp "$ROOT_DIR/build/sdk-bins-$arch/python.elf" "$stage2_stage/python"
-    cp "$ROOT_DIR/build/linux-guest-$arch/hello-linux.elf" "$stage2_stage/hello-linux"
+    if [[ "$has_zig" == "1" ]]; then
+        cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
+        cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-ping.elf" "$stage2_stage/ipc-ping"
+        cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-pong.elf" "$stage2_stage/ipc-pong"
+        cp "$ROOT_DIR/build/sdk-bins-$arch/hello-cpp.elf" "$stage2_stage/hello-cpp"
+        cp "$ROOT_DIR/build/sdk-bins-$arch/hello-zig.elf" "$stage2_stage/hello-zig"
+        cp "$ROOT_DIR/build/sdk-bins-$arch/python.elf" "$stage2_stage/python"
+        cp "$ROOT_DIR/build/linux-guest-$arch/hello-linux.elf" "$stage2_stage/hello-linux"
+    fi
     cairn_strip_elf_dir "$stage2_stage"
 
     if [[ "$force_format" == "1" ]]; then
