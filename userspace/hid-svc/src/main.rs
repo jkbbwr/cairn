@@ -5,11 +5,10 @@
 //!
 //! Runs with **zero hardware capabilities** (no PCI, MMIO, IOMMU, or IRQ caps).
 //! Connects to `usb-svc` (`cairn.usb.v1`) as a class-`0x03` client, discovers and
-//! exclusively claims USB HID keyboards, mice, and tablets (`qemu-xhci` `usb-kbd`
-//! and `usb-tablet`), translates raw Interrupt IN reports via `cairn_usb::hid` into
-//! canonical `cairn_input::InputEvent` and `cairn_svc::fb::FbInputEvent` streams
-//! (preserving `Ctrl+]` SAK detection and synthesizing all key/button releases on
-//! hot-plug disconnect).
+//! exclusively claims USB HID keyboards, mice, and tablets, translates raw Interrupt IN
+//! reports via `cairn_usb::hid` into canonical `cairn_input::InputEvent` and
+//! `cairn_svc::fb::FbInputEvent` streams (preserving `Ctrl+]` SAK detection and
+//! synthesizing all key/button releases on hot-plug disconnect).
 
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
@@ -524,7 +523,7 @@ impl HidServiceState {
 }
 
 /// Configures a claimed USB HID interface, selecting Boot Keyboard, HID Report Descriptor
-/// (for QEMU `usb-tablet` and scroll-wheel mice), or Boot Mouse fallback.
+/// (for absolute tablets and report-protocol mice), or Boot Mouse fallback.
 fn configure_hid_interface(
     usb: &mut UsbServiceClient,
     sys: &mut SystemRing,
@@ -558,7 +557,7 @@ fn configure_hid_interface(
         return Some(HidParserKind::BootKeyboard(BootKeyboardParser::new()));
     }
 
-    // 2. Fetch HID Report Descriptor for tablets (`usb-tablet`) and report-protocol mice.
+    // 2. Fetch HID Report Descriptor for absolute tablets and report-protocol mice.
     if info.hid_report_len > 0 {
         let fetch_len = (info.hid_report_len as usize).min(MAX_HID_REPORT_DESC_LEN);
         let mut desc_buf = [0u8; MAX_HID_REPORT_DESC_LEN];

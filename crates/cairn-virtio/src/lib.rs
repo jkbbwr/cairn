@@ -210,7 +210,6 @@ mod tests {
             ptr::write_volatile(ptr::addr_of_mut!((*used).idx), start_idx);
         }
 
-        // Advance last_used_idx to match start_idx by polling in a 2nd queue or resetting:
         // Exercise 40 iterations (>2.5x ring size) starting from 0 first.
         let mut q2: SplitVirtqueue<16> = unsafe {
             SplitVirtqueue::from_raw(

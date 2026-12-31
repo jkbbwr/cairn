@@ -1,14 +1,14 @@
 //! High-level Cairn OS application runtime C ABI (`cairn_app_*`, buffered I/O,
 //! `cairn_store_get`/`put`, `cairn_fs_read`/`write`, clock/sleep, and capability grants).
 //!
-//! 100% backwards-compatible with all existing `cairn-sys` / `cairn-libc` / `micropython`
-//! symbols, while supporting multi-chunk streaming over `cairn.proc.v1` for files and
-//! objects larger than a single shared `BufferSlab` slot.
+//! Supports multi-chunk streaming over `cairn.proc.v1` for files and objects larger than
+//! a single shared `BufferSlab` slot.
 
 use core::ffi::{CStr, c_char, c_int};
 use core::mem::size_of;
 use core::ptr::NonNull;
 use core::slice;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use cairn_abi::{
     CapId, ConsumerControl, Cqe, PAGE_SIZE, ProducerControl, RingProducer, Sqe, enter_flags, errno,
@@ -161,6 +161,14 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
     }
 
     let mut rt = unsafe { Runtime::from_bootstrap(boot) };
+    // Cache the read-only ClockVdsoPage VA lock-free so `cairn_clock_ns()` avoids
+    // acquiring the `RUNTIME` spinlock.
+    if let Some(page) = rt.clock_vdso_page() {
+        CLOCK_VDSO_PAGE_VA.store(
+            page as *const cairn_abi::ClockVdsoPage as usize,
+            Ordering::Release,
+        );
+    }
     let raw_proc = unsafe { ProcClient::from_bootstrap(rt.bootstrap()) };
     let net_direct = raw_proc.as_ref().and_then(|p| {
         let prop_u64 = |k: &str| match p.prop_by_key(k) {
@@ -292,6 +300,7 @@ pub unsafe extern "C" fn cairn_app_init(boot_ptr: usize, heap_bytes: usize) -> i
     }
 
     crate::l0::env_overlay_reset();
+    crate::l0::init_vcore0_tls(&mut rt);
     RUNTIME.with_lock(|slot| {
         *slot = Some(AppState::new(rt, proc, net_direct));
     });
@@ -353,6 +362,15 @@ pub extern "C" fn cairn_app_is_interactive() -> i32 {
         Some(state) => state
             .with_launch_view(|v| i32::from((v.flags() & LAUNCH_FLAG_INTERACTIVE) != 0))
             .unwrap_or(0),
+        None => 0,
+    })
+}
+
+/// Returns the current Cairn domain ID (used as `std::process::id()`).
+#[unsafe(no_mangle)]
+pub extern "C" fn cairn_app_pid() -> u32 {
+    RUNTIME.with_lock(|slot| match slot.as_ref() {
+        Some(state) => state.rt.bootstrap().domain_id,
         None => 0,
     })
 }
@@ -762,10 +780,21 @@ pub unsafe extern "C" fn cairn_fs_read_at(
     })
 }
 
-/// Returns the monotonic kernel timestamp in nanoseconds via `OP_SYS_INFO(3)`
-/// (or `0` if uninitialized / unavailable).
+/// Lock-free cached address of Ring-0's read-only [`ClockVdsoPage`] (`0` if unmapped).
+static CLOCK_VDSO_PAGE_VA: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the monotonic kernel timestamp in nanoseconds via lock-free Clock vDSO
+/// (falling back to `RUNTIME` / `OP_SYS_INFO(3)` if unmapped).
 #[unsafe(no_mangle)]
 pub extern "C" fn cairn_clock_ns() -> u64 {
+    let va = CLOCK_VDSO_PAGE_VA.load(Ordering::Acquire);
+    if va != 0 {
+        // SAFETY: `CLOCK_VDSO_PAGE_VA` is published only after `ClockVdso::map()` validates
+        // `CLOCK_VDSO_MAGIC` on Ring-0's permanently mapped read-only vDSO page.
+        if let Some(ns) = unsafe { (&*(va as *const cairn_abi::ClockVdsoPage)).read_mono_ns() } {
+            return ns;
+        }
+    }
     RUNTIME.with_lock(|slot| match slot.as_mut() {
         Some(state) => state.rt.monotonic_ns(),
         None => 0,

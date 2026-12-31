@@ -145,13 +145,31 @@ pub fn update_fallback_mono(now_ns: u64) {
     }
 }
 
-/// Refreshes the vDSO wall-clock Unix seconds + monotonic timestamp anchor.
+/// Refreshes the vDSO wall-clock Unix seconds + monotonic timestamp anchor under
+/// `ClockVdsoPage::seq` seqlock bracketing so userspace readers never observe a torn pair.
 #[inline]
 pub fn update_wall_clock(unix_secs: u64, mono_ns: u64) {
+    static WALL_SEQ_LOCK: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
     if let Some(page) = vdso_page() {
         if unix_secs > 0 {
-            page.wall_mono_ns.store(mono_ns, Ordering::Release);
-            page.wall_unix_secs.store(unix_secs, Ordering::Release);
+            let saved_irq = crate::arch::irq_save_disable();
+            while WALL_SEQ_LOCK
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            let seq = page.seq.load(Ordering::Relaxed);
+            page.seq.store(seq.wrapping_add(1) | 1, Ordering::Release);
+            core::sync::atomic::fence(Ordering::Release);
+            page.wall_mono_ns.store(mono_ns, Ordering::Relaxed);
+            page.wall_unix_secs.store(unix_secs, Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
+            page.seq
+                .store((seq.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
+            WALL_SEQ_LOCK.store(false, Ordering::Release);
+            crate::arch::irq_restore(saved_irq);
         }
         page.fallback_mono_ns.fetch_max(mono_ns, Ordering::Release);
     }

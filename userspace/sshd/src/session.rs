@@ -635,7 +635,7 @@ mod tests {
                 |op| op == pty_op::SHUTDOWN,
                 |st, srv, _sys, sqe, err| st.handle_sqe(srv, &sqe, err),
             );
-            // Verify sshd cleanly closed both master & slave tokens before shutdown!
+            // Verify sshd cleanly closed both master & slave tokens before shutdown.
             assert_eq!(table.active_count(), 0);
         });
 

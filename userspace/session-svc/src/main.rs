@@ -51,12 +51,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap before allocating engine tables.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Map read-only ClockVdsoPage for zero-syscall monotonic idle timers & crypto hwcap.
     let clock = ClockVdso::map(&mut sys, &mut next_ud);
     if let Some(hwcap) = clock.hwcap() {
         init_crypto_hwcap(hwcap);
@@ -71,7 +69,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     // Bootstrap channel is paired with the system supervisor (`init`, Admin privilege).
     let is_admin = true;
 
-    // 3. Serve `cairn.session.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
 

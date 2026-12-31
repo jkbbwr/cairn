@@ -600,7 +600,7 @@ int rand(void) {
 }
 
 /* -------------------------------------------------------------------------
- * Fast O(n log n) Introsort qsort (word-wide swaps) & binary search
+ * O(n log n) Introsort qsort (word-wide swaps) & binary search
  * ------------------------------------------------------------------------- */
 
 static inline void swap_elems(unsigned char *a, unsigned char *b, size_t size) {
@@ -677,11 +677,36 @@ static void heapsort_range(unsigned char *arr, size_t nmemb, size_t size,
 
 static void insertion_sort_range(unsigned char *arr, size_t nmemb, size_t size,
                                  int (*compar)(const void *, const void *)) {
-    for (size_t i = 1U; i < nmemb; ++i) {
-        size_t j = i;
-        while (j > 0U && compar(arr + (j - 1U) * size, arr + j * size) > 0) {
-            swap_elems(arr + (j - 1U) * size, arr + j * size, size);
-            --j;
+    if (size <= 64U) {
+        unsigned char tmp[64];
+        unsigned char *cur = arr + size;
+        unsigned char *end = arr + nmemb * size;
+        for (; cur < end; cur += size) {
+            unsigned char *prev = cur - size;
+            if (compar(prev, cur) <= 0) {
+                continue;
+            }
+            memcpy(tmp, cur, size);
+            unsigned char *hole = cur;
+            do {
+                memcpy(hole, prev, size);
+                hole = prev;
+                if (hole == arr) {
+                    break;
+                }
+                prev -= size;
+            } while (compar(prev, tmp) > 0);
+            memcpy(hole, tmp, size);
+        }
+        return;
+    }
+    unsigned char *cur = arr + size;
+    unsigned char *end = arr + nmemb * size;
+    for (; cur < end; cur += size) {
+        unsigned char *j = cur;
+        while (j > arr && compar(j - size, j) > 0) {
+            swap_elems(j - size, j, size);
+            j -= size;
         }
     }
 }
@@ -710,38 +735,38 @@ static void introsort_range(unsigned char *arr, size_t nmemb, size_t size, int d
             swap_elems(md, hi, size);
         }
 
-        /* Hoare-style 3-way-friendly partition around pivot at `hi`. */
+        /* Pointer-stepping partition around pivot at `hi` (skips already-ordered `lo`). */
         unsigned char *pivot = hi;
-        size_t i = 0U;
-        size_t j = nmemb - 1U;
+        unsigned char *pi = arr + size;
+        unsigned char *pj = hi;
         for (;;) {
-            while (i < j && compar(arr + i * size, pivot) < 0) {
-                ++i;
+            while (pi < pj && compar(pi, pivot) < 0) {
+                pi += size;
             }
-            while (j > i && compar(arr + (j - 1U) * size, pivot) >= 0) {
-                --j;
+            while (pj > pi && compar(pj - size, pivot) >= 0) {
+                pj -= size;
             }
-            if (i >= j) {
+            if (pi >= pj) {
                 break;
             }
-            swap_elems(arr + i * size, arr + (j - 1U) * size, size);
-            ++i;
-            --j;
+            pj -= size;
+            swap_elems(pi, pj, size);
+            pi += size;
         }
-        swap_elems(arr + i * size, pivot, size);
+        swap_elems(pi, pivot, size);
 
         /* Recurse on the smaller partition and loop on the larger for O(log n) stack. */
-        size_t left_n = i;
-        size_t right_n = nmemb - i - 1U;
+        size_t left_n = (size_t)(pi - arr) / size;
+        size_t right_n = nmemb - left_n - 1U;
         if (left_n < right_n) {
             if (left_n > 1U) {
                 introsort_range(arr, left_n, size, depth_limit, compar);
             }
-            arr += (i + 1U) * size;
+            arr = pi + size;
             nmemb = right_n;
         } else {
             if (right_n > 1U) {
-                introsort_range(arr + (i + 1U) * size, right_n, size, depth_limit, compar);
+                introsort_range(pi + size, right_n, size, depth_limit, compar);
             }
             nmemb = left_n;
         }

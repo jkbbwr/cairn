@@ -17,3 +17,6 @@ cairn-svc.workspace = true
 
 [build-dependencies]
 cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "fs,store,net,proc"

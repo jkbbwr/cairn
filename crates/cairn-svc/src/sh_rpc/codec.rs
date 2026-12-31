@@ -295,6 +295,42 @@ pub mod sh_op {
 
     /// Admin-only: graceful system poweroff (`args[1] = 0`) or reboot (`args[1] = 1`, `args[0] = exit_code`).
     pub const SYSTEM_SHUTDOWN: u16 = 58;
+
+    /// Admin-only (SAK): list pending SAK Inbox requests as formatted UTF-8 text in slot 1.
+    /// `aux32` returns the current pending count.
+    pub const SAK_INBOX_LIST: u16 = 59;
+
+    /// Admin-only (SAK): approve (`args[1] = 1`) or deny (`args[1] = 0`) pending request
+    /// `args[0] = req_id` with ephemeral scope `args[2] = perm_scope::ONCE | THIS_RUN`.
+    /// Response text written into slot 1.
+    pub const SAK_INBOX_DECIDE: u16 = 60;
+
+    /// Admin-only (SAK): list active ephemeral grants on live domains as UTF-8 text in slot 1.
+    pub const SAK_GRANTS_LIST: u16 = 61;
+
+    /// Admin-only (SAK): list and live-verify signed launch-time `CapAttestation` records
+    /// from `/ext4/etc/caps/` and `store-svc` into slot 1.
+    pub const SAK_CAP_LIST: u16 = 62;
+
+    /// Admin-only (SAK): hash binary `path: str16` and Ed25519-sign a `CapAttestation` with
+    /// `caps_spec: str16` (slot 0), writing `/ext4/etc/caps/<name>.attest` + audit log.
+    pub const SAK_CAP_SET: u16 = 63;
+
+    /// Admin-only (SAK): revoke/delete a signed `CapAttestation` for `target: str16` (slot 0).
+    pub const SAK_CAP_REVOKE: u16 = 64;
+
+    /// User-shell capability elevation request (`vouch`): computes all missing capabilities for
+    /// `prog` + `args` + optional `extra_caps`, submits a SAK Inbox request (lighting `[SAK:N]`),
+    /// and returns `(req_id: u64, state: u8, caps_summary: str16)` in slot 1.
+    /// `req_id == 0` indicates no capabilities are missing and the command can run directly.
+    pub const VOUCH_REQUEST: u16 = 65;
+
+    /// Non-blocking poll for an in-flight `vouch` SAK Inbox request (`args[0] = req_id`).
+    /// Completion: `Cqe { result: perm_state as i64, aux32: granted_scope as u32, aux64: 0 }`.
+    pub const VOUCH_POLL: u16 = 66;
+
+    /// Cancel a pending `vouch` SAK Inbox request (`args[0] = req_id`, e.g. on `Ctrl+C`).
+    pub const VOUCH_CANCEL: u16 = 67;
 }
 
 /// Fixed 32-byte non-privileged system summary returned by [`sh_op::SYS_INFO`].

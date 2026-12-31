@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` SNTP v4 (RFC 4330) client packet codec and
+//! `#![no_std]` SNTP v4 (RFC 4330) client packet codec and
 //! proleptic Gregorian UTC calendar formatting.
 
 use core::fmt;

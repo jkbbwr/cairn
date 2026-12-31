@@ -47,7 +47,7 @@ build_arch() {
         -fPIE
         -ffunction-sections
         -fdata-sections
-        -Os
+        -O2
         -Wall
         -Wextra
         -Werror

@@ -47,7 +47,7 @@ fn verify_2m_huge_page_support() {
     let mut vs = VSpace::new(1).expect("VSpace::new for 2MiB self-test");
     let flags = MapFlags::USER | MapFlags::READ | MapFlags::WRITE;
 
-    // 1. Map 2 MiB huge page and verify translation across start, middle, and tail offsets.
+    // Map 2 MiB huge page and verify translation across start, middle, and tail offsets.
     vs.map_2m_page(TEST_VA, block_pa, flags)
         .expect("VSpace::map_2m_page failed");
     assert_eq!(vs.translate(TEST_VA), Some(block_pa));
@@ -60,12 +60,12 @@ fn verify_2m_huge_page_support() {
         Some(block_pa.add(HUGE_BYTES - PAGE_SIZE as u64))
     );
 
-    // 2. Direct 2 MiB unmap clears the huge page without splitting.
+    // Direct 2 MiB unmap clears the huge page without splitting.
     assert_eq!(vs.unmap_2m_page(TEST_VA), Some(block_pa));
     assert_eq!(vs.translate(TEST_VA), None);
     assert_eq!(vs.translate(TEST_VA + 0x10_0000), None);
 
-    // 3. Re-map as 2 MiB, then unmap a single 4 KiB page inside it to verify clean splitting.
+    // Re-map as 2 MiB, then unmap a single 4 KiB page inside it to verify splitting.
     vs.map_2m_page(TEST_VA, block_pa, flags)
         .expect("VSpace::map_2m_page (split test) failed");
     let hole_va = TEST_VA + PAGE_SIZE as u64;
@@ -81,7 +81,7 @@ fn verify_2m_huge_page_support() {
         Some(block_pa.add(HUGE_BYTES - PAGE_SIZE as u64))
     );
 
-    // 4. Unmap remaining range, free page tables + 2 MiB block, and verify zero frame leaks.
+    // Unmap remaining range, free page tables and 2 MiB block, and verify no frame leaks.
     vs.unmap_range(TEST_VA, HUGE_PAGES);
     assert_eq!(vs.translate(TEST_VA), None);
     vs.free_page_tables();

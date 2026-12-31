@@ -2,7 +2,7 @@
 //!
 //! Tokenizes the input line while preserving every whitespace byte verbatim so that
 //! visible display width matches `buf.chars().count()` and cursor column math stays
-//! 100% exact.
+//! exact.
 
 use alloc::string::String;
 
@@ -23,7 +23,7 @@ pub const BLUE: &str = "\x1b[34m";
 pub const DIM_GRAY: &str = "\x1b[90m";
 pub const BOLD_WHITE: &str = "\x1b[1;37m";
 
-/// Legacy empty fallback slice; live executables are discovered dynamically from `cairn-store`
+/// Empty fallback slice; live executables are discovered dynamically from `cairn-store`
 /// (`kind=bin`) and `initrd` via `CompletionContext::initrd_bins` and passed in `known_programs`.
 pub const KNOWN_INITRD_PROGRAMS: &[&str] = &[];
 

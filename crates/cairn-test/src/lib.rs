@@ -74,7 +74,7 @@ pub use cairn_abi::{
     FlightRecorderPage, PAGE_SIZE, ProducerControl, Sqe, TrustTier, cap_rights, cqe_flags,
     enter_flags, errno, fault_reply, flight_event, iommu_kind, opcode, pci_query, sqe_flags,
 };
-pub use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter};
+pub use cairn_rt::{SlabView, SystemRing, UserBootstrap, ring_enter, sqe_domain_set_name};
 
 /// Dedicated `BufferSlab` slot index reserved for zero-copy `OP_CONSOLE_WRITE`.
 pub const CONSOLE_SLAB_SLOT_IDX: u32 = 0;

@@ -1,4 +1,4 @@
-//! Zero-dependency procedural macros for Cairn OS userspace applications (`#[cairn::main]`).
+//! Procedural macros for Cairn OS userspace applications (`#[cairn::main]`).
 //!
 //! Generates the bare-metal `_start` entry point in `.text._start`, installs a demand-zero
 //! `#[global_allocator]` (`cairn::DemandZeroHeap`) unless `no_heap` is specified, installs a
@@ -158,7 +158,7 @@ fn parse_fn_header(tokens: &[SimpleToken]) -> Option<FnHeader> {
 fn render_glue(heap_cfg: &HeapConfig, header: &FnHeader) -> String {
     let fn_name = &header.name;
     if !header.is_async {
-        // Preserve 100% of existing sync `fn main()` generated code unchanged.
+        // Sync `fn main()` entry-point expansion.
         return match heap_cfg {
             HeapConfig::Bytes(bytes) => format!(
                 r#"

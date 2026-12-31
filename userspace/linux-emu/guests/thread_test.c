@@ -95,7 +95,7 @@ static int test_mmap_fixed_and_relro(void) {
         fprintf(stderr, "FAIL: RELRO page content corrupted\n");
         return 5;
     }
-    /* Second page must still be writable! */
+    /* Second page must still be writable. */
     mid[page + 1] = 0x55;
     if (mid[page] != 0x7F || mid[page + 1] != 0x55) {
         fprintf(stderr, "FAIL: post-RELRO RW page content corrupted\n");

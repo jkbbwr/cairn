@@ -179,8 +179,37 @@ fn unquote_toml_str(raw: &str) -> Option<String> {
     None
 }
 
+fn strip_toml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
 fn parse_toml_value(raw: &str) -> Option<String> {
-    let s = raw.trim();
+    let s = strip_toml_inline_comment(raw).trim();
     if let Some(q) = unquote_toml_str(s) {
         return Some(q);
     }
@@ -200,12 +229,10 @@ fn parse_toml_value(raw: &str) -> Option<String> {
         }
         return Some(parts.join(","));
     }
-    // Strip trailing inline comment for bare values.
-    let bare = s.split('#').next().unwrap_or("").trim();
-    if bare.is_empty() {
+    if s.is_empty() {
         None
     } else {
-        Some(String::from(bare))
+        Some(String::from(s))
     }
 }
 
@@ -308,6 +335,23 @@ pub fn load_workspace_cairn_metadata(
     if ports_dir.is_dir() {
         let rd = fs::read_dir(&ports_dir)
             .map_err(|e| format!("failed to read '{}': {e}", ports_dir.display()))?;
+        for entry in rd.flatten() {
+            let meta_toml = entry.path().join("cairn-meta.toml");
+            if !meta_toml.is_file() {
+                continue;
+            }
+            let text = fs::read_to_string(&meta_toml)
+                .map_err(|e| format!("failed to read '{}': {e}", meta_toml.display()))?;
+            if let Some((bin, tags)) = parse_port_cairn_meta(&text) {
+                map.insert(bin, tags);
+            }
+        }
+    }
+
+    let sdk_dir = root.join("sdk");
+    if sdk_dir.is_dir() {
+        let rd = fs::read_dir(&sdk_dir)
+            .map_err(|e| format!("failed to read '{}': {e}", sdk_dir.display()))?;
         for entry in rd.flatten() {
             let meta_toml = entry.path().join("cairn-meta.toml");
             if !meta_toml.is_file() {
@@ -699,7 +743,7 @@ pub fn run_tag(opts: &TagOptions) -> Result<String, String> {
     ))
 }
 
-/// Formats [`PackSummary`] as a crisp human-readable summary line.
+/// Formats [`PackSummary`] as a human-readable summary line.
 pub fn format_pack_summary(image_path: &Path, summary: &PackSummary) -> String {
     let action = if summary.formatted {
         "formatted & packed"
@@ -1297,7 +1341,7 @@ mod tests {
         let tmp = TempDir::new("unformatted");
         let img = tmp.path.join("store.img");
 
-        // Pre-create a zeroed (unformatted) file, simulating legacy `dd`.
+        // Pre-create a zeroed (unformatted) file.
         let f = File::create(&img).unwrap();
         f.set_len(2 * BYTES_PER_MIB).unwrap();
         drop(f);

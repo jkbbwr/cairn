@@ -1,24 +1,24 @@
 //! Compact `#![no_std]` bitmap fonts for Cairn OS:
-//! - Legacy 8×8 printable ASCII bitmap font (`0x20..=0x7E`, [`FONT_8X8`], [`glyph`])
-//! - Crisp VGA-style 8×16 bitmap font ([`GLYPH_8X16_W`], [`GLYPH_8X16_H`], [`glyph_8x16`])
+//! - 8×8 printable ASCII bitmap font (`0x20..=0x7E`, [`FONT_8X8`], [`glyph`])
+//! - VGA-style 8×16 bitmap font ([`GLYPH_8X16_W`], [`GLYPH_8X16_H`], [`glyph_8x16`])
 //!   covering printable ASCII (`0x20..=0x7E`), UI arrows & symbols (`▸▾◂▴→←↑↓•●○✓✗…—·`),
 //!   programmatic box-drawing (`U+2500..=U+257F`, single/heavy/double/rounded), and
 //!   block elements & sparklines (`U+2580..=U+259F`).
 //!
 //! Each glyph row is packed MSB-first: bit `7 - col` selects column `col` (`0..8`).
 
-/// Legacy 8×8 glyph width in pixels.
+/// 8×8 glyph width in pixels.
 pub const FONT_WIDTH: usize = 8;
-/// Legacy 8×8 glyph height in pixels.
+/// 8×8 glyph height in pixels.
 pub const FONT_HEIGHT: usize = 8;
 /// Alias for [`FONT_WIDTH`].
 pub const GLYPH_W: usize = FONT_WIDTH;
 /// Alias for [`FONT_HEIGHT`].
 pub const GLYPH_H: usize = FONT_HEIGHT;
 
-/// Crisp 8×16 glyph width in pixels.
+/// 8×16 glyph width in pixels.
 pub const GLYPH_8X16_W: usize = 8;
-/// Crisp 8×16 glyph height in pixels.
+/// 8×16 glyph height in pixels.
 pub const GLYPH_8X16_H: usize = 16;
 
 /// First printable ASCII codepoint in the ASCII tables (`' '`).
@@ -239,7 +239,7 @@ pub const FONT_8X8: [[u8; FONT_HEIGHT]; FONT_GLYPH_COUNT] = [
     [0x36, 0x6C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
 ];
 
-/// Crisp VGA-style 8×16 bitmap table for printable ASCII characters (`0x20..=0x7E`).
+/// VGA-style 8×16 bitmap table for printable ASCII characters (`0x20..=0x7E`).
 ///
 /// Metrics:
 /// - Cap height & ascenders: rows `2..=11` (10 px)
@@ -449,7 +449,7 @@ enum LineStyle {
     Double,
 }
 
-/// Generates a pixel-perfect 8×16 bitmap for a box-drawing character from its four arm
+/// Generates an 8×16 bitmap for a box-drawing character from its four arm
 /// styles `(up, right, down, left)`.
 ///
 /// Alignment:
@@ -1034,7 +1034,7 @@ pub const fn glyph(ch: char) -> &'static [u8; FONT_HEIGHT] {
     }
 }
 
-/// Backward-compatible alias for [`glyph`].
+/// Alias for [`glyph`].
 #[inline]
 pub const fn glyph_bitmap(ch: char) -> &'static [u8; FONT_HEIGHT] {
     glyph(ch)
@@ -1050,7 +1050,7 @@ pub const fn glyph_pixel(ch: char, col: usize, row: usize) -> bool {
     ((bits >> (7 - col)) & 1) != 0
 }
 
-/// Returns a crisp 8×16 bitmap for `ch`:
+/// Returns an 8×16 bitmap for `ch`:
 /// - All printable ASCII (`0x20..=0x7E`) with proper descenders and VGA proportions
 /// - UI prompt/arrow/status symbols (`▸▾◂▴▶▼◀▲→←↑↓•●○✓✗…—·`)
 /// - Full Unicode Box Drawing (`U+2500..=U+257F`, single/heavy/double/rounded)

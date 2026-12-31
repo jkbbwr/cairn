@@ -20,8 +20,8 @@ use cairn_svc::audio::{
     audio_op, audio_rights,
 };
 use cairn_svc::{
-    ClientSlotConfig, ClientSlotTable, DEFAULT_MAX_BATCH, RpcServer, ServerAction,
-    attach_bootstrap_or_endpoint,
+    ClientSlotConfig, ClientSlotTable, DEFAULT_MAX_BATCH, RpcServer, SVC_OP_DESCRIBE,
+    ServerAction, attach_bootstrap_or_endpoint,
 };
 
 #[global_allocator]
@@ -42,7 +42,12 @@ const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
     default_slot_size: 0,
 };
 
-type AudioClientTable = ClientSlotTable<u32, MAX_AUDIO_CLIENTS>;
+struct AudioClientMeta {
+    rights: u32,
+    pending_cqe: Option<Cqe>,
+}
+
+type AudioClientTable = ClientSlotTable<AudioClientMeta, MAX_AUDIO_CLIENTS>;
 
 const SYS_UD_DOORBELL_BASE: u64 = 0x6175_0000_0000_0000;
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_2500;
@@ -177,7 +182,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         if batch_len > 0 {
             let mut should_shutdown = false;
             for &(sqe, err) in &batch[..batch_len] {
-                let status = hw_status(hda.as_ref());
+                let status = if sqe.opcode == audio_op::INFO || sqe.opcode == SVC_OP_DESCRIBE {
+                    hw_status(hda.as_ref())
+                } else {
+                    AudioHwStatus::default()
+                };
                 let reply = match sqe.opcode {
                     audio_op::ATTACH_CLIENT => {
                         let slot = sqe.args[0] as usize;
@@ -191,7 +200,12 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             sqe.cap_or_grant,
                             seq_token,
                             0,
-                            |_, _, _| Ok(rights),
+                            |_, _, _| {
+                                Ok(AudioClientMeta {
+                                    rights,
+                                    pending_cqe: None,
+                                })
+                            },
                         ) {
                             Ok(()) => errno::OK,
                             Err(e) => e,
@@ -237,20 +251,47 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // Poll all attached direct client channels (enforcing per-slot attenuated rights).
+        // Never call unbounded `push_cqe_retry` on direct clients: bound popped SQEs to
+        // available CQ slots and stash any undeliverable CQE so a stalled/malicious client
+        // cannot freeze HDA DMA pumping or starve other clients.
         for slot in 0..MAX_AUDIO_CLIENTS {
             let Some(c) = clients.get_mut(slot) else {
                 continue;
             };
-            let (cbatch, clen) =
-                c.server
-                    .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, AudioRouter::prepare_sqe);
-            if clen == 0 {
+            let mut client_did_work = false;
+            if let Some(pending) = c.meta.pending_cqe {
+                if c.server.peer_mut().push_cqe(pending).is_ok() {
+                    c.meta.pending_cqe = None;
+                    client_did_work = true;
+                } else {
+                    c.server.peer_mut().flush_cq();
+                    continue;
+                }
+            }
+
+            let cq_free = c.server.peer_mut().cq_free_slots() as usize;
+            if cq_free == 0 {
+                if client_did_work {
+                    c.server.commit_and_notify(&mut sys);
+                }
                 continue;
             }
+
             let owner_id = slot + 1;
-            let rights = c.meta;
-            for &(sqe, err) in &cbatch[..clen] {
-                let status = hw_status(hda.as_ref());
+            let rights = c.meta.rights;
+            let max_pop = cq_free.min(DEFAULT_MAX_BATCH);
+            for _ in 0..max_pop {
+                let (cbatch, clen) = c.server.poll_batch::<1>(|_| false, AudioRouter::prepare_sqe);
+                if clen == 0 {
+                    break;
+                }
+                client_did_work = true;
+                let (sqe, err) = cbatch[0];
+                let status = if sqe.opcode == audio_op::INFO || sqe.opcode == SVC_OP_DESCRIBE {
+                    hw_status(hda.as_ref())
+                } else {
+                    AudioHwStatus::default()
+                };
                 let reply = match sqe.opcode {
                     audio_op::ATTACH_CLIENT | audio_op::DETACH_CLIENT | audio_op::SHUTDOWN => {
                         Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
@@ -266,9 +307,14 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                         ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
                     },
                 };
-                c.server.push_cqe_retry(reply);
+                if c.server.peer_mut().push_cqe(reply).is_err() {
+                    c.meta.pending_cqe = Some(reply);
+                    break;
+                }
             }
-            c.server.commit_and_notify(&mut sys);
+            if client_did_work {
+                c.server.commit_and_notify(&mut sys);
+            }
         }
 
         // Pump hardware playback DMA ring from software mixer with low-latency pacing.
@@ -331,8 +377,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 }
             } else if ctrl.output_running() {
                 if router.mixer().unpaused_playback_count() == 0 {
-                    // All playback streams are paused or closed -> stop DMA immediately for crisp
-                    // zero-lag Pause response in interactive apps (tracker, games).
+                    // All playback streams are paused or closed -> stop DMA immediately for
+                    // immediate pause response.
                     ctrl.stop_output();
                     last_lpib_advance_ns = 0;
                     drained_since_ns = 0;
@@ -376,8 +422,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
 
-        // Only use the 4 ms active DMA timer while audio is actually playing/capturing or
-        // draining; idle connected clients wake us instantaneously via doorbell in OP_WAIT_ANY.
+        // Only use the 4 ms active DMA timer while audio is playing, capturing, or
+        // draining; idle connected clients wake immediately via doorbell in OP_WAIT_ANY.
         let park_ns = if has_play
             || has_cap
             || hda.as_ref().is_some_and(HdaController::output_running)

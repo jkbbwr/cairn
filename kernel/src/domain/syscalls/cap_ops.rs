@@ -13,7 +13,10 @@ use cairn_core::flight::emit_flight;
 use cairn_core::qsbr::RetiredItem;
 use cairn_core::quota::QuotaId;
 
-use crate::domain::state::{IPC_STATE, PENDING_WAIT_DEADLINES, QUOTAS};
+use crate::domain::state::{
+    IOMMU_DOMAINS_COUNT, IPC_STATE, IRQ_STATE, QUOTAS, sync_dma_drain_deadline,
+    sync_escrow_expiry_deadline,
+};
 use crate::domain::{KernelRuntime, decode_vcore_obj_id};
 
 impl KernelRuntime {
@@ -117,6 +120,9 @@ impl KernelRuntime {
             self.domains[domain_idx]
                 .mem
                 .unregister_doorbell_cap(root_cap.raw());
+            self.domains[domain_idx]
+                .mem
+                .unregister_irq_cap(root_cap.raw());
             return Cqe::simple(sqe.user_data, 1, 0);
         }
 
@@ -145,6 +151,7 @@ impl KernelRuntime {
                     if let Some(dom) = domains.iter_mut().find(|d| d.id == target.domain_id) {
                         let _ = dom.cspace.remove(target.cap_id);
                         dom.mem.unregister_doorbell_cap(target.cap_id.raw());
+                        dom.mem.unregister_irq_cap(target.cap_id.raw());
                     }
                     escrow.purge_cdt_node(target.node.0);
                     qsbr.retire(RetiredItem::CdtNode(target.node.0));
@@ -152,8 +159,11 @@ impl KernelRuntime {
                     // (`is_owner == true`, set solely at `insert_root`) is revoked, preventing
                     // sibling derivatives reparented by `OP_CAP_CLOSE` from prematurely
                     // destroying shared objects.
-                    if target.is_owner {
-                        if let Some(k) = CapKind::from_tag(target.kind_tag) {
+                    if let Some(k) = CapKind::from_tag(target.kind_tag) {
+                        if k == CapKind::Irq {
+                            revoked_irqs.push((target.domain_id, target.object_id as u32));
+                        }
+                        if target.is_owner {
                             match k {
                                 CapKind::Domain => revoked_domains.push(target.object_id as u32),
                                 CapKind::VCore => revoked_vcores.push(target.object_id),
@@ -171,9 +181,6 @@ impl KernelRuntime {
                                 }
                                 CapKind::CapEndpoint => {
                                     revoked_endpoints.push(target.object_id);
-                                }
-                                CapKind::Irq => {
-                                    revoked_irqs.push((target.domain_id, target.object_id as u32));
                                 }
                                 _ => {}
                             }
@@ -240,12 +247,19 @@ impl KernelRuntime {
         }
         if self.escrow.is_empty() {
             self.earliest_escrow_expiry_ns = u64::MAX;
+            sync_escrow_expiry_deadline(u64::MAX);
         }
         for (dom_id, hw_irq) in revoked_irqs {
-            self.irq_watches
-                .retain(|w| !(w.domain_id == dom_id && w.hw_irq == hw_irq));
-            if !self.irq_watches.iter().any(|w| w.hw_irq == hw_irq) {
-                crate::arch::mask_external_irq(hw_irq);
+            let didx_opt = self.find_domain_idx(dom_id);
+            let still_has_cap = didx_opt
+                .is_some_and(|didx| self.domains[didx].mem.has_irq_cap_for(hw_irq));
+            if !still_has_cap {
+                if let Some(didx) = didx_opt {
+                    self.set_domain_pci_intx_for_irq(didx, hw_irq, false);
+                }
+                if IRQ_STATE.lock().remove_watch(dom_id, hw_irq) {
+                    crate::arch::mask_external_irq(hw_irq);
+                }
             }
         }
         for qid in revoked_quotas {
@@ -312,6 +326,7 @@ impl KernelRuntime {
             if matching.is_empty() {
                 crate::hw::iommu::with_backend(|be| be.free_domain(iommu_dom));
                 self.iommu_devices.retain(|&(dom, _)| dom != iommu_dom);
+                IOMMU_DOMAINS_COUNT.store(self.iommu_devices.len() as u32, Ordering::Relaxed);
                 self.revoked_iommu_domains.retain(|&dom| dom != iommu_dom);
                 continue;
             }
@@ -347,7 +362,7 @@ impl KernelRuntime {
                 let drain_dl = now_ns.saturating_add(DEFAULT_DMA_DRAIN_WINDOW_NS);
                 self.earliest_dma_drain_deadline_ns =
                     self.earliest_dma_drain_deadline_ns.min(drain_dl);
-                PENDING_WAIT_DEADLINES.fetch_min(drain_dl, Ordering::AcqRel);
+                sync_dma_drain_deadline(self.earliest_dma_drain_deadline_ns);
                 if let Some(owner_idx) = self.find_domain_idx(owner_id) {
                     if !self.domains[owner_idx].is_dead() {
                         let revoke_cqe = Cqe {
@@ -368,19 +383,68 @@ impl KernelRuntime {
         let cap_id = CapId(sqe.cap_or_grant);
         match self.domains[domain_idx].cspace.remove(cap_id) {
             Ok(removed) => {
-                self.domains[domain_idx]
-                    .mem
-                    .unregister_doorbell_cap(cap_id.raw());
+                if removed.kind == CapKind::Doorbell {
+                    self.domains[domain_idx]
+                        .mem
+                        .unregister_doorbell_cap(cap_id.raw());
+                } else if removed.kind == CapKind::Irq {
+                    self.domains[domain_idx]
+                        .mem
+                        .unregister_irq_cap(cap_id.raw());
+                }
                 let mut closed_owner = false;
                 if removed.cdt_node != NO_CDT_NODE {
-                    let _ = self.escrow.purge_cdt_node(removed.cdt_node);
-                    if self.escrow.is_empty() {
-                        self.earliest_escrow_expiry_ns = u64::MAX;
+                    if removed.kind == CapKind::IommuDomain {
+                        if let Ok(mut job) = self.cdt.begin_revoke(CdtNodeId(removed.cdt_node)) {
+                            let domains = &mut self.domains;
+                            let escrow = &mut self.escrow;
+                            let qsbr = &mut self.qsbr;
+                            loop {
+                                let progress = self.cdt.step_revoke(
+                                    &mut job,
+                                    DEFAULT_REVOKE_QUANTUM,
+                                    |target| {
+                                        if let Some(dom) =
+                                            domains.iter_mut().find(|d| d.id == target.domain_id)
+                                        {
+                                            let _ = dom.cspace.remove(target.cap_id);
+                                        }
+                                        escrow.purge_cdt_node(target.node.0);
+                                        qsbr.retire(RetiredItem::CdtNode(target.node.0));
+                                        if target.is_owner {
+                                            closed_owner = true;
+                                        }
+                                    },
+                                );
+                                if matches!(progress, RevokeProgress::Done { .. }) {
+                                    break;
+                                }
+                            }
+                            if self.escrow.is_empty() {
+                                self.earliest_escrow_expiry_ns = u64::MAX;
+                                sync_escrow_expiry_deadline(u64::MAX);
+                            }
+                        }
+                    } else {
+                        let _ = self.escrow.purge_cdt_node(removed.cdt_node);
+                        if self.escrow.is_empty() {
+                            self.earliest_escrow_expiry_ns = u64::MAX;
+                            sync_escrow_expiry_deadline(u64::MAX);
+                        }
+                        if let Ok(closed) = self.cdt.close_node(CdtNodeId(removed.cdt_node)) {
+                            closed_owner = closed.is_owner;
+                        }
                     }
-                    if let Ok(closed) = self.cdt.close_node(CdtNodeId(removed.cdt_node)) {
-                        closed_owner = closed.is_owner;
+                }
+                if removed.kind == CapKind::Irq {
+                    let dom_id = self.domains[domain_idx].id;
+                    let hw_irq = removed.object_id as u32;
+                    if !self.domains[domain_idx].mem.has_irq_cap_for(hw_irq) {
+                        self.set_domain_pci_intx_for_irq(domain_idx, hw_irq, false);
+                        if IRQ_STATE.lock().remove_watch(dom_id, hw_irq) {
+                            crate::arch::mask_external_irq(hw_irq);
+                        }
                     }
-                    self.qsbr.retire(RetiredItem::CdtNode(removed.cdt_node));
                 }
                 if removed.kind == CapKind::IommuDomain && closed_owner {
                     self.teardown_iommu_domains(alloc::vec![removed.object_id as u32]);

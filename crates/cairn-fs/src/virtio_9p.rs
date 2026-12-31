@@ -2377,7 +2377,7 @@ mod tests {
 
     #[test]
     fn ninep_fs_full_lifecycle_chunked_io_pagination_and_zero_fid_leaks() {
-        // Use a small msize (256 bytes) to force multi-chunk Tread, Twrite, and paginated Treaddir!
+        // Use a small msize (256 bytes) to force multi-chunk Tread, Twrite, and paginated Treaddir.
         let server = MockNinePServer::new(256);
         let mut fs = NinePFs::mount(server, "host").expect("mount 9P");
         assert_eq!(fs.msize(), 256);

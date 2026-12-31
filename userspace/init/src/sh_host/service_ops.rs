@@ -21,7 +21,8 @@ use cairn_test::{CapId, FlightRecord, TrustTier, errno};
 
 use super::InitShellHost;
 use crate::proc_host::{
-    INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, inspect_domain_field,
+    INSPECT_QUERY_ENTRY_VA, capture_domain_fault_snapshot, compute_load_bias,
+    inspect_domain_field, resolve_crash_symbols,
 };
 
 /// Maximum number of 32-byte `FlightRecord` entries packed into a `CrashReport::flight_tail`
@@ -135,35 +136,81 @@ impl InitShellHost {
         }
     }
 
-    /// Inspects a faulted domain (`OP_INSPECT` PC/FAR + optional `FlightRecorder` ring tail),
-    /// constructs a [`CrashReport`], and submits it best-effort to `crash-svc`.
+    /// Inspects a faulted domain (`OP_INSPECT` PC/FAR/ESR/SP/FP/LR + backtrace + optional
+    /// `FlightRecorder` ring tail), resolves ELF `.symtab` symbols when the binary is
+    /// available via `load_elf_bytes`, and submits the symbolized [`CrashReport`] to `crash-svc`.
     pub(crate) fn record_domain_crash(
         &mut self,
         dom_cap: CapId,
         dom_id: u32,
         service_name: &str,
-        load_bias: u64,
+        mut load_bias: u64,
         fault_kind: u8,
     ) {
-        if self.crash_svc.is_none() {
-            return;
-        }
-        let (fault_pc, fault_far) = {
+        let (fault, runtime_entry) = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            let pc = inspect_domain_field(sys, &mut self.next_ud, dom_cap, INSPECT_QUERY_FAULT_PC);
-            let far =
-                inspect_domain_field(sys, &mut self.next_ud, dom_cap, INSPECT_QUERY_FAULT_FAR);
-            (pc, far)
+            let snap = capture_domain_fault_snapshot(sys, &mut self.next_ud, dom_cap);
+            let entry =
+                inspect_domain_field(sys, &mut self.next_ud, dom_cap, INSPECT_QUERY_ENTRY_VA);
+            (snap, entry)
         };
         let flight_tail = match self.read_flight_records_impl(dom_cap) {
             Ok((records, _)) => encode_flight_tail(&records),
             Err(_) => Vec::new(),
         };
-        let mono_ns = self.monotonic_ns();
-        let mut backtrace = Vec::new();
-        if fault_pc != 0 {
-            backtrace.push(fault_pc);
+        let tracked_elf_name: Option<String> = self
+            .tracked
+            .iter()
+            .find(|d| d.domain_id == dom_id || d.cap_id == dom_cap)
+            .and_then(|d| d.elf_name.clone());
+        let elf_cow = self
+            .load_elf_bytes(service_name)
+            .or_else(|| {
+                tracked_elf_name
+                    .as_deref()
+                    .and_then(|n| self.load_elf_bytes(n))
+            })
+            .or_else(|| {
+                if !service_name.ends_with("-svc") {
+                    self.load_elf_bytes(&format!("{service_name}-svc"))
+                } else {
+                    None
+                }
+            });
+        let symbols = if let Some(ref elf) = elf_cow {
+            if load_bias == 0 && runtime_entry != 0 {
+                load_bias = compute_load_bias(elf, runtime_entry);
+            }
+            resolve_crash_symbols(elf, load_bias, &fault)
+        } else {
+            cairn_svc::crash::CrashSymbols::default()
+        };
+        if !symbols.backtrace_syms.is_empty() && symbols.backtrace_syms.iter().any(|s| !s.is_empty())
+        {
+            let mut msg = format!(
+                "[CRASH] domain={dom_id} ({service_name}) symbolized backtrace (base={load_bias:#x}):\r\n"
+            );
+            for (idx, addr) in fault.backtrace.iter().enumerate() {
+                let sym = symbols
+                    .backtrace_syms
+                    .get(idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if !sym.is_empty() {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut msg,
+                        format_args!("[CRASH]   #{idx} {addr:#x} {sym}\r\n"),
+                    );
+                } else {
+                    let _ = core::fmt::Write::write_fmt(
+                        &mut msg,
+                        format_args!("[CRASH]   #{idx} {addr:#x}\r\n"),
+                    );
+                }
+            }
+            self.write_str(&msg);
         }
+        let mono_ns = self.monotonic_ns();
         let report = CrashReport {
             crash_id: 0,
             domain_id: dom_id,
@@ -173,18 +220,18 @@ impl InitShellHost {
             service_name: String::from(service_name),
             mono_ns,
             load_bias,
-            pc: fault_pc,
-            sp: 0,
-            fp: 0,
-            lr: 0,
-            far: fault_far,
-            esr: 0,
-            backtrace,
+            pc: fault.pc,
+            sp: fault.sp,
+            fp: fault.fp,
+            lr: fault.lr,
+            far: fault.far,
+            esr: fault.esr,
+            backtrace: fault.backtrace,
             flight_tail,
         };
         if let Some((crash_svc, _, _)) = self.crash_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            let _ = crash_svc.record_crash(sys, &report);
+            let _ = crash_svc.record_crash_with_symbols(sys, &report, &symbols);
         }
     }
 

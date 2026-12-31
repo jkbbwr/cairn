@@ -6,7 +6,7 @@
 //!
 //! Renders a crisp 8×16 dark-slate tracker UI into a zero-copy `MemoryObject` surface over
 //! `cairn.fb.v1` and streams real-time 48 kHz stereo S16LE audio straight to `audio-svc`
-//! (`cairn.audio.v1`, attenuated to `audio_rights::PLAY`) -> Intel HDA hardware!
+//! (`cairn.audio.v1`, attenuated to `audio_rights::PLAY`) -> Intel HDA hardware.
 
 extern crate alloc;
 
@@ -38,7 +38,7 @@ const MIN_H: u32 = 260;
 const MAX_W: u32 = 1600;
 const MAX_H: u32 = 1200;
 
-/// Exact 16.000 ms slice at 48,000 Hz stereo S16LE: 768 frames = 3,072 bytes (1.000x realtime!).
+/// Exact 16.000 ms slice at 48,000 Hz stereo S16LE: 768 frames = 3,072 bytes (1.000x realtime).
 const AUDIO_CHUNK_BYTES: usize = 768 * 4;
 const AUDIO_PUMP_NS: u64 = 16_000_000;
 const IDLE_WAIT_NS: u64 = 35_000_000;
@@ -86,8 +86,8 @@ fn connect_audio(fb_ep_cap: CapId) -> Option<(AudioServiceClient, StreamId)> {
     if grant_id == 0 {
         return None;
     }
-    // Under unified PROC-first launch, `AUDIO_GRANT_ID` is escrowed on `BOOTSTRAP_ENDPOINT`;
-    // under legacy FB-bootstrap launch, `fb_ep_cap` equals `BOOTSTRAP_ENDPOINT`.
+    // Under PROC-first launch, `AUDIO_GRANT_ID` is escrowed on `BOOTSTRAP_ENDPOINT`;
+    // under direct FB-bootstrap launch, `fb_ep_cap` equals `BOOTSTRAP_ENDPOINT`.
     let recv_ep = if env::var::<u64>("FB_GRANT_ID").is_some_and(|v| v > 0) {
         CapId::BOOTSTRAP_ENDPOINT
     } else {
@@ -714,7 +714,7 @@ fn main() -> Result<()> {
     let args = env::args();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         cairn::println!(
-            "usage: tracker [--gui]\n\nCairn OS 4-Channel MIDI / Chiptune Tracker (cairn.fb.v1 + cairn.audio.v1).\nLaunch from the CAIRN Start Menu or type `tracker` inside GUI term."
+            "usage: tracker [--help]\n\nCairn OS 4-Channel MIDI / Chiptune Tracker (cairn.fb.v1 + cairn.audio.v1).\nLaunch from the CAIRN Start Menu or type `tracker` inside GUI term."
         );
         return Ok(());
     }
@@ -966,7 +966,7 @@ fn main() -> Result<()> {
             }
         }
 
-        // 4. Park cleanly until next audio pump or input poll (zero busy-spinning!).
+        // 4. Park until next audio pump or input poll.
         if state.engine.is_audible() {
             let sleep_ns = next_audio_ns.saturating_sub(time::now_ns()).min(AUDIO_PUMP_NS);
             if sleep_ns > 0 {
@@ -977,7 +977,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Clean teardown
     if let Some((mut aclient, asid)) = audio {
         let _ = cairn::__rt::with_runtime(|rt| {
             let _ = aclient.close_stream(rt.sys, asid);

@@ -31,13 +31,13 @@
 #define CAIRN_LIBC_MAX_FILES 32
 
 struct __cairn_file {
-    int      fd;
-    uint32_t flags;
-    uint8_t  buf[BUFSIZ];
-    size_t   buf_len;
-    size_t   buf_pos;
-    int      ungetc_ch;
-    uint8_t  has_ungetc;
+    int           fd;
+    uint32_t      flags;
+    uint8_t       buf[BUFSIZ];
+    size_t        buf_len;
+    size_t        buf_pos;
+    unsigned char ungetc_buf[2];
+    uint8_t       ungetc_len;
 };
 
 static struct __cairn_file s_stdin_file  = { .fd = STDIN_FILENO,  .flags = FILE_FLAG_READ  | FILE_FLAG_NBF | FILE_FLAG_INUSE | FILE_FLAG_STATIC };
@@ -135,7 +135,7 @@ int fputc(int c, FILE *stream) {
     }
     if ((stream->flags & FILE_FLAG_RBUF) != 0U) {
         discard_read_buf(stream);
-        stream->has_ungetc = 0U;
+        stream->ungetc_len = 0U;
     }
 
     unsigned char ch = (unsigned char)c;
@@ -214,10 +214,9 @@ int fgetc(FILE *stream) {
         errno = EBADF;
         return EOF;
     }
-    if (stream->has_ungetc) {
-        stream->has_ungetc = 0U;
+    if (stream->ungetc_len > 0U) {
         stream->flags &= ~FILE_FLAG_EOF;
-        return stream->ungetc_ch;
+        return (int)stream->ungetc_buf[--stream->ungetc_len];
     }
     if ((stream->flags & FILE_FLAG_WBUF) != 0U) {
         if (flush_one(stream) != 0) {
@@ -259,7 +258,7 @@ char *fgets(char *s, int size, FILE *stream) {
     }
     int i = 0;
     while (i + 1 < size) {
-        if (!stream->has_ungetc &&
+        if (stream->ungetc_len == 0U &&
             (stream->flags & FILE_FLAG_RBUF) != 0U &&
             stream->buf_pos < stream->buf_len) {
             size_t avail = stream->buf_len - stream->buf_pos;
@@ -297,13 +296,13 @@ char *fgets(char *s, int size, FILE *stream) {
 }
 
 int ungetc(int c, FILE *stream) {
-    if (c == EOF || stream == NULL || stream->has_ungetc) {
+    if (c == EOF || stream == NULL || stream->ungetc_len >= 2U) {
         return EOF;
     }
-    stream->ungetc_ch = (unsigned char)c;
-    stream->has_ungetc = 1U;
+    unsigned char ch = (unsigned char)c;
+    stream->ungetc_buf[stream->ungetc_len++] = ch;
     stream->flags &= ~FILE_FLAG_EOF;
-    return stream->ungetc_ch;
+    return (int)ch;
 }
 
 FILE *fopen(const char *path, const char *mode) {
@@ -425,6 +424,14 @@ int rename(const char *oldpath, const char *newpath) {
         errno = EINVAL;
         return -1;
     }
+    if (__cairn_libc_same_path(oldpath, newpath)) {
+        int probe = open(oldpath, O_RDONLY, 0);
+        if (probe < 0) {
+            return -1;
+        }
+        (void)close(probe);
+        return 0;
+    }
     int src = open(oldpath, O_RDONLY, 0);
     if (src < 0) {
         return -1;
@@ -482,9 +489,8 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     uint8_t *dst = (uint8_t *)ptr;
     size_t got = 0U;
 
-    if (stream->has_ungetc && total > 0U) {
-        dst[got++] = (uint8_t)stream->ungetc_ch;
-        stream->has_ungetc = 0U;
+    while (stream->ungetc_len > 0U && got < total) {
+        dst[got++] = (uint8_t)stream->ungetc_buf[--stream->ungetc_len];
     }
 
     if ((stream->flags & FILE_FLAG_RBUF) != 0U && stream->buf_pos < stream->buf_len && got < total) {
@@ -543,7 +549,7 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
     }
     if ((stream->flags & FILE_FLAG_RBUF) != 0U) {
         discard_read_buf(stream);
-        stream->has_ungetc = 0U;
+        stream->ungetc_len = 0U;
     }
 
     size_t total = size * nmemb;
@@ -609,7 +615,7 @@ int fseek(FILE *stream, long offset, int whence) {
     if (flush_one(stream) != 0) {
         return -1;
     }
-    stream->has_ungetc = 0U;
+    stream->ungetc_len = 0U;
     if (lseek(stream->fd, (off_t)offset, whence) == (off_t)-1) {
         return -1;
     }
@@ -634,8 +640,9 @@ long ftell(FILE *stream) {
     if ((stream->flags & FILE_FLAG_RBUF) != 0U && stream->buf_pos < stream->buf_len) {
         pos -= (off_t)(stream->buf_len - stream->buf_pos);
     }
-    if (stream->has_ungetc && pos > 0) {
-        --pos;
+    if (stream->ungetc_len > 0U) {
+        off_t push = (off_t)stream->ungetc_len;
+        pos = (pos >= push) ? (pos - push) : 0;
     }
     return (long)pos;
 }
@@ -691,23 +698,59 @@ _Noreturn void __cairn_assert_fail(const char *expr, const char *file, int line,
 typedef struct {
     void (*emit)(void *ctx, char ch);
     void *ctx;
+    char *dst;
+    size_t cap;
     size_t count;
 } fmt_sink_t;
 
-static void sink_putc(fmt_sink_t *sink, char ch) {
+static inline void sink_putc(fmt_sink_t *sink, char ch) {
+    if (sink->emit == NULL) {
+        if (sink->dst != NULL && sink->cap > 0U && sink->count + 1U < sink->cap) {
+            sink->dst[sink->count] = ch;
+        }
+        sink->count++;
+        return;
+    }
     sink->emit(sink->ctx, ch);
     sink->count++;
 }
 
-static void sink_pad(fmt_sink_t *sink, char ch, int n) {
+static inline void sink_pad(fmt_sink_t *sink, char ch, int n) {
+    if (n <= 0) {
+        return;
+    }
+    if (sink->emit == NULL) {
+        size_t un = (size_t)n;
+        if (sink->dst != NULL && sink->cap > 0U && sink->count + 1U < sink->cap) {
+            size_t avail = (sink->cap - 1U) - sink->count;
+            size_t take = un < avail ? un : avail;
+            memset(sink->dst + sink->count, (unsigned char)ch, take);
+        }
+        sink->count += un;
+        return;
+    }
     for (int i = 0; i < n; ++i) {
-        sink_putc(sink, ch);
+        sink->emit(sink->ctx, ch);
+        sink->count++;
     }
 }
 
-static void sink_puts_n(fmt_sink_t *sink, const char *s, size_t n) {
+static inline void sink_puts_n(fmt_sink_t *sink, const char *s, size_t n) {
+    if (n == 0U) {
+        return;
+    }
+    if (sink->emit == NULL) {
+        if (sink->dst != NULL && sink->cap > 0U && sink->count + 1U < sink->cap) {
+            size_t avail = (sink->cap - 1U) - sink->count;
+            size_t take = n < avail ? n : avail;
+            memcpy(sink->dst + sink->count, s, take);
+        }
+        sink->count += n;
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
-        sink_putc(sink, s[i]);
+        sink->emit(sink->ctx, s[i]);
+        sink->count++;
     }
 }
 
@@ -738,6 +781,17 @@ static void format_uint(fmt_sink_t *sink, unsigned long long val, unsigned base,
     if (val == 0ULL) {
         if (prec != 0) {
             rev[n_digits++] = '0';
+        }
+    } else if (base == 10U) {
+        while (val > 0ULL && n_digits < (int)sizeof(rev)) {
+            unsigned long long q = val / 10ULL;
+            rev[n_digits++] = (char)('0' + (val - q * 10ULL));
+            val = q;
+        }
+    } else if (base == 16U) {
+        while (val > 0ULL && n_digits < (int)sizeof(rev)) {
+            rev[n_digits++] = digits[val & 15ULL];
+            val >>= 4;
         }
     } else {
         while (val > 0ULL && n_digits < (int)sizeof(rev)) {
@@ -1149,7 +1203,11 @@ static int format_core(fmt_sink_t *sink, const char *fmt, va_list ap_in) {
     const char *p = fmt;
     while (*p != '\0') {
         if (*p != '%') {
-            sink_putc(sink, *p++);
+            const char *start = p;
+            do {
+                ++p;
+            } while (*p != '\0' && *p != '%');
+            sink_puts_n(sink, start, (size_t)(p - start));
             continue;
         }
         ++p;
@@ -1353,28 +1411,12 @@ static int format_core(fmt_sink_t *sink, const char *fmt, va_list ap_in) {
     return (int)sink->count;
 }
 
-/* Buffer sink for vsnprintf / vsprintf */
-typedef struct {
-    char  *dst;
-    size_t cap;
-    size_t pos;
-} str_ctx_t;
-
-static void str_emit(void *ctx, char ch) {
-    str_ctx_t *sc = (str_ctx_t *)ctx;
-    if (sc->dst != NULL && sc->cap > 0U && sc->pos + 1U < sc->cap) {
-        sc->dst[sc->pos] = ch;
-    }
-    sc->pos++;
-}
-
 CAIRN_FP_TARGET
 int vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
-    str_ctx_t ctx = { .dst = str, .cap = size, .pos = 0U };
-    fmt_sink_t sink = { .emit = str_emit, .ctx = &ctx, .count = 0U };
+    fmt_sink_t sink = { .emit = NULL, .ctx = NULL, .dst = str, .cap = size, .count = 0U };
     int rc = format_core(&sink, fmt, ap);
     if (str != NULL && size > 0U) {
-        size_t nul_pos = ctx.pos < size ? ctx.pos : (size - 1U);
+        size_t nul_pos = sink.count < size ? sink.count : (size - 1U);
         str[nul_pos] = '\0';
     }
     return rc;
@@ -1415,7 +1457,7 @@ int vfprintf(FILE *stream, const char *fmt, va_list ap) {
         errno = EBADF;
         return -1;
     }
-    fmt_sink_t sink = { .emit = file_emit, .ctx = stream, .count = 0U };
+    fmt_sink_t sink = { .emit = file_emit, .ctx = stream, .dst = NULL, .cap = 0U, .count = 0U };
     int rc = format_core(&sink, fmt, ap);
     return ferror(stream) ? -1 : rc;
 }
@@ -1550,11 +1592,12 @@ static int scan_core(scan_src_t *src, const char *fmt, va_list ap) {
             ++fmt;
         }
 
-        int len_mod = 0; /* -1=h, 0=int, 1=l, 2=ll */
+        int len_mod = 0; /* -2=hh, -1=h, 0=int, 1=l, 2=ll */
         if (*fmt == 'h') {
             len_mod = -1;
             ++fmt;
             if (*fmt == 'h') {
+                len_mod = -2;
                 ++fmt;
             }
         } else if (*fmt == 'l') {
@@ -1574,9 +1617,31 @@ static int scan_core(scan_src_t *src, const char *fmt, va_list ap) {
 
         if (spec == 'n') {
             if (!suppress) {
-                int *out = va_arg(ap, int *);
-                if (out != NULL) {
-                    *out = (int)src->consumed;
+                if (len_mod == -2) {
+                    signed char *out = va_arg(ap, signed char *);
+                    if (out != NULL) {
+                        *out = (signed char)src->consumed;
+                    }
+                } else if (len_mod == -1) {
+                    short *out = va_arg(ap, short *);
+                    if (out != NULL) {
+                        *out = (short)src->consumed;
+                    }
+                } else if (len_mod == 1) {
+                    long *out = va_arg(ap, long *);
+                    if (out != NULL) {
+                        *out = (long)src->consumed;
+                    }
+                } else if (len_mod == 2) {
+                    long long *out = va_arg(ap, long long *);
+                    if (out != NULL) {
+                        *out = (long long)src->consumed;
+                    }
+                } else {
+                    int *out = va_arg(ap, int *);
+                    if (out != NULL) {
+                        *out = (int)src->consumed;
+                    }
                 }
             }
             continue;
@@ -1783,7 +1848,9 @@ static int scan_core(scan_src_t *src, const char *fmt, va_list ap) {
                     }
                 } else if (is_signed) {
                     int64_t sval = neg ? -(int64_t)val : (int64_t)val;
-                    if (len_mod == -1) {
+                    if (len_mod == -2) {
+                        *va_arg(ap, signed char *) = (signed char)sval;
+                    } else if (len_mod == -1) {
                         *va_arg(ap, short *) = (short)sval;
                     } else if (len_mod == 1) {
                         *va_arg(ap, long *) = (long)sval;
@@ -1794,7 +1861,9 @@ static int scan_core(scan_src_t *src, const char *fmt, va_list ap) {
                     }
                 } else {
                     uint64_t uval = neg ? (uint64_t)(-(int64_t)val) : val;
-                    if (len_mod == -1) {
+                    if (len_mod == -2) {
+                        *va_arg(ap, unsigned char *) = (unsigned char)uval;
+                    } else if (len_mod == -1) {
                         *va_arg(ap, unsigned short *) = (unsigned short)uval;
                     } else if (len_mod == 1) {
                         *va_arg(ap, unsigned long *) = (unsigned long)uval;

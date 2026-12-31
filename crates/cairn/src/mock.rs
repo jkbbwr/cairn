@@ -55,6 +55,19 @@ pub struct MockStoreSnapshot {
     pub objects: BTreeMap<String, MockStoreObj>,
 }
 
+/// One SAK Inbox permission or launch-attestation request recorded in [`MockHost::perm_requests`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockPermRequest {
+    pub req_id: u64,
+    pub cap_kind: u16,
+    pub scope: u8,
+    pub target: String,
+    pub reason: String,
+    pub binary_sha256: [u8; 32],
+    pub state: u8,
+    pub granted_scope: u8,
+}
+
 /// In-memory Cairn OS host backing `cairn::std::{io, env, fs, store, time, random}` during
 /// host-side unit tests via [`with_mock_runtime`].
 #[derive(Clone, Debug)]
@@ -79,8 +92,11 @@ pub struct MockHost {
     pub store: BTreeMap<String, MockStoreObj>,
     /// Virtual `cairn-store` snapshots in creation order.
     pub snapshots: Vec<MockStoreSnapshot>,
+    /// Recorded `cairn::perm::request` / `request_attestation` submissions.
+    pub perm_requests: Vec<MockPermRequest>,
     next_obj_id: u64,
     next_snap_id: u64,
+    next_perm_req_id: u64,
     /// Current monotonic clock value in nanoseconds (auto-advances by `mono_step_ns` on each read).
     pub mono_ns: u64,
     /// Step added to `mono_ns` each time `cairn::std::time::now_ns()` is called (default `1_000` ns).
@@ -117,8 +133,10 @@ impl MockHost {
             dirs,
             store: BTreeMap::new(),
             snapshots: Vec::new(),
+            perm_requests: Vec::new(),
             next_obj_id: 1,
             next_snap_id: 1,
+            next_perm_req_id: 1,
             mono_ns: 1_000_000_000,
             mono_step_ns: 1_000,
             wall_unix_secs: 1_700_000_000,
@@ -175,6 +193,37 @@ impl MockHost {
     /// Return captured stdout decoded as UTF-8 (lossy if non-UTF-8 bytes were written).
     pub fn stdout_str(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub(crate) fn perm_request(
+        &mut self,
+        cap_kind: u16,
+        scope: u8,
+        target: &str,
+        reason: &str,
+        binary_sha256: &[u8; 32],
+    ) -> Result<(u64, u8)> {
+        let req_id = self.next_perm_req_id;
+        self.next_perm_req_id = self.next_perm_req_id.saturating_add(1).max(1);
+        let state = cairn_svc::perm::perm_state::PENDING;
+        self.perm_requests.push(MockPermRequest {
+            req_id,
+            cap_kind,
+            scope,
+            target: String::from(target),
+            reason: String::from(reason),
+            binary_sha256: *binary_sha256,
+            state,
+            granted_scope: 0,
+        });
+        Ok((req_id, state))
+    }
+
+    pub(crate) fn perm_poll(&self, req_id: u64) -> Result<(u8, u8)> {
+        let Some(req) = self.perm_requests.iter().find(|r| r.req_id == req_id) else {
+            return Err(Error::Errno(errno::ERR_INVAL));
+        };
+        Ok((req.state, req.granted_scope))
     }
 
     // -------------------------------------------------------------------------

@@ -379,6 +379,23 @@ pub(super) fn cmd_ls<H: ShellHost>(host: &mut H, state: &ShellState, args: &[Str
     cmd_store_query_inner(host, state, args, false, "ls")
 }
 
+fn is_noisy_meta_tag(key: &str) -> bool {
+    matches!(
+        key,
+        "name"
+            | "sealed"
+            | "created_at"
+            | "created_ns"
+            | "updated_ns"
+            | "sha256"
+            | "seq"
+            | "format"
+            | "label"
+            | "desc"
+            | "icon"
+    )
+}
+
 fn cmd_store_query_inner<H: ShellHost>(
     host: &mut H,
     state: &ShellState,
@@ -389,17 +406,23 @@ fn cmd_store_query_inner<H: ShellHost>(
     let mut show_all = show_all_default;
     let mut show_tags_only = false;
     let mut ignore_scope = false;
+    let mut verbose = false;
     let mut arg_filters = Vec::with_capacity(args.len());
     for arg in args {
         match arg.as_str() {
             "-a" | "--all" => show_all = true,
+            "-v" | "--verbose" | "-l" => verbose = true,
+            "-av" | "-va" | "-la" | "-al" => {
+                show_all = true;
+                verbose = true;
+            }
             "-t" | "--tags" => show_tags_only = true,
             "--global" | "--raw" => ignore_scope = true,
             _ => match parse_tag_token(arg) {
                 Some(pair) => arg_filters.push(pair),
                 None => {
                     host.write_err(&format!(
-                        "{BOLD_RED}{verb}:{RESET} invalid filter '{arg}' (use -a, --tags, --global, /path, #label, or key=val)\n"
+                        "{BOLD_RED}{verb}:{RESET} invalid filter '{arg}' (use -a, -v, --tags, --global, /path, #label, or key=val)\n"
                     ));
                     return 1;
                 }
@@ -422,7 +445,7 @@ fn cmd_store_query_inner<H: ShellHost>(
             let mut tag_counts: Vec<(String, usize)> = Vec::new();
             for obj in &all_objs {
                 for (k, v) in &obj.tags {
-                    if k == "name" || k == "created_at" || k == "seq" {
+                    if is_noisy_meta_tag(k) {
                         continue;
                     }
                     let label = format_tag_pair(k, v);
@@ -482,10 +505,18 @@ fn cmd_store_query_inner<H: ShellHost>(
                 0
             };
 
+            let name_w = visible
+                .iter()
+                .map(|o| o.name.len())
+                .max()
+                .unwrap_or(14)
+                .clamp(12, 22);
+            let mut hid_any_meta = false;
+
             let mut out = String::new();
             let _ = writeln!(
                 out,
-                "{BOLD_WHITE}{:<6} {:<20} {:>8} {:>5}  {:<7} {}{RESET}",
+                "{BOLD_WHITE}{:<5} {:<name_w$} {:>7} {:>4}  {:<6} {}{RESET}",
                 "ID", "NAME", "SIZE", "GEN", "FLAGS", "TAGS"
             );
             if visible.is_empty() {
@@ -502,21 +533,45 @@ fn cmd_store_query_inner<H: ShellHost>(
                     let id_col = format!("#{}", obj.id);
                     let size_str = format_human_size(obj.size);
                     let flags_col = if obj.sealed {
-                        format!("{YELLOW}{:<7}{RESET}", "SEALED")
+                        format!("{YELLOW}{:<6}{RESET}", "SEALED")
                     } else {
-                        format!("{DIM_GRAY}{:<7}{RESET}", "mut")
+                        format!("{DIM_GRAY}{:<6}{RESET}", "mut")
                     };
-                    let tags_col = format_tags_colored(&obj.tags);
+                    let mut primary_tags: Vec<(String, String)> = Vec::new();
+                    let mut meta_tags: Vec<(String, String)> = Vec::new();
+                    for (k, v) in &obj.tags {
+                        let in_active_scope =
+                            merged.iter().any(|(sk, sv)| sk == k && sv == v);
+                        if is_noisy_meta_tag(k) || in_active_scope {
+                            if is_noisy_meta_tag(k) {
+                                hid_any_meta = true;
+                            }
+                            meta_tags.push((k.clone(), v.clone()));
+                        } else {
+                            primary_tags.push((k.clone(), v.clone()));
+                        }
+                    }
+                    let tags_col = format_tags_colored(&primary_tags);
                     let _ = writeln!(
                         out,
-                        "{DIM_GRAY}{:<6}{RESET} {BOLD_CYAN}{:<20}{RESET} {:>8} {:>5}  {} {}",
+                        "{DIM_GRAY}{:<5}{RESET} {BOLD_CYAN}{:<name_w$}{RESET} {:>7} {:>4}  {} {}",
                         id_col, obj.name, size_str, obj.generation, flags_col, tags_col
                     );
+                    if verbose && !meta_tags.is_empty() {
+                        let meta_col = format_tags_colored(&meta_tags);
+                        let _ = writeln!(out, "      {DIM_GRAY}meta:{RESET} {meta_col}");
+                    }
                 }
                 if truncated > 0 {
                     let _ = writeln!(
                         out,
                         "{DIM_GRAY}... {truncated} older object(s) omitted — narrow with 'ls #tag', 'scope #tag', or 'ls -a'{RESET}"
+                    );
+                }
+                if !verbose && hid_any_meta {
+                    let _ = writeln!(
+                        out,
+                        "{DIM_GRAY}(internal metadata hidden — use 'ls -v' or 'stat <name>' for sha256/timestamps){RESET}"
                     );
                 }
             }

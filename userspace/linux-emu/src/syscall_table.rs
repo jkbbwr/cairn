@@ -10,43 +10,36 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use cairn::std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use cairn::std::sync::Mutex;
-use cairn_abi::{CapId, Cqe, Sqe, SyscallTrapFrame, errno as cairn_errno, opcode, trap_arch};
+use cairn_abi::{CapId, Cqe, Sqe, SyscallTrapFrame, opcode, trap_arch};
 use cairn_rt::sqe_futex_wake;
 
 use crate::guest_mem::{
     CLONE_SLOT_STRIDE, EFAULT, EINVAL, GuestMem, MAX_CLONE_SLOTS, MapFixedMode, submit_sys_sqe,
 };
+use crate::net::{EpollDesc, SocketDesc, map_cairn_err, virtual_etc_file};
 
 // Standard Linux negative errno values.
-const ENOENT: i64 = -2;
+pub const ENOENT: i64 = -2;
 const ESRCH: i64 = -3;
 pub const EINTR: i64 = -4;
-const EBADF: i64 = -9;
+pub(crate) const EBADF: i64 = -9;
+pub const ECHILD: i64 = -10;
 pub const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
-const EACCES: i64 = -13;
-const EEXIST: i64 = -17;
+pub(crate) const EACCES: i64 = -13;
+pub(crate) const EEXIST: i64 = -17;
 const ENODEV: i64 = -19;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
-const EMFILE: i64 = -24;
+pub(crate) const EMFILE: i64 = -24;
 const ENOTTY: i64 = -25;
 const EFBIG: i64 = -27;
 const ESPIPE: i64 = -29;
-const EPIPE: i64 = -32;
+pub(crate) const EPIPE: i64 = -32;
 const ERANGE: i64 = -34;
-const ENOSYS: i64 = -38;
-const ENOTSOCK: i64 = -88;
-const EDESTADDRREQ: i64 = -89;
-const EPROTOTYPE: i64 = -91;
-const EPROTONOSUPPORT: i64 = -93;
-const EOPNOTSUPP: i64 = -95;
-const EAFNOSUPPORT: i64 = -97;
-const ENOTCONN: i64 = -107;
+pub(crate) const ENOSYS: i64 = -38;
 pub const ETIMEDOUT: i64 = -110;
-const ECONNREFUSED: i64 = -111;
 
 // Linux `*at` / `openat` constants.
 const AT_FDCWD: i32 = -100;
@@ -55,12 +48,12 @@ const AT_EMPTY_PATH: u64 = 0x1000;
 const O_ACCMODE: u64 = 0x3;
 const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
-const O_RDWR: u64 = 2;
+pub(crate) const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
-const O_NONBLOCK: u64 = 0o4000;
+pub(crate) const O_NONBLOCK: u64 = 0o4000;
 const O_CLOEXEC: u64 = 0o2000000;
 
 /// Architecture-accurate Linux `O_DIRECTORY` bit (`0o40000` on aarch64 vs `0o200000` on x86_64/riscv64).
@@ -99,16 +92,35 @@ const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 
 // Linux `clone` flags.
 const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_THREAD: u64 = 0x0001_0000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
-const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
-const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
-const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-// Linux `ioctl` terminal requests used by musl/glibc stdio.
+// Linux `wait4` options.
+pub const WNOHANG: u32 = 1;
+
+// Linux `ioctl` terminal requests used by musl/glibc stdio, busybox ash, and interactive REPLs.
 const TCGETS: u64 = 0x5401;
-const TCGETS2: u64 = 0x802C_542A;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
 const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const TCGETS2: u64 = 0x802C_542A;
+const TCSETS2: u64 = 0x402C_542B;
+const TCSETSW2: u64 = 0x402C_542C;
+const TCSETSF2: u64 = 0x402C_542D;
+
+// Termios flag bits (`c_iflag`, `c_lflag`).
+const TERMIOS_ICRNL: u32 = 0x0100;
+const TERMIOS_ISIG: u32 = 0x0001;
+const TERMIOS_ICANON: u32 = 0x0002;
+const TERMIOS_ECHO: u32 = 0x0008;
 
 // Linux `fcntl` commands.
 const F_DUPFD: u64 = 0;
@@ -149,29 +161,6 @@ const SIG_UNBLOCK: u64 = 1;
 const SIG_SETMASK: u64 = 2;
 const SS_DISABLE: i32 = 2;
 
-// Linux `poll` event flags.
-const POLLIN: i16 = 0x0001;
-const POLLOUT: i16 = 0x0004;
-const POLLERR: i16 = 0x0008;
-const POLLHUP: i16 = 0x0010;
-const POLLNVAL: i16 = 0x0020;
-
-// Linux socket constants.
-const AF_INET: u16 = 2;
-const SOCK_STREAM: u32 = 1;
-const SOCK_DGRAM: u32 = 2;
-const SOCK_NONBLOCK: u64 = 0o4000;
-const SOCK_CLOEXEC: u64 = 0o2000000;
-const IPPROTO_TCP: u32 = 6;
-const IPPROTO_UDP: u32 = 17;
-const SOL_SOCKET: i32 = 1;
-const SO_REUSEADDR: i32 = 2;
-const SO_TYPE: i32 = 3;
-const SO_ERROR: i32 = 4;
-const SHUT_RD: i32 = 0;
-const SHUT_WR: i32 = 1;
-const SHUT_RDWR: i32 = 2;
-
 // Linux `futex` commands (after masking off `FUTEX_PRIVATE_FLAG` / `FUTEX_CLOCK_REALTIME`).
 const FUTEX_CMD_MASK: u64 = 0x7F;
 const FUTEX_CLOCK_REALTIME: u64 = 0x100;
@@ -204,14 +193,14 @@ const S_IFSOCK: u32 = 0o140000;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 
-const MAX_GUEST_FDS: usize = 1024;
-const MAX_IO_CHUNK: usize = 64 * 1024;
+pub(crate) const MAX_GUEST_FDS: usize = 1024;
+pub(crate) const MAX_IO_CHUNK: usize = 64 * 1024;
 const MAX_GUEST_FILE_SIZE: usize = 16 * 1024 * 1024;
 const PIPE_CAPACITY: usize = 64 * 1024;
 const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 
 /// Action returned by the Linux syscall emulator to the main trap loop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyscallAction {
     Resume(i64),
     ResumeSetTls { ret: i64, tls_base: u64 },
@@ -223,6 +212,55 @@ pub enum SyscallAction {
         timeout_ns: Option<u64>,
         vcore_id: u32,
         alive_threads: usize,
+    },
+    /// Fork/vfork a new isolated child guest process sharing open file descriptions.
+    Fork {
+        is_vfork: bool,
+        child_sp: u64,
+        ptid: u64,
+        ctid: u64,
+        flags: u64,
+        vcore_id: u32,
+    },
+    /// Replace the current guest process image with a newly loaded ELF binary.
+    Execve {
+        path: String,
+        argv: Vec<String>,
+        envp: Vec<String>,
+        vcore_id: u32,
+    },
+    /// Wait for a child guest process to terminate (`wait4` / `waitpid`).
+    Wait4 {
+        target_pid: i32,
+        wstatus_va: u64,
+        options: u32,
+        rusage_va: u64,
+        vcore_id: u32,
+    },
+    /// Park until bytes arrive on a blocking pipe read end or all writers close.
+    BlockPipeRead {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    /// Park until space frees on a blocking pipe write end or all readers close.
+    BlockPipeWrite {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    /// Park until interactive stdin input arrives (or Ctrl-C interrupts the process).
+    BlockStdinRead {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    /// Foreground process interrupted by interactive Ctrl-C (`SIGINT`, signal 2).
+    Interrupt {
+        vcore_id: u32,
     },
     /// Stop only the exiting secondary guest thread (`OP_VCORE_STOP`) while keeping
     /// the rest of the thread group alive.
@@ -272,6 +310,12 @@ pub(crate) enum LinuxSyscall {
     Ppoll,
     Select,
     Pselect6,
+    EpollCreate,
+    EpollCreate1,
+    EpollCtl,
+    EpollWait,
+    EpollPwait,
+    EpollPwait2,
     Readlink,
     Readlinkat,
     Stat,
@@ -320,6 +364,7 @@ pub(crate) enum LinuxSyscall {
     Gettid,
     Sysinfo,
     Socket,
+    Socketpair,
     Bind,
     Listen,
     Accept,
@@ -329,6 +374,8 @@ pub(crate) enum LinuxSyscall {
     Getpeername,
     Sendto,
     Recvfrom,
+    Sendmsg,
+    Recvmsg,
     Setsockopt,
     Getsockopt,
     Shutdown,
@@ -337,6 +384,10 @@ pub(crate) enum LinuxSyscall {
     Mremap,
     Clone,
     Clone3,
+    Fork,
+    Vfork,
+    Execve,
+    Wait4,
     Mmap,
     Mprotect,
     Madvise,
@@ -389,15 +440,22 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             43 => LinuxSyscall::Accept,
             44 => LinuxSyscall::Sendto,
             45 => LinuxSyscall::Recvfrom,
+            46 => LinuxSyscall::Sendmsg,
+            47 => LinuxSyscall::Recvmsg,
             48 => LinuxSyscall::Shutdown,
             49 => LinuxSyscall::Bind,
             50 => LinuxSyscall::Listen,
             51 => LinuxSyscall::Getsockname,
             52 => LinuxSyscall::Getpeername,
+            53 => LinuxSyscall::Socketpair,
             54 => LinuxSyscall::Setsockopt,
             55 => LinuxSyscall::Getsockopt,
             56 => LinuxSyscall::Clone,
+            57 => LinuxSyscall::Fork,
+            58 => LinuxSyscall::Vfork,
+            59 => LinuxSyscall::Execve,
             60 => LinuxSyscall::Exit,
+            61 => LinuxSyscall::Wait4,
             62 => LinuxSyscall::Kill,
             63 => LinuxSyscall::Uname,
             72 => LinuxSyscall::Fcntl,
@@ -437,12 +495,15 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             202 => LinuxSyscall::Futex,
             203 => LinuxSyscall::SchedSetAffinity,
             204 => LinuxSyscall::SchedGetAffinity,
+            213 => LinuxSyscall::EpollCreate,
             217 => LinuxSyscall::Getdents64,
             218 => LinuxSyscall::SetTidAddress,
             228 => LinuxSyscall::ClockGettime,
             229 => LinuxSyscall::ClockGetres,
             230 => LinuxSyscall::ClockNanosleep,
             231 => LinuxSyscall::ExitGroup,
+            232 => LinuxSyscall::EpollWait,
+            233 => LinuxSyscall::EpollCtl,
             234 => LinuxSyscall::Tgkill,
             257 => LinuxSyscall::Openat,
             258 => LinuxSyscall::Mkdirat,
@@ -455,7 +516,9 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             271 => LinuxSyscall::Ppoll,
             273 => LinuxSyscall::SetRobustList,
             274 => LinuxSyscall::GetRobustList,
+            281 => LinuxSyscall::EpollPwait,
             288 => LinuxSyscall::Accept4,
+            291 => LinuxSyscall::EpollCreate1,
             292 => LinuxSyscall::Dup3,
             293 => LinuxSyscall::Pipe2,
             302 => LinuxSyscall::Prlimit64,
@@ -465,11 +528,15 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             334 => LinuxSyscall::Rseq,
             435 => LinuxSyscall::Clone3,
             439 => LinuxSyscall::Faccessat2,
+            441 => LinuxSyscall::EpollPwait2,
             other => LinuxSyscall::Unknown(other),
         },
         // `aarch64` and `riscv64` both use Linux `asm-generic/unistd.h` numbers.
         trap_arch::AARCH64 | trap_arch::RISCV64 => match nr {
             17 => LinuxSyscall::Getcwd,
+            20 => LinuxSyscall::EpollCreate1,
+            21 => LinuxSyscall::EpollCtl,
+            22 => LinuxSyscall::EpollPwait,
             23 => LinuxSyscall::Dup,
             24 => LinuxSyscall::Dup3,
             25 => LinuxSyscall::Fcntl,
@@ -539,6 +606,7 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             178 => LinuxSyscall::Gettid,
             179 => LinuxSyscall::Sysinfo,
             198 => LinuxSyscall::Socket,
+            199 => LinuxSyscall::Socketpair,
             200 => LinuxSyscall::Bind,
             201 => LinuxSyscall::Listen,
             202 => LinuxSyscall::Accept,
@@ -550,15 +618,19 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             208 => LinuxSyscall::Setsockopt,
             209 => LinuxSyscall::Getsockopt,
             210 => LinuxSyscall::Shutdown,
+            211 => LinuxSyscall::Sendmsg,
+            212 => LinuxSyscall::Recvmsg,
             214 => LinuxSyscall::Brk,
             215 => LinuxSyscall::Munmap,
             216 => LinuxSyscall::Mremap,
             220 => LinuxSyscall::Clone,
+            221 => LinuxSyscall::Execve,
             222 => LinuxSyscall::Mmap,
             226 => LinuxSyscall::Mprotect,
             233 => LinuxSyscall::Madvise,
             242 => LinuxSyscall::Accept4,
             259 if arch_id == trap_arch::RISCV64 => LinuxSyscall::RiscvFlushIcache,
+            260 => LinuxSyscall::Wait4,
             261 => LinuxSyscall::Prlimit64,
             276 => LinuxSyscall::Renameat2,
             278 => LinuxSyscall::Getrandom,
@@ -566,6 +638,7 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
             293 => LinuxSyscall::Rseq,
             435 => LinuxSyscall::Clone3,
             439 => LinuxSyscall::Faccessat2,
+            441 => LinuxSyscall::EpollPwait2,
             other => LinuxSyscall::Unknown(other),
         },
         _ => LinuxSyscall::Unknown(nr),
@@ -576,15 +649,15 @@ pub(crate) fn decode_syscall(arch_id: u32, nr: u64) -> LinuxSyscall {
 // Shared Open File Descriptions (`Arc<Mutex<OpenFile>>`)
 // ---------------------------------------------------------------------------
 
-struct PipeBuf {
-    buf: VecDeque<u8>,
-    cap: usize,
-    readers: usize,
-    writers: usize,
+pub(crate) struct PipeBuf {
+    pub(crate) buf: VecDeque<u8>,
+    pub(crate) cap: usize,
+    pub(crate) readers: usize,
+    pub(crate) writers: usize,
 }
 
-struct PipeReadEnd {
-    pipe: Arc<Mutex<PipeBuf>>,
+pub(crate) struct PipeReadEnd {
+    pub(crate) pipe: Arc<Mutex<PipeBuf>>,
 }
 
 impl Drop for PipeReadEnd {
@@ -594,8 +667,8 @@ impl Drop for PipeReadEnd {
     }
 }
 
-struct PipeWriteEnd {
-    pipe: Arc<Mutex<PipeBuf>>,
+pub(crate) struct PipeWriteEnd {
+    pub(crate) pipe: Arc<Mutex<PipeBuf>>,
 }
 
 impl Drop for PipeWriteEnd {
@@ -605,57 +678,13 @@ impl Drop for PipeWriteEnd {
     }
 }
 
-struct DirRecord {
-    ino: u64,
-    d_type: u8,
-    name: String,
+pub(crate) struct DirRecord {
+    pub(crate) ino: u64,
+    pub(crate) d_type: u8,
+    pub(crate) name: String,
 }
 
-struct SocketDesc {
-    sock_type: u32,
-    tcp_stream: Option<TcpStream>,
-    tcp_listener: Option<TcpListener>,
-    udp_socket: Option<UdpSocket>,
-    rx_buf: VecDeque<u8>,
-    pending_accept: Option<(TcpStream, Ipv4Addr, u16)>,
-    pending_dgram: Option<(Vec<u8>, Ipv4Addr, u16)>,
-    local_ip: [u8; 4],
-    local_port: u16,
-    peer_ip: [u8; 4],
-    peer_port: u16,
-    bound: bool,
-    connected: bool,
-    shut_rd: bool,
-    shut_wr: bool,
-    eof: bool,
-    reuse_addr: i32,
-}
-
-impl SocketDesc {
-    fn new(sock_type: u32) -> Self {
-        Self {
-            sock_type,
-            tcp_stream: None,
-            tcp_listener: None,
-            udp_socket: None,
-            rx_buf: VecDeque::new(),
-            pending_accept: None,
-            pending_dgram: None,
-            local_ip: [0; 4],
-            local_port: 0,
-            peer_ip: [0; 4],
-            peer_port: 0,
-            bound: false,
-            connected: false,
-            shut_rd: false,
-            shut_wr: false,
-            eof: false,
-            reuse_addr: 0,
-        }
-    }
-}
-
-enum OpenFileKind {
+pub(crate) enum OpenFileKind {
     Stdin {
         buf: VecDeque<u8>,
     },
@@ -681,11 +710,12 @@ enum OpenFileKind {
     PipeRead(PipeReadEnd),
     PipeWrite(PipeWriteEnd),
     Socket(SocketDesc),
+    Epoll(EpollDesc),
 }
 
-struct OpenFile {
-    kind: OpenFileKind,
-    open_flags: u32,
+pub(crate) struct OpenFile {
+    pub(crate) kind: OpenFileKind,
+    pub(crate) open_flags: u32,
 }
 
 impl OpenFile {
@@ -714,9 +744,9 @@ impl OpenFile {
     }
 }
 
-struct GuestFd {
-    file: Arc<Mutex<OpenFile>>,
-    fd_flags: u32,
+pub(crate) struct GuestFd {
+    pub(crate) file: Arc<Mutex<OpenFile>>,
+    pub(crate) fd_flags: u32,
 }
 
 /// Per-thread state for multi-threaded (`clone(CLONE_THREAD)`) Linux guests.
@@ -755,15 +785,76 @@ impl ThreadState {
     }
 }
 
+/// Shared controlling TTY state (termios, window size, foreground PGID, canonical line buffer)
+/// preserved across `fork()` and `execve()`.
+pub(crate) struct TtyState {
+    termios: [u8; 36],
+    ispeed: u32,
+    ospeed: u32,
+    rows: u16,
+    cols: u16,
+    fg_pgid: u32,
+    canon_line: Vec<u8>,
+    pub(crate) ready: VecDeque<u8>,
+    eof_pending: bool,
+}
+
+impl TtyState {
+    fn new(fg_pgid: u32) -> Self {
+        let mut termios = [0u8; 36];
+        termios[0..4].copy_from_slice(&0x0500u32.to_le_bytes()); // ICRNL | IXON
+        termios[4..8].copy_from_slice(&0x0005u32.to_le_bytes()); // OPOST | ONLCR
+        termios[8..12].copy_from_slice(&0x00BFu32.to_le_bytes()); // B38400 | CS8 | CREAD
+        termios[12..16].copy_from_slice(&0x003Bu32.to_le_bytes()); // ISIG | ICANON | ECHO | ECHOE | ECHOK
+        // Standard control characters in `c_cc[0..19]` starting at byte offset 17.
+        termios[17] = 0x03; // VINTR = ^C
+        termios[17 + 1] = 0x1c; // VQUIT = ^\
+        termios[17 + 2] = 0x7f; // VERASE = DEL
+        termios[17 + 3] = 0x15; // VKILL = ^U
+        termios[17 + 4] = 0x04; // VEOF = ^D
+        Self {
+            termios,
+            ispeed: 38400,
+            ospeed: 38400,
+            rows: 24,
+            cols: 80,
+            fg_pgid,
+            canon_line: Vec::new(),
+            ready: VecDeque::new(),
+            eof_pending: false,
+        }
+    }
+
+    #[inline]
+    fn iflag(&self) -> u32 {
+        u32::from_le_bytes(self.termios[0..4].try_into().unwrap_or([0; 4]))
+    }
+
+    #[inline]
+    fn lflag(&self) -> u32 {
+        u32::from_le_bytes(self.termios[12..16].try_into().unwrap_or([0; 4]))
+    }
+}
+
+/// Outcome of polling interactive stdin for a guest `read()` on a TTY descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdinPollResult {
+    Ready(i64),
+    WouldBlock,
+    Interrupt,
+}
+
 /// Per-guest emulated Linux process state (shared file descriptions, cwd, thread table, signals).
 pub struct LinuxEmuState {
     pub pid: u32,
+    pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
     pub umask: u32,
     pub cwd: String,
     exe_path: String,
-    fds: Vec<Option<GuestFd>>,
+    pub(crate) fds: Vec<Option<GuestFd>>,
+    pub(crate) tty: Arc<Mutex<TtyState>>,
     threads: Vec<ThreadState>,
     clone_slots_used: [bool; MAX_CLONE_SLOTS],
     next_tid: u32,
@@ -821,18 +912,343 @@ impl LinuxEmuState {
 
         Self {
             pid,
+            ppid: 1,
             pgid: pid,
             sid: pid,
             umask: 0o022,
             cwd: String::from("/"),
             exe_path: normalized_exe,
             fds,
+            tty: Arc::new(Mutex::new(TtyState::new(pid))),
             threads,
             clone_slots_used: [false; MAX_CLONE_SLOTS],
             next_tid: pid.saturating_add(1),
             sigactions: [[0u8; 32]; 64],
             rlimits,
-            next_ephemeral_port: 49152,
+            next_ephemeral_port: 49152u16.saturating_add(((pid as u16).wrapping_mul(131)) % 10000),
+        }
+    }
+
+    /// Return the normalized executable path reported by `/proc/self/exe`.
+    pub fn exe_path(&self) -> &str {
+        &self.exe_path
+    }
+
+    /// Clone process-level state for a `fork()` / `vfork()` child, sharing open file
+    /// descriptions (`Arc<Mutex<OpenFile>>`) so pipes and file offsets obey POSIX semantics.
+    pub fn fork_for_child(&self, child_pid: u32) -> Self {
+        let fds: Vec<Option<GuestFd>> = self
+            .fds
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|entry| GuestFd {
+                    file: Arc::clone(&entry.file),
+                    fd_flags: entry.fd_flags,
+                })
+            })
+            .collect();
+        let main_comm = self.threads.first().map(|t| t.comm).unwrap_or([0u8; 16]);
+        let main_sigmask = self.threads.first().map(|t| t.sigmask).unwrap_or(0);
+        let mut child_thread = ThreadState::new(child_pid, 0, CapId::INVALID, main_comm, None);
+        child_thread.sigmask = main_sigmask;
+        let mut threads = Vec::with_capacity(4);
+        threads.push(child_thread);
+        Self {
+            pid: child_pid,
+            ppid: self.pid,
+            pgid: self.pgid,
+            sid: self.sid,
+            umask: self.umask,
+            cwd: self.cwd.clone(),
+            exe_path: self.exe_path.clone(),
+            fds,
+            tty: Arc::clone(&self.tty),
+            threads,
+            clone_slots_used: [false; MAX_CLONE_SLOTS],
+            next_tid: child_pid.saturating_add(1),
+            sigactions: self.sigactions,
+            rlimits: self.rlimits,
+            next_ephemeral_port: {
+                let p = self.next_ephemeral_port.wrapping_add(257);
+                if p < 49152 { 49152 + (p % 10000) } else { p }
+            },
+        }
+    }
+
+    /// Record `CLONE_CHILD_CLEARTID` on the main thread of a forked child.
+    pub fn set_child_clear_tid(&mut self, ctid: u64) {
+        if let Some(t) = self.threads.first_mut() {
+            t.clear_child_tid = ctid;
+        }
+    }
+
+    /// Apply POSIX `execve()` state transitions: close `FD_CLOEXEC` descriptors, update
+    /// `/proc/self/exe` + `comm`, reset non-ignored signal handlers, and reset the thread table.
+    pub fn reset_for_exec(&mut self, new_exe_path: &str) {
+        for slot in &mut self.fds {
+            if let Some(entry) = slot {
+                if (entry.fd_flags & 1) != 0 {
+                    *slot = None;
+                }
+            }
+        }
+        let normalized = if new_exe_path.starts_with('/') {
+            String::from(new_exe_path)
+        } else {
+            format!("/{new_exe_path}")
+        };
+        let mut comm = [0u8; 16];
+        let base = normalized.rsplit('/').next().unwrap_or("guest").as_bytes();
+        let copy_n = base.len().min(15);
+        comm[..copy_n].copy_from_slice(&base[..copy_n]);
+        self.exe_path = normalized;
+        for sa in &mut self.sigactions {
+            let handler = u64::from_le_bytes(sa[0..8].try_into().unwrap_or([0; 8]));
+            // Preserve `SIG_IGN` (1); reset custom handlers back to `SIG_DFL` (0).
+            if handler != 1 {
+                *sa = [0u8; 32];
+            }
+        }
+        let sigmask = self.threads.first().map(|t| t.sigmask).unwrap_or(0);
+        self.threads.clear();
+        let mut main_t = ThreadState::new(self.pid, 0, CapId::INVALID, comm, None);
+        main_t.sigmask = sigmask;
+        self.threads.push(main_t);
+        self.clone_slots_used = [false; MAX_CLONE_SLOTS];
+        self.next_tid = self.pid.saturating_add(1);
+    }
+
+    /// Drop every open file descriptor immediately on process termination so shared pipe
+    /// read/write ends decrement their refcounts and wake blocked peers right away.
+    pub fn close_all_fds(&mut self) {
+        self.flush_all();
+        for slot in &mut self.fds {
+            *slot = None;
+        }
+    }
+
+    /// Returns true if `fd_num` is a blocking pipe or AF_UNIX socketpair read end with live peers and empty buffer.
+    fn is_blocking_pipe_read(&self, fd_num: i32) -> bool {
+        let Ok(file_rc) = self.get_file(fd_num) else {
+            return false;
+        };
+        let f = file_rc.lock();
+        if (f.open_flags & (O_NONBLOCK as u32)) != 0 {
+            return false;
+        }
+        match &f.kind {
+            OpenFileKind::PipeRead(pr) => {
+                let p = pr.pipe.lock();
+                p.buf.is_empty() && p.writers > 0
+            }
+            OpenFileKind::Socket(sock) => sock.is_blocking_unix_read(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if `fd_num` is a blocking pipe or AF_UNIX socketpair write end with live peers and full buffer.
+    fn is_blocking_pipe_write(&self, fd_num: i32) -> bool {
+        let Ok(file_rc) = self.get_file(fd_num) else {
+            return false;
+        };
+        let f = file_rc.lock();
+        if (f.open_flags & (O_NONBLOCK as u32)) != 0 {
+            return false;
+        }
+        match &f.kind {
+            OpenFileKind::PipeWrite(pw) => {
+                let p = pw.pipe.lock();
+                p.readers > 0 && p.buf.len() >= p.cap
+            }
+            OpenFileKind::Socket(sock) => sock.is_blocking_unix_write(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if `fd_num` refers to the guest's controlling stdin TTY descriptor.
+    fn is_stdin_fd(&self, fd_num: i32) -> bool {
+        let Ok(file_rc) = self.get_file(fd_num) else {
+            return false;
+        };
+        let f = file_rc.lock();
+        matches!(f.kind, OpenFileKind::Stdin { .. })
+    }
+
+    /// Poll interactive Cairn stdin through the guest's `termios` line discipline (`ISIG`,
+    /// `ICANON`, `ECHO`, `ICRNL`, `^C` -> `SIGINT`, `^D` -> EOF).
+    pub fn try_stdin_read(
+        &mut self,
+        mem: &mut GuestMem,
+        fd_num: i32,
+        buf_va: u64,
+        count: usize,
+    ) -> StdinPollResult {
+        if count == 0 {
+            return StdinPollResult::Ready(0);
+        }
+        let file_rc = match self.get_file(fd_num) {
+            Ok(f) => f,
+            Err(e) => return StdinPollResult::Ready(e),
+        };
+        let capped = count.min(MAX_IO_CHUNK);
+        let nonblock = {
+            let f = file_rc.lock();
+            if !matches!(f.kind, OpenFileKind::Stdin { .. }) {
+                return StdinPollResult::Ready(EBADF);
+            }
+            (f.open_flags & (O_NONBLOCK as u32)) != 0
+        };
+
+        // Ensure any interactive prompt written to stdout is flushed before waiting for keys.
+        cairn::std::io::flush();
+
+        // First drain any pre-seeded bytes stored directly in `OpenFileKind::Stdin { buf }`.
+        {
+            let mut f = file_rc.lock();
+            if let OpenFileKind::Stdin { buf } = &mut f.kind {
+                if !buf.is_empty() {
+                    let take = buf.len().min(capped);
+                    let mut tmp = vec![0u8; take];
+                    for slot in tmp.iter_mut() {
+                        *slot = buf.pop_front().unwrap();
+                    }
+                    if let Err(e) = mem.write_guest(buf_va, &tmp) {
+                        return StdinPollResult::Ready(e);
+                    }
+                    return StdinPollResult::Ready(take as i64);
+                }
+            }
+        }
+
+        let interactive = cairn::std::env::is_interactive();
+        let mut raw = [0u8; 64];
+        let got = cairn::std::io::read_stdin(&mut raw).unwrap_or(0);
+
+        let mut tty = self.tty.lock();
+        let iflag = tty.iflag();
+        let lflag = tty.lflag();
+        let isig = (lflag & TERMIOS_ISIG) != 0;
+        let icanon = (lflag & TERMIOS_ICANON) != 0;
+        let echo = (lflag & TERMIOS_ECHO) != 0 && interactive;
+        let icrnl = (iflag & TERMIOS_ICRNL) != 0;
+
+        for &b in &raw[..got] {
+            if isig && b == 0x03 {
+                // Ctrl-C (`VINTR`)
+                tty.canon_line.clear();
+                tty.ready.clear();
+                tty.eof_pending = false;
+                if echo {
+                    cairn::std::io::write_bytes(b"^C\r\n");
+                    cairn::std::io::flush();
+                }
+                return StdinPollResult::Interrupt;
+            }
+            if icanon {
+                match b {
+                    0x7f | 0x08 => {
+                        if tty.canon_line.pop().is_some() && echo {
+                            cairn::std::io::write_bytes(b"\x08 \x08");
+                            cairn::std::io::flush();
+                        }
+                    }
+                    0x04 => {
+                        // Ctrl-D (`VEOF`)
+                        if tty.canon_line.is_empty() {
+                            tty.eof_pending = true;
+                        } else {
+                            let drained: Vec<u8> = tty.canon_line.drain(..).collect();
+                            tty.ready.extend(drained);
+                        }
+                    }
+                    b'\r' | b'\n' => {
+                        let out_b = if b == b'\r' && icrnl { b'\n' } else { b };
+                        tty.canon_line.push(out_b);
+                        let drained: Vec<u8> = tty.canon_line.drain(..).collect();
+                        tty.ready.extend(drained);
+                        if echo {
+                            cairn::std::io::write_bytes(b"\r\n");
+                            cairn::std::io::flush();
+                        }
+                    }
+                    _ => {
+                        tty.canon_line.push(b);
+                        if echo {
+                            cairn::std::io::write_bytes(&[b]);
+                            cairn::std::io::flush();
+                        }
+                    }
+                }
+            } else {
+                let out_b = if b == b'\r' && icrnl { b'\n' } else { b };
+                tty.ready.push_back(out_b);
+                if echo {
+                    if out_b == b'\n' {
+                        cairn::std::io::write_bytes(b"\r\n");
+                    } else {
+                        cairn::std::io::write_bytes(&[out_b]);
+                    }
+                    cairn::std::io::flush();
+                }
+            }
+        }
+
+        if !tty.ready.is_empty() {
+            let take = tty.ready.len().min(capped);
+            let mut tmp = vec![0u8; take];
+            for slot in tmp.iter_mut() {
+                *slot = tty.ready.pop_front().unwrap();
+            }
+            drop(tty);
+            if let Err(e) = mem.write_guest(buf_va, &tmp) {
+                return StdinPollResult::Ready(e);
+            }
+            return StdinPollResult::Ready(take as i64);
+        }
+        if tty.eof_pending {
+            tty.eof_pending = false;
+            return StdinPollResult::Ready(0);
+        }
+        if interactive {
+            if nonblock {
+                StdinPollResult::Ready(EAGAIN)
+            } else {
+                StdinPollResult::WouldBlock
+            }
+        } else {
+            StdinPollResult::Ready(0)
+        }
+    }
+
+    /// Retry a previously parked blocking pipe `read`; returns `None` if still empty with writers.
+    pub fn try_pipe_read(
+        &mut self,
+        mem: &mut GuestMem,
+        fd_num: i32,
+        buf_va: u64,
+        count: usize,
+    ) -> Option<i64> {
+        let rc = self.sys_read(mem, fd_num, buf_va, count);
+        if rc == EAGAIN && self.is_blocking_pipe_read(fd_num) {
+            None
+        } else {
+            Some(rc)
+        }
+    }
+
+    /// Retry a previously parked blocking pipe `write`; returns `None` if still full with readers.
+    pub fn try_pipe_write(
+        &mut self,
+        mem: &mut GuestMem,
+        fd_num: i32,
+        buf_va: u64,
+        count: usize,
+    ) -> Option<i64> {
+        let rc = self.sys_write(mem, fd_num, buf_va, count);
+        if rc == EAGAIN && self.is_blocking_pipe_write(fd_num) {
+            None
+        } else {
+            Some(rc)
         }
     }
 
@@ -896,7 +1312,7 @@ impl LinuxEmuState {
         }
     }
 
-    fn alloc_fd(&mut self, min_fd: usize, entry: GuestFd) -> Result<i64, i64> {
+    pub(crate) fn alloc_fd(&mut self, min_fd: usize, entry: GuestFd) -> Result<i64, i64> {
         if min_fd >= MAX_GUEST_FDS {
             return Err(EMFILE);
         }
@@ -917,7 +1333,7 @@ impl LinuxEmuState {
         Err(EMFILE)
     }
 
-    fn alloc_ephemeral_port(&mut self) -> u16 {
+    pub(crate) fn alloc_ephemeral_port(&mut self) -> u16 {
         let port = self.next_ephemeral_port;
         self.next_ephemeral_port = self.next_ephemeral_port.wrapping_add(1);
         if self.next_ephemeral_port < 49152 {
@@ -926,7 +1342,7 @@ impl LinuxEmuState {
         port
     }
 
-    fn get_file(&self, fd_num: i32) -> Result<Arc<Mutex<OpenFile>>, i64> {
+    pub(crate) fn get_file(&self, fd_num: i32) -> Result<Arc<Mutex<OpenFile>>, i64> {
         if fd_num < 0 || (fd_num as usize) >= self.fds.len() {
             return Err(EBADF);
         }
@@ -1015,10 +1431,47 @@ impl LinuxEmuState {
         let a = frame.args;
         let action = match decode_syscall(frame.arch_id, frame.nr) {
             LinuxSyscall::Read => {
-                SyscallAction::Resume(self.sys_read(mem, a[0] as i32, a[1], a[2] as usize))
+                let fd = a[0] as i32;
+                if self.is_stdin_fd(fd) {
+                    match self.try_stdin_read(mem, fd, a[1], a[2] as usize) {
+                        StdinPollResult::Ready(rc) => SyscallAction::Resume(rc),
+                        StdinPollResult::WouldBlock => SyscallAction::BlockStdinRead {
+                            fd,
+                            buf_va: a[1],
+                            count: a[2] as usize,
+                            vcore_id: frame.child_vcore_id,
+                        },
+                        StdinPollResult::Interrupt => SyscallAction::Interrupt {
+                            vcore_id: frame.child_vcore_id,
+                        },
+                    }
+                } else {
+                    let rc = self.sys_read(mem, fd, a[1], a[2] as usize);
+                    if rc == EAGAIN && self.is_blocking_pipe_read(fd) {
+                        SyscallAction::BlockPipeRead {
+                            fd,
+                            buf_va: a[1],
+                            count: a[2] as usize,
+                            vcore_id: frame.child_vcore_id,
+                        }
+                    } else {
+                        SyscallAction::Resume(rc)
+                    }
+                }
             }
             LinuxSyscall::Write => {
-                SyscallAction::Resume(self.sys_write(mem, a[0] as i32, a[1], a[2] as usize))
+                let fd = a[0] as i32;
+                let rc = self.sys_write(mem, fd, a[1], a[2] as usize);
+                if rc == EAGAIN && self.is_blocking_pipe_write(fd) {
+                    SyscallAction::BlockPipeWrite {
+                        fd,
+                        buf_va: a[1],
+                        count: a[2] as usize,
+                        vcore_id: frame.child_vcore_id,
+                    }
+                } else {
+                    SyscallAction::Resume(rc)
+                }
             }
             LinuxSyscall::Readv => {
                 SyscallAction::Resume(self.sys_readv(mem, a[0] as i32, a[1], a[2] as usize))
@@ -1080,6 +1533,41 @@ impl LinuxEmuState {
             LinuxSyscall::Pselect6 => {
                 SyscallAction::Resume(self.sys_select(mem, a[0] as i32, a[1], a[2], a[3], a[4], true))
             }
+            LinuxSyscall::EpollCreate => {
+                let rc = if (a[0] as i32) <= 0 {
+                    EINVAL
+                } else {
+                    self.sys_epoll_create1(0)
+                };
+                SyscallAction::Resume(rc)
+            }
+            LinuxSyscall::EpollCreate1 => SyscallAction::Resume(self.sys_epoll_create1(a[0])),
+            LinuxSyscall::EpollCtl => SyscallAction::Resume(self.sys_epoll_ctl(
+                mem,
+                frame.arch_id,
+                a[0] as i32,
+                a[1] as i32,
+                a[2] as i32,
+                a[3],
+            )),
+            LinuxSyscall::EpollWait | LinuxSyscall::EpollPwait => {
+                SyscallAction::Resume(self.sys_epoll_wait(
+                    mem,
+                    frame.arch_id,
+                    a[0] as i32,
+                    a[1],
+                    a[2] as i32,
+                    a[3] as i32,
+                ))
+            }
+            LinuxSyscall::EpollPwait2 => SyscallAction::Resume(self.sys_epoll_pwait2(
+                mem,
+                frame.arch_id,
+                a[0] as i32,
+                a[1],
+                a[2] as i32,
+                a[3],
+            )),
             LinuxSyscall::Fstat => {
                 SyscallAction::Resume(self.sys_fstat(mem, frame.arch_id, a[0] as i32, a[1]))
             }
@@ -1151,6 +1639,9 @@ impl LinuxEmuState {
             LinuxSyscall::Socket => {
                 SyscallAction::Resume(self.sys_socket(a[0], a[1], a[2]))
             }
+            LinuxSyscall::Socketpair => {
+                SyscallAction::Resume(self.sys_socketpair(mem, a[0], a[1], a[2], a[3]))
+            }
             LinuxSyscall::Bind => {
                 SyscallAction::Resume(self.sys_bind(mem, a[0] as i32, a[1], a[2] as u32))
             }
@@ -1190,6 +1681,12 @@ impl LinuxEmuState {
                 a[4],
                 a[5],
             )),
+            LinuxSyscall::Sendmsg => {
+                SyscallAction::Resume(self.sys_sendmsg(mem, a[0] as i32, a[1], a[2]))
+            }
+            LinuxSyscall::Recvmsg => {
+                SyscallAction::Resume(self.sys_recvmsg(mem, a[0] as i32, a[1], a[2]))
+            }
             LinuxSyscall::Setsockopt => SyscallAction::Resume(self.sys_setsockopt(
                 mem,
                 a[0] as i32,
@@ -1228,12 +1725,36 @@ impl LinuxEmuState {
                 SyscallAction::Resume(mem.mprotect(a[0], a[1], a[2], pending))
             }
             LinuxSyscall::Madvise | LinuxSyscall::RiscvFlushIcache => SyscallAction::Resume(0),
-            LinuxSyscall::Clone => {
-                SyscallAction::Resume(self.sys_clone(mem, frame, pending))
-            }
+            LinuxSyscall::Clone => self.sys_clone(mem, frame, pending),
             LinuxSyscall::Clone3 => SyscallAction::Resume(ENOSYS),
+            LinuxSyscall::Fork => SyscallAction::Fork {
+                is_vfork: false,
+                child_sp: 0,
+                ptid: 0,
+                ctid: 0,
+                flags: 17, // SIGCHLD
+                vcore_id: frame.child_vcore_id,
+            },
+            LinuxSyscall::Vfork => SyscallAction::Fork {
+                is_vfork: true,
+                child_sp: 0,
+                ptid: 0,
+                ctid: 0,
+                flags: CLONE_VFORK | CLONE_VM | 17,
+                vcore_id: frame.child_vcore_id,
+            },
+            LinuxSyscall::Execve => {
+                self.sys_execve(mem, a[0], a[1], a[2], frame.child_vcore_id)
+            }
+            LinuxSyscall::Wait4 => SyscallAction::Wait4 {
+                target_pid: a[0] as i32,
+                wstatus_va: a[1],
+                options: a[2] as u32,
+                rusage_va: a[3],
+                vcore_id: frame.child_vcore_id,
+            },
             LinuxSyscall::Futex => {
-                self.sys_futex(mem, frame, a[0], a[1], a[2], a[3], pending)
+                self.sys_futex(mem, frame, a[0], a[1], a[2], a[3], a[5], pending)
             }
             LinuxSyscall::SchedYield => {
                 cairn::std::thread::yield_now();
@@ -1264,7 +1785,7 @@ impl LinuxEmuState {
             LinuxSyscall::Gettid => {
                 SyscallAction::Resume(self.thread_for_vcore(frame.child_vcore_id).tid as i64)
             }
-            LinuxSyscall::Getppid => SyscallAction::Resume(1),
+            LinuxSyscall::Getppid => SyscallAction::Resume(self.ppid as i64),
             LinuxSyscall::Getpgid => SyscallAction::Resume(self.sys_getpgid(a[0] as u32)),
             LinuxSyscall::Setpgid => {
                 SyscallAction::Resume(self.sys_setpgid(a[0] as u32, a[1] as u32))
@@ -1386,7 +1907,7 @@ impl LinuxEmuState {
         offset: u64,
         pending: &mut VecDeque<Cqe>,
     ) -> i64 {
-        if (offset & 0xFFF) != 0 {
+        if (offset & 0xFFF) != 0 || (flags & 0x0F) == 0 {
             return EINVAL;
         }
         let fixed_mode = if (flags & MAP_FIXED_NOREPLACE) != 0 {
@@ -1435,27 +1956,87 @@ impl LinuxEmuState {
         }
     }
 
+    fn sys_execve(
+        &self,
+        mem: &mut GuestMem,
+        path_va: u64,
+        argv_va: u64,
+        envp_va: u64,
+        vcore_id: u32,
+    ) -> SyscallAction {
+        let path = match mem.read_guest_cstr(path_va, 512) {
+            Ok(p) => p,
+            Err(e) => return SyscallAction::Resume(e),
+        };
+        let mut argv = Vec::new();
+        if argv_va != 0 {
+            for i in 0..128usize {
+                let Ok(ptr) = mem.read_guest_u64(argv_va.wrapping_add((i * 8) as u64)) else {
+                    return SyscallAction::Resume(EFAULT);
+                };
+                if ptr == 0 {
+                    break;
+                }
+                let Ok(s) = mem.read_guest_cstr(ptr, 4096) else {
+                    return SyscallAction::Resume(EFAULT);
+                };
+                argv.push(s);
+            }
+        }
+        let mut envp = Vec::new();
+        if envp_va != 0 {
+            for i in 0..128usize {
+                let Ok(ptr) = mem.read_guest_u64(envp_va.wrapping_add((i * 8) as u64)) else {
+                    return SyscallAction::Resume(EFAULT);
+                };
+                if ptr == 0 {
+                    break;
+                }
+                let Ok(s) = mem.read_guest_cstr(ptr, 4096) else {
+                    return SyscallAction::Resume(EFAULT);
+                };
+                envp.push(s);
+            }
+        }
+        SyscallAction::Execve {
+            path,
+            argv,
+            envp,
+            vcore_id,
+        }
+    }
+
     fn sys_clone(
         &mut self,
         mem: &mut GuestMem,
         frame: &SyscallTrapFrame,
         pending: &mut VecDeque<Cqe>,
-    ) -> i64 {
+    ) -> SyscallAction {
         let (flags, newsp, ptid, tls, ctid) = decode_clone_args(frame.arch_id, &frame.args);
-        if (flags & (CLONE_THREAD | CLONE_VM)) != (CLONE_THREAD | CLONE_VM) {
-            return ENOSYS;
+        if (flags & CLONE_THREAD) == 0 {
+            return SyscallAction::Fork {
+                is_vfork: (flags & CLONE_VFORK) != 0,
+                child_sp: newsp,
+                ptid,
+                ctid,
+                flags,
+                vcore_id: frame.child_vcore_id,
+            };
+        }
+        if (flags & CLONE_VM) == 0 {
+            return SyscallAction::Resume(ENOSYS);
         }
         if newsp < cairn_abi::PAGE_SIZE as u64 {
-            return EINVAL;
+            return SyscallAction::Resume(EINVAL);
         }
         let Some(slot_idx) = self.alloc_clone_slot() else {
-            return EAGAIN;
+            return SyscallAction::Resume(EAGAIN);
         };
         let (trampoline_va, data_va) = match mem.ensure_clone_trampoline(frame.arch_id, pending) {
             Ok(pair) => pair,
             Err(e) => {
                 self.clone_slots_used[slot_idx] = false;
-                return e;
+                return SyscallAction::Resume(e);
             }
         };
 
@@ -1466,13 +2047,13 @@ impl LinuxEmuState {
         if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
             if mem.write_guest_u32(ptid, child_tid).is_err() {
                 self.clone_slots_used[slot_idx] = false;
-                return EFAULT;
+                return SyscallAction::Resume(EFAULT);
             }
         }
         if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
             if mem.write_guest_u32(ctid, child_tid).is_err() {
                 self.clone_slots_used[slot_idx] = false;
-                return EFAULT;
+                return SyscallAction::Resume(EFAULT);
             }
         }
 
@@ -1494,7 +2075,7 @@ impl LinuxEmuState {
         init_buf[24..32].copy_from_slice(&frame.args[5].to_le_bytes());
         if mem.write_guest(init_block_va, &init_buf).is_err() {
             self.clone_slots_used[slot_idx] = false;
-            return EFAULT;
+            return SyscallAction::Resume(EFAULT);
         }
 
         // Spawn a new VCore inside the child domain sharing the exact same `GuestMem` VSpace.
@@ -1511,7 +2092,7 @@ impl LinuxEmuState {
             Ok(cqe) if cqe.result >= 0 => (CapId(cqe.result as u32), cqe.aux32),
             _ => {
                 self.clone_slots_used[slot_idx] = false;
-                return ENOMEM;
+                return SyscallAction::Resume(ENOMEM);
             }
         };
 
@@ -1529,7 +2110,7 @@ impl LinuxEmuState {
         self.threads.retain(|t| t.alive || t.vcore_id == 0);
         self.threads.push(child_state);
 
-        child_tid as i64
+        SyscallAction::Resume(child_tid as i64)
     }
 
     fn sys_exit(&mut self, mem: &mut GuestMem, vcore_id: u32, status: i32) -> SyscallAction {
@@ -1593,6 +2174,7 @@ impl LinuxEmuState {
         futex_op: u64,
         val: u64,
         timeout_va: u64,
+        val3: u64,
         pending: &mut VecDeque<Cqe>,
     ) -> SyscallAction {
         if (uaddr & 3) != 0 {
@@ -1604,6 +2186,12 @@ impl LinuxEmuState {
         let cmd = futex_op & FUTEX_CMD_MASK;
         match cmd {
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
+                if cmd == FUTEX_WAIT && (futex_op & FUTEX_CLOCK_REALTIME) != 0 {
+                    return SyscallAction::Resume(ENOSYS);
+                }
+                if cmd == FUTEX_WAIT_BITSET && (val3 as u32) == 0 {
+                    return SyscallAction::Resume(EINVAL);
+                }
                 let Some(atom) = mem.guest_atomic_u32(uaddr) else {
                     return SyscallAction::Resume(EFAULT);
                 };
@@ -1650,7 +2238,14 @@ impl LinuxEmuState {
                 }
             }
             FUTEX_WAKE | FUTEX_WAKE_BITSET => {
-                let count = (val as u32).min(i32::MAX as u32);
+                if cmd == FUTEX_WAKE_BITSET && (val3 as u32) == 0 {
+                    return SyscallAction::Resume(EINVAL);
+                }
+                let nr_wake = val as i32;
+                if nr_wake <= 0 {
+                    return SyscallAction::Resume(0);
+                }
+                let count = nr_wake as u32;
                 let woken = match submit_sys_sqe(sqe_futex_wake(host_va, count, 0), pending) {
                     Ok(cqe) if cqe.result >= 0 => cqe.result,
                     _ => 0,
@@ -1677,9 +2272,10 @@ impl LinuxEmuState {
                 data.len() as i64
             }
             OpenFileKind::DevNull | OpenFileKind::DevRandom => data.len() as i64,
-            OpenFileKind::Stdin { .. } | OpenFileKind::Dir { .. } | OpenFileKind::PipeRead(_) => {
-                EBADF
-            }
+            OpenFileKind::Stdin { .. }
+            | OpenFileKind::Dir { .. }
+            | OpenFileKind::PipeRead(_)
+            | OpenFileKind::Epoll(_) => EBADF,
             OpenFileKind::PipeWrite(pw) => {
                 let mut p = pw.pipe.lock();
                 if p.readers == 0 {
@@ -1694,37 +2290,10 @@ impl LinuxEmuState {
                 take as i64
             }
             OpenFileKind::Socket(sock) => {
-                if sock.shut_wr {
-                    return EPIPE;
-                }
-                if sock.sock_type == SOCK_STREAM {
-                    let Some(stream) = sock.tcp_stream.as_mut() else {
-                        return ENOTCONN;
-                    };
-                    match stream.write(data) {
-                        Ok(n) => n as i64,
-                        Err(e) => map_cairn_err(e),
-                    }
-                } else {
-                    if !sock.connected {
-                        return EDESTADDRREQ;
-                    }
-                    if sock.udp_socket.is_none() {
-                        let port = if sock.bound && sock.local_port != 0 {
-                            sock.local_port
-                        } else {
-                            let ep = self.alloc_ephemeral_port();
-                            sock.local_port = ep;
-                            sock.bound = true;
-                            ep
-                        };
-                        sock.udp_socket = Some(UdpSocket::bind(port));
-                    }
-                    let udp = sock.udp_socket.as_ref().unwrap();
-                    match udp.send_to(data, Ipv4Addr(sock.peer_ip), sock.peer_port) {
-                        Ok(n) => n as i64,
-                        Err(e) => map_cairn_err(e),
-                    }
+                let ep_candidate = self.alloc_ephemeral_port();
+                match sock.write_bytes(data, None, || ep_candidate) {
+                    Ok(n) => n as i64,
+                    Err(e) => e,
                 }
             }
             OpenFileKind::File {
@@ -1777,6 +2346,36 @@ impl LinuxEmuState {
         if iovcnt > 1024 {
             return EINVAL;
         }
+        let is_socket = self
+            .get_file(fd_num)
+            .map(|rc| matches!(rc.lock().kind, OpenFileKind::Socket(_)))
+            .unwrap_or(false);
+        if is_socket {
+            let mut gathered = Vec::new();
+            for i in 0..iovcnt {
+                let entry_va = iov_va.wrapping_add((i * 16) as u64);
+                let Ok(base) = mem.read_guest_u64(entry_va) else {
+                    return EFAULT;
+                };
+                let Ok(len) = mem.read_guest_u64(entry_va + 8) else {
+                    return EFAULT;
+                };
+                if len == 0 {
+                    continue;
+                }
+                let room = MAX_IO_CHUNK.saturating_sub(gathered.len());
+                if room == 0 {
+                    break;
+                }
+                let take = (len as usize).min(room);
+                let start = gathered.len();
+                gathered.resize(start + take, 0);
+                if let Err(e) = mem.read_guest(base, &mut gathered[start..]) {
+                    return e;
+                }
+            }
+            return self.sys_write_bytes(fd_num, &gathered);
+        }
         let mut total = 0i64;
         for i in 0..iovcnt {
             let entry_va = iov_va.wrapping_add((i * 16) as u64);
@@ -1814,6 +2413,7 @@ impl LinuxEmuState {
 
         let n_res: Result<usize, i64> = {
             let mut f = file_rc.lock();
+            let nonblock = (f.open_flags & (O_NONBLOCK as u32)) != 0;
             match &mut f.kind {
                 OpenFileKind::Stdin { buf } => {
                     if !buf.is_empty() {
@@ -1837,6 +2437,7 @@ impl LinuxEmuState {
                 OpenFileKind::Stdout | OpenFileKind::Stderr | OpenFileKind::PipeWrite(_) => {
                     Err(EBADF)
                 }
+                OpenFileKind::Epoll(_) => Err(EINVAL),
                 OpenFileKind::Dir { .. } => Err(EISDIR),
                 OpenFileKind::PipeRead(pr) => {
                     let mut p = pr.pipe.lock();
@@ -1853,51 +2454,9 @@ impl LinuxEmuState {
                     }
                 }
                 OpenFileKind::Socket(sock) => {
-                    if sock.shut_rd {
-                        Ok(0)
-                    } else if sock.sock_type == SOCK_STREAM {
-                        if !sock.rx_buf.is_empty() {
-                            let take = sock.rx_buf.len().min(capped);
-                            for slot in tmp.iter_mut().take(take) {
-                                *slot = sock.rx_buf.pop_front().unwrap();
-                            }
-                            Ok(take)
-                        } else if sock.eof {
-                            Ok(0)
-                        } else if let Some(stream) = sock.tcp_stream.as_mut() {
-                            match stream.read(&mut tmp[..capped]) {
-                                Ok(0) => {
-                                    sock.eof = true;
-                                    Ok(0)
-                                }
-                                Ok(n) => Ok(n),
-                                Err(e) => Err(map_cairn_err(e)),
-                            }
-                        } else {
-                            Err(ENOTCONN)
-                        }
-                    } else if let Some((payload, _, _)) = sock.pending_dgram.take() {
-                        let take = payload.len().min(capped);
-                        tmp[..take].copy_from_slice(&payload[..take]);
-                        Ok(take)
-                    } else {
-                        if sock.udp_socket.is_none() {
-                            let port = if sock.bound && sock.local_port != 0 {
-                                sock.local_port
-                            } else {
-                                let ep = self.alloc_ephemeral_port();
-                                sock.local_port = ep;
-                                sock.bound = true;
-                                ep
-                            };
-                            sock.udp_socket = Some(UdpSocket::bind(port));
-                        }
-                        let udp = sock.udp_socket.as_ref().unwrap();
-                        match udp.recv_from(&mut tmp[..capped]) {
-                            Ok((n, _, _)) => Ok(n),
-                            Err(e) => Err(map_cairn_err(e)),
-                        }
-                    }
+                    let ep_candidate = self.alloc_ephemeral_port();
+                    sock.read_bytes(&mut tmp[..capped], nonblock, 0, || ep_candidate)
+                        .map(|(copied, _, _, _)| copied)
                 }
                 OpenFileKind::File {
                     data,
@@ -1912,7 +2471,6 @@ impl LinuxEmuState {
                     } else {
                         let avail = (data.len() - *pos).min(capped);
                         tmp[..avail].copy_from_slice(&data[*pos..*pos + avail]);
-                        *pos += avail;
                         Ok(avail)
                     }
                 }
@@ -1920,12 +2478,17 @@ impl LinuxEmuState {
         };
 
         let n = match n_res {
-            Ok(n) => n,
+            Ok(v) => v,
             Err(e) => return e,
         };
         if n > 0 {
             if let Err(e) = mem.write_guest(buf_va, &tmp[..n]) {
                 return e;
+            }
+            if let Ok(file_rc) = self.get_file(fd_num)
+                && let OpenFileKind::File { pos, .. } = &mut file_rc.lock().kind
+            {
+                *pos = pos.saturating_add(n);
             }
         }
         n as i64
@@ -1934,6 +2497,58 @@ impl LinuxEmuState {
     fn sys_readv(&mut self, mem: &mut GuestMem, fd_num: i32, iov_va: u64, iovcnt: usize) -> i64 {
         if iovcnt > 1024 {
             return EINVAL;
+        }
+        let is_socket = self
+            .get_file(fd_num)
+            .map(|rc| matches!(rc.lock().kind, OpenFileKind::Socket(_)))
+            .unwrap_or(false);
+        if is_socket {
+            let mut iovs = Vec::with_capacity(iovcnt);
+            let mut total_cap = 0usize;
+            for i in 0..iovcnt {
+                let entry_va = iov_va.wrapping_add((i * 16) as u64);
+                let Ok(base) = mem.read_guest_u64(entry_va) else {
+                    return EFAULT;
+                };
+                let Ok(len) = mem.read_guest_u64(entry_va + 8) else {
+                    return EFAULT;
+                };
+                let take = (len as usize).min(MAX_IO_CHUNK.saturating_sub(total_cap));
+                iovs.push((base, take));
+                total_cap = total_cap.saturating_add(take);
+            }
+            let file_rc = match self.get_file(fd_num) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            let mut tmp = vec![0u8; total_cap];
+            let ep_candidate = self.alloc_ephemeral_port();
+            let copied = {
+                let mut f = file_rc.lock();
+                let nonblock = (f.open_flags & (O_NONBLOCK as u32)) != 0;
+                let OpenFileKind::Socket(sock) = &mut f.kind else {
+                    return EBADF;
+                };
+                match sock.read_bytes(&mut tmp, nonblock, 0, || ep_candidate) {
+                    Ok((c, _, _, _)) => c,
+                    Err(e) => return e,
+                }
+            };
+            let mut offset = 0usize;
+            for (base, len) in iovs {
+                if offset >= copied {
+                    break;
+                }
+                if len == 0 {
+                    continue;
+                }
+                let take = len.min(copied - offset);
+                if let Err(e) = mem.write_guest(base, &tmp[offset..offset + take]) {
+                    return e;
+                }
+                offset += take;
+            }
+            return copied as i64;
         }
         let mut total = 0i64;
         for i in 0..iovcnt {
@@ -2138,842 +2753,6 @@ impl LinuxEmuState {
         0
     }
 
-    fn probe_fd_events(&mut self, fd_num: i32, requested: i16) -> i16 {
-        if fd_num < 0 {
-            return 0;
-        }
-        let Ok(file_rc) = self.get_file(fd_num) else {
-            return POLLNVAL;
-        };
-        let mut f = file_rc.lock();
-        let mut revents: i16 = 0;
-        match &mut f.kind {
-            OpenFileKind::Stdin { buf } => {
-                if (requested & POLLIN) != 0 {
-                    if buf.is_empty() {
-                        let mut tmp = [0u8; 64];
-                        if let Ok(n) = cairn::std::io::read_stdin(&mut tmp) {
-                            buf.extend(&tmp[..n]);
-                        }
-                    }
-                    if !buf.is_empty() {
-                        revents |= POLLIN;
-                    }
-                }
-            }
-            OpenFileKind::Stdout | OpenFileKind::Stderr => {
-                if (requested & POLLOUT) != 0 {
-                    revents |= POLLOUT;
-                }
-            }
-            OpenFileKind::DevNull | OpenFileKind::DevRandom | OpenFileKind::Dir { .. } => {
-                revents |= requested & (POLLIN | POLLOUT);
-            }
-            OpenFileKind::File {
-                readable, writable, ..
-            } => {
-                if *readable && (requested & POLLIN) != 0 {
-                    revents |= POLLIN;
-                }
-                if *writable && (requested & POLLOUT) != 0 {
-                    revents |= POLLOUT;
-                }
-            }
-            OpenFileKind::PipeRead(pr) => {
-                let p = pr.pipe.lock();
-                if !p.buf.is_empty() && (requested & POLLIN) != 0 {
-                    revents |= POLLIN;
-                }
-                if p.writers == 0 {
-                    revents |= POLLHUP;
-                    if (requested & POLLIN) != 0 {
-                        revents |= POLLIN;
-                    }
-                }
-            }
-            OpenFileKind::PipeWrite(pw) => {
-                let p = pw.pipe.lock();
-                if p.readers == 0 {
-                    revents |= POLLERR;
-                } else if p.buf.len() < p.cap && (requested & POLLOUT) != 0 {
-                    revents |= POLLOUT;
-                }
-            }
-            OpenFileKind::Socket(sock) => {
-                if sock.sock_type == SOCK_STREAM {
-                    if let Some(listener) = sock.tcp_listener.as_ref() {
-                        if (requested & POLLIN) != 0 {
-                            if sock.pending_accept.is_some() {
-                                revents |= POLLIN;
-                            } else if let Ok(conn) = listener.accept_timeout(1) {
-                                sock.pending_accept = Some(conn);
-                                revents |= POLLIN;
-                            }
-                        }
-                    } else if let Some(stream) = sock.tcp_stream.as_mut() {
-                        if (requested & POLLOUT) != 0 && !sock.shut_wr {
-                            revents |= POLLOUT;
-                        }
-                        if (requested & POLLIN) != 0 {
-                            if !sock.rx_buf.is_empty() || sock.eof || sock.shut_rd {
-                                revents |= POLLIN;
-                            } else {
-                                let mut probe = [0u8; 1024];
-                                match stream.try_read(&mut probe) {
-                                    Ok(0) => {
-                                        sock.eof = true;
-                                        revents |= POLLIN | POLLHUP;
-                                    }
-                                    Ok(n) => {
-                                        sock.rx_buf.extend(&probe[..n]);
-                                        revents |= POLLIN;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    if (requested & POLLOUT) != 0 && !sock.shut_wr {
-                        revents |= POLLOUT;
-                    }
-                    if (requested & POLLIN) != 0 {
-                        if sock.pending_dgram.is_some() {
-                            revents |= POLLIN;
-                        } else if let Some(udp) = sock.udp_socket.as_ref() {
-                            let mut probe = [0u8; 2048];
-                            if let Ok((n, ip, port)) = udp.recv_from(&mut probe) {
-                                sock.pending_dgram = Some((probe[..n].to_vec(), ip, port));
-                                revents |= POLLIN;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        revents
-    }
-
-    fn poll_loop(&mut self, fds_in: &mut [(i32, i16, i16)], timeout_ns: Option<u64>) -> usize {
-        let start = cairn::std::time::now_ns();
-        loop {
-            let mut ready = 0usize;
-            for entry in fds_in.iter_mut() {
-                let rev = self.probe_fd_events(entry.0, entry.1);
-                entry.2 = rev;
-                if rev != 0 {
-                    ready += 1;
-                }
-            }
-            if ready > 0 {
-                return ready;
-            }
-            match timeout_ns {
-                Some(0) => return 0,
-                Some(limit) => {
-                    let elapsed = cairn::std::time::now_ns().saturating_sub(start);
-                    if elapsed >= limit {
-                        return 0;
-                    }
-                    let rem = limit - elapsed;
-                    cairn::std::time::sleep_ns(rem.min(1_000_000));
-                }
-                None => {
-                    // Check if any polled FD can receive external events (stdin/socket).
-                    let has_external = fds_in.iter().any(|(fd, _, _)| {
-                        self.get_file(*fd)
-                            .map(|rc| {
-                                matches!(
-                                    rc.lock().kind,
-                                    OpenFileKind::Stdin { .. } | OpenFileKind::Socket(_)
-                                )
-                            })
-                            .unwrap_or(false)
-                    });
-                    if !has_external {
-                        return 0;
-                    }
-                    cairn::std::time::sleep_ns(1_000_000);
-                }
-            }
-        }
-    }
-
-    fn sys_poll(&mut self, mem: &mut GuestMem, fds_va: u64, nfds: usize, timeout_ms: i32) -> i64 {
-        if nfds > MAX_GUEST_FDS {
-            return EINVAL;
-        }
-        let timeout_ns = if timeout_ms < 0 {
-            None
-        } else {
-            Some((timeout_ms as u64).saturating_mul(1_000_000))
-        };
-        self.run_poll_table(mem, fds_va, nfds, timeout_ns)
-    }
-
-    fn sys_ppoll(&mut self, mem: &mut GuestMem, fds_va: u64, nfds: usize, ts_va: u64) -> i64 {
-        if nfds > MAX_GUEST_FDS {
-            return EINVAL;
-        }
-        let timeout_ns = if ts_va == 0 {
-            None
-        } else {
-            let mut ts = [0u8; 16];
-            if mem.read_guest(ts_va, &mut ts).is_err() {
-                return EFAULT;
-            }
-            let secs = i64::from_le_bytes(ts[0..8].try_into().unwrap());
-            let nsecs = i64::from_le_bytes(ts[8..16].try_into().unwrap());
-            if secs < 0 || !(0..1_000_000_000).contains(&nsecs) {
-                return EINVAL;
-            }
-            Some(
-                (secs as u64)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(nsecs as u64),
-            )
-        };
-        self.run_poll_table(mem, fds_va, nfds, timeout_ns)
-    }
-
-    fn run_poll_table(
-        &mut self,
-        mem: &mut GuestMem,
-        fds_va: u64,
-        nfds: usize,
-        timeout_ns: Option<u64>,
-    ) -> i64 {
-        let mut entries: Vec<(i32, i16, i16)> = Vec::with_capacity(nfds);
-        for i in 0..nfds {
-            let mut raw = [0u8; 8];
-            if mem.read_guest(fds_va.wrapping_add((i * 8) as u64), &mut raw).is_err() {
-                return EFAULT;
-            }
-            let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
-            let events = i16::from_le_bytes(raw[4..6].try_into().unwrap());
-            entries.push((fd, events, 0));
-        }
-
-        let ready = self.poll_loop(&mut entries, timeout_ns);
-
-        for (i, &(_, _, revents)) in entries.iter().enumerate() {
-            if mem
-                .write_guest(fds_va.wrapping_add((i * 8 + 6) as u64), &revents.to_le_bytes())
-                .is_err()
-            {
-                return EFAULT;
-            }
-        }
-        ready as i64
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sys_select(
-        &mut self,
-        mem: &mut GuestMem,
-        nfds: i32,
-        readfds_va: u64,
-        writefds_va: u64,
-        exceptfds_va: u64,
-        timeout_va: u64,
-        is_timespec: bool,
-    ) -> i64 {
-        if nfds < 0 || nfds > 1024 {
-            return EINVAL;
-        }
-        let n_bits = (nfds as usize).min(MAX_GUEST_FDS);
-        let fdset_bytes = n_bits.div_ceil(8).max(8);
-
-        let mut r_in = vec![0u8; fdset_bytes];
-        let mut w_in = vec![0u8; fdset_bytes];
-        let mut e_in = vec![0u8; fdset_bytes];
-        if readfds_va != 0 && mem.read_guest(readfds_va, &mut r_in).is_err() {
-            return EFAULT;
-        }
-        if writefds_va != 0 && mem.read_guest(writefds_va, &mut w_in).is_err() {
-            return EFAULT;
-        }
-        if exceptfds_va != 0 && mem.read_guest(exceptfds_va, &mut e_in).is_err() {
-            return EFAULT;
-        }
-
-        let timeout_ns = if timeout_va == 0 {
-            None
-        } else {
-            let mut raw = [0u8; 16];
-            if mem.read_guest(timeout_va, &mut raw).is_err() {
-                return EFAULT;
-            }
-            let secs = i64::from_le_bytes(raw[0..8].try_into().unwrap());
-            let sub = i64::from_le_bytes(raw[8..16].try_into().unwrap());
-            if secs < 0 || sub < 0 {
-                return EINVAL;
-            }
-            let sub_ns = if is_timespec {
-                if sub >= 1_000_000_000 {
-                    return EINVAL;
-                }
-                sub as u64
-            } else {
-                (sub as u64).saturating_mul(1_000)
-            };
-            Some((secs as u64).saturating_mul(1_000_000_000).saturating_add(sub_ns))
-        };
-
-        let mut poll_list: Vec<(i32, i16, i16)> = Vec::new();
-        for fd in 0..n_bits {
-            let byte = fd / 8;
-            let mask = 1u8 << (fd % 8);
-            let mut ev = 0i16;
-            if readfds_va != 0 && (r_in[byte] & mask) != 0 {
-                ev |= POLLIN;
-            }
-            if writefds_va != 0 && (w_in[byte] & mask) != 0 {
-                ev |= POLLOUT;
-            }
-            let want_exc = exceptfds_va != 0 && (e_in[byte] & mask) != 0;
-            if ev != 0 || want_exc {
-                if self.get_file(fd as i32).is_err() {
-                    return EBADF;
-                }
-                poll_list.push((fd as i32, ev, 0));
-            }
-        }
-
-        let _ = self.poll_loop(&mut poll_list, timeout_ns);
-
-        let mut r_out = vec![0u8; fdset_bytes];
-        let mut w_out = vec![0u8; fdset_bytes];
-        let mut e_out = vec![0u8; fdset_bytes];
-        let mut total_bits = 0i64;
-        for &(fd, req, rev) in &poll_list {
-            let byte = (fd as usize) / 8;
-            let mask = 1u8 << ((fd as usize) % 8);
-            if (req & POLLIN) != 0 && (rev & (POLLIN | POLLHUP | POLLERR)) != 0 {
-                r_out[byte] |= mask;
-                total_bits += 1;
-            }
-            if (req & POLLOUT) != 0 && (rev & (POLLOUT | POLLERR)) != 0 {
-                w_out[byte] |= mask;
-                total_bits += 1;
-            }
-            if exceptfds_va != 0 && (e_in[byte] & mask) != 0 && (rev & POLLERR) != 0 {
-                e_out[byte] |= mask;
-                total_bits += 1;
-            }
-        }
-
-        if readfds_va != 0 && mem.write_guest(readfds_va, &r_out).is_err() {
-            return EFAULT;
-        }
-        if writefds_va != 0 && mem.write_guest(writefds_va, &w_out).is_err() {
-            return EFAULT;
-        }
-        if exceptfds_va != 0 && mem.write_guest(exceptfds_va, &e_out).is_err() {
-            return EFAULT;
-        }
-        total_bits
-    }
-
-    // -----------------------------------------------------------------------
-    // BSD Sockets (`socket`/`connect`/`bind`/`listen`/`accept`/`sendto`/`recvfrom`...)
-    // -----------------------------------------------------------------------
-
-    fn sys_socket(&mut self, domain: u64, sock_type: u64, protocol: u64) -> i64 {
-        if domain as u16 != AF_INET {
-            return EAFNOSUPPORT;
-        }
-        let base_type = (sock_type & !(SOCK_NONBLOCK | SOCK_CLOEXEC)) as u32;
-        let proto = protocol as u32;
-        match base_type {
-            SOCK_STREAM => {
-                if proto != 0 && proto != IPPROTO_TCP {
-                    return EPROTONOSUPPORT;
-                }
-            }
-            SOCK_DGRAM => {
-                if proto != 0 && proto != IPPROTO_UDP {
-                    return EPROTONOSUPPORT;
-                }
-            }
-            _ => return EPROTOTYPE,
-        }
-        let fd_flags = if (sock_type & SOCK_CLOEXEC) != 0 { 1 } else { 0 };
-        let open_flags = (O_RDWR as u32)
-            | if (sock_type & SOCK_NONBLOCK) != 0 {
-                O_NONBLOCK as u32
-            } else {
-                0
-            };
-        let entry = GuestFd {
-            file: Arc::new(Mutex::new(OpenFile {
-                kind: OpenFileKind::Socket(SocketDesc::new(base_type)),
-                open_flags,
-            })),
-            fd_flags,
-        };
-        match self.alloc_fd(3, entry) {
-            Ok(fd) => fd,
-            Err(e) => e,
-        }
-    }
-
-    fn sys_bind(&mut self, mem: &mut GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
-        let (ip, mut port) = match read_guest_sockaddr_in(mem, addr_va, addrlen) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        if port == 0 {
-            port = self.alloc_ephemeral_port();
-        }
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        sock.local_ip = ip;
-        sock.local_port = port;
-        sock.bound = true;
-        if sock.sock_type == SOCK_DGRAM {
-            sock.udp_socket = Some(UdpSocket::bind(port));
-        }
-        0
-    }
-
-    fn sys_listen(&mut self, sockfd: i32, _backlog: i32) -> i64 {
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        if sock.sock_type != SOCK_STREAM {
-            return EOPNOTSUPP;
-        }
-        let port = if sock.bound && sock.local_port != 0 {
-            sock.local_port
-        } else {
-            let ep = self.alloc_ephemeral_port();
-            sock.local_port = ep;
-            sock.bound = true;
-            ep
-        };
-        match TcpListener::bind(port) {
-            Ok(listener) => {
-                sock.tcp_listener = Some(listener);
-                0
-            }
-            Err(e) => map_cairn_err(e),
-        }
-    }
-
-    fn sys_accept4(
-        &mut self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        addr_va: u64,
-        addrlen_va: u64,
-        flags: u64,
-    ) -> i64 {
-        let allowed = SOCK_NONBLOCK | SOCK_CLOEXEC;
-        if (flags & !allowed) != 0 {
-            return EINVAL;
-        }
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let (stream, peer_ip, peer_port, local_ip, local_port) = {
-            let mut f = file_rc.lock();
-            let nonblock = (f.open_flags & (O_NONBLOCK as u32)) != 0;
-            let OpenFileKind::Socket(sock) = &mut f.kind else {
-                return ENOTSOCK;
-            };
-            if sock.sock_type != SOCK_STREAM {
-                return EOPNOTSUPP;
-            }
-            let local_ip = sock.local_ip;
-            let local_port = sock.local_port;
-            let accepted = if let Some(pending) = sock.pending_accept.take() {
-                Ok(pending)
-            } else if let Some(listener) = sock.tcp_listener.as_ref() {
-                if nonblock {
-                    listener.accept_timeout(1)
-                } else {
-                    listener.accept()
-                }
-            } else {
-                return EINVAL;
-            };
-            match accepted {
-                Ok((s, ip, p)) => (s, ip.octets(), p, local_ip, local_port),
-                Err(e) => return map_cairn_err(e),
-            }
-        };
-
-        let mut client = SocketDesc::new(SOCK_STREAM);
-        client.tcp_stream = Some(stream);
-        client.connected = true;
-        client.bound = true;
-        client.local_ip = local_ip;
-        client.local_port = local_port;
-        client.peer_ip = peer_ip;
-        client.peer_port = peer_port;
-
-        let fd_flags = if (flags & SOCK_CLOEXEC) != 0 { 1 } else { 0 };
-        let open_flags = (O_RDWR as u32)
-            | if (flags & SOCK_NONBLOCK) != 0 {
-                O_NONBLOCK as u32
-            } else {
-                0
-            };
-        let client_fd = match self.alloc_fd(
-            3,
-            GuestFd {
-                file: Arc::new(Mutex::new(OpenFile {
-                    kind: OpenFileKind::Socket(client),
-                    open_flags,
-                })),
-                fd_flags,
-            },
-        ) {
-            Ok(fd) => fd,
-            Err(e) => return e,
-        };
-
-        if addr_va != 0 && addrlen_va != 0 {
-            if let Err(e) = write_guest_sockaddr_in(mem, addr_va, addrlen_va, peer_ip, peer_port) {
-                self.fds[client_fd as usize] = None;
-                return e;
-            }
-        }
-        client_fd
-    }
-
-    fn sys_connect(&mut self, mem: &mut GuestMem, sockfd: i32, addr_va: u64, addrlen: u32) -> i64 {
-        let (ip, port) = match read_guest_sockaddr_in(mem, addr_va, addrlen) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        if sock.sock_type == SOCK_STREAM {
-            match TcpStream::connect(Ipv4Addr(ip), port) {
-                Ok(stream) => {
-                    sock.tcp_stream = Some(stream);
-                    sock.connected = true;
-                    sock.peer_ip = ip;
-                    sock.peer_port = port;
-                    if !sock.bound {
-                        sock.local_port = self.alloc_ephemeral_port();
-                        sock.bound = true;
-                    }
-                    0
-                }
-                Err(cairn::Error::Errno(cairn_errno::ERR_TIMEOUT)) => ETIMEDOUT,
-                Err(_) => ECONNREFUSED,
-            }
-        } else {
-            sock.peer_ip = ip;
-            sock.peer_port = port;
-            sock.connected = true;
-            if !sock.bound {
-                let ep = self.alloc_ephemeral_port();
-                sock.local_port = ep;
-                sock.bound = true;
-                sock.udp_socket = Some(UdpSocket::bind(ep));
-            }
-            0
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sys_sendto(
-        &mut self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        buf_va: u64,
-        len: usize,
-        _flags: u64,
-        dest_addr_va: u64,
-        addrlen: u32,
-    ) -> i64 {
-        let capped = len.min(MAX_IO_CHUNK);
-        let mut tmp = vec![0u8; capped];
-        if capped > 0 {
-            if let Err(e) = mem.read_guest(buf_va, &mut tmp) {
-                return e;
-            }
-        }
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        if sock.shut_wr {
-            return EPIPE;
-        }
-        if sock.sock_type == SOCK_STREAM {
-            let Some(stream) = sock.tcp_stream.as_mut() else {
-                return ENOTCONN;
-            };
-            if capped == 0 {
-                return 0;
-            }
-            return match stream.write(&tmp) {
-                Ok(n) => n as i64,
-                Err(e) => map_cairn_err(e),
-            };
-        }
-
-        let (dst_ip, dst_port) = if dest_addr_va != 0 && addrlen > 0 {
-            match read_guest_sockaddr_in(mem, dest_addr_va, addrlen) {
-                Ok(v) => v,
-                Err(e) => return e,
-            }
-        } else if sock.connected {
-            (sock.peer_ip, sock.peer_port)
-        } else {
-            return EDESTADDRREQ;
-        };
-
-        if sock.udp_socket.is_none() {
-            let port = if sock.bound && sock.local_port != 0 {
-                sock.local_port
-            } else {
-                let ep = self.alloc_ephemeral_port();
-                sock.local_port = ep;
-                sock.bound = true;
-                ep
-            };
-            sock.udp_socket = Some(UdpSocket::bind(port));
-        }
-        let udp = sock.udp_socket.as_ref().unwrap();
-        match udp.send_to(&tmp, Ipv4Addr(dst_ip), dst_port) {
-            Ok(n) => n as i64,
-            Err(e) => map_cairn_err(e),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sys_recvfrom(
-        &mut self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        buf_va: u64,
-        len: usize,
-        _flags: u64,
-        src_addr_va: u64,
-        addrlen_va: u64,
-    ) -> i64 {
-        let capped = len.min(MAX_IO_CHUNK);
-        let mut tmp = vec![0u8; capped];
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let (n, src_ip, src_port) = {
-            let mut f = file_rc.lock();
-            let OpenFileKind::Socket(sock) = &mut f.kind else {
-                return ENOTSOCK;
-            };
-            if sock.shut_rd {
-                return 0;
-            }
-            if sock.sock_type == SOCK_STREAM {
-                if !sock.rx_buf.is_empty() {
-                    let take = sock.rx_buf.len().min(capped);
-                    for slot in tmp.iter_mut().take(take) {
-                        *slot = sock.rx_buf.pop_front().unwrap();
-                    }
-                    (take, sock.peer_ip, sock.peer_port)
-                } else if sock.eof {
-                    (0, sock.peer_ip, sock.peer_port)
-                } else if let Some(stream) = sock.tcp_stream.as_mut() {
-                    match stream.read(&mut tmp[..capped]) {
-                        Ok(0) => {
-                            sock.eof = true;
-                            (0, sock.peer_ip, sock.peer_port)
-                        }
-                        Ok(n) => (n, sock.peer_ip, sock.peer_port),
-                        Err(e) => return map_cairn_err(e),
-                    }
-                } else {
-                    return ENOTCONN;
-                }
-            } else if let Some((payload, ip, port)) = sock.pending_dgram.take() {
-                let take = payload.len().min(capped);
-                tmp[..take].copy_from_slice(&payload[..take]);
-                (take, ip.octets(), port)
-            } else {
-                if sock.udp_socket.is_none() {
-                    let port = if sock.bound && sock.local_port != 0 {
-                        sock.local_port
-                    } else {
-                        let ep = self.alloc_ephemeral_port();
-                        sock.local_port = ep;
-                        sock.bound = true;
-                        ep
-                    };
-                    sock.udp_socket = Some(UdpSocket::bind(port));
-                }
-                let udp = sock.udp_socket.as_ref().unwrap();
-                match udp.recv_from(&mut tmp[..capped]) {
-                    Ok((n, ip, port)) => (n, ip.octets(), port),
-                    Err(e) => return map_cairn_err(e),
-                }
-            }
-        };
-
-        if n > 0 {
-            if let Err(e) = mem.write_guest(buf_va, &tmp[..n]) {
-                return e;
-            }
-        }
-        if src_addr_va != 0 && addrlen_va != 0 {
-            if let Err(e) = write_guest_sockaddr_in(mem, src_addr_va, addrlen_va, src_ip, src_port)
-            {
-                return e;
-            }
-        }
-        n as i64
-    }
-
-    fn sys_setsockopt(
-        &self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        level: i32,
-        optname: i32,
-        optval_va: u64,
-        optlen: u32,
-    ) -> i64 {
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        if level == SOL_SOCKET && optname == SO_REUSEADDR && optval_va != 0 && optlen >= 4 {
-            if let Ok(v) = mem.read_guest_u32(optval_va) {
-                sock.reuse_addr = v as i32;
-            }
-        }
-        0
-    }
-
-    fn sys_getsockopt(
-        &self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        level: i32,
-        optname: i32,
-        optval_va: u64,
-        optlen_va: u64,
-    ) -> i64 {
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &f.kind else {
-            return ENOTSOCK;
-        };
-        let Ok(cur_len) = mem.read_guest_u32(optlen_va) else {
-            return EFAULT;
-        };
-        if cur_len < 4 {
-            return EINVAL;
-        }
-        let val: i32 = if level == SOL_SOCKET {
-            match optname {
-                SO_ERROR => 0,
-                SO_TYPE => sock.sock_type as i32,
-                SO_REUSEADDR => sock.reuse_addr,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        if mem.write_guest_u32(optval_va, val as u32).is_err()
-            || mem.write_guest_u32(optlen_va, 4).is_err()
-        {
-            return EFAULT;
-        }
-        0
-    }
-
-    fn sys_getsockname(
-        &self,
-        mem: &mut GuestMem,
-        sockfd: i32,
-        addr_va: u64,
-        addrlen_va: u64,
-        peer: bool,
-    ) -> i64 {
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &f.kind else {
-            return ENOTSOCK;
-        };
-        let (ip, port) = if peer {
-            if !sock.connected {
-                return ENOTCONN;
-            }
-            (sock.peer_ip, sock.peer_port)
-        } else {
-            (sock.local_ip, sock.local_port)
-        };
-        match write_guest_sockaddr_in(mem, addr_va, addrlen_va, ip, port) {
-            Ok(()) => 0,
-            Err(e) => e,
-        }
-    }
-
-    fn sys_shutdown(&self, sockfd: i32, how: i32) -> i64 {
-        if how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR {
-            return EINVAL;
-        }
-        let file_rc = match self.get_file(sockfd) {
-            Ok(f) => f,
-            Err(e) => return e,
-        };
-        let mut f = file_rc.lock();
-        let OpenFileKind::Socket(sock) = &mut f.kind else {
-            return ENOTSOCK;
-        };
-        if how == SHUT_RD || how == SHUT_RDWR {
-            sock.shut_rd = true;
-        }
-        if how == SHUT_WR || how == SHUT_RDWR {
-            sock.shut_wr = true;
-        }
-        if how == SHUT_RDWR {
-            sock.tcp_stream = None;
-            sock.connected = false;
-        }
-        0
-    }
-
     // -----------------------------------------------------------------------
     // Filesystem, Directories & Stat (`openat`/`getdents64`/`chdir`/`mkdirat`...)
     // -----------------------------------------------------------------------
@@ -3114,7 +2893,8 @@ impl LinuxEmuState {
             if want_dir {
                 let exists_file = cairn::std::fs::exists(&full_path)
                     || (can_try_ext4_sysroot(&full_path)
-                        && cairn::std::fs::exists(&format!("/ext4{full_path}")));
+                        && cairn::std::fs::exists(&format!("/ext4{full_path}")))
+                    || virtual_etc_file(&full_path).is_some();
                 return if exists_file { ENOTDIR } else { ENOENT };
             }
         } else if want_dir {
@@ -3128,13 +2908,16 @@ impl LinuxEmuState {
         };
 
         // For read-only opens (e.g. `ld-linux.so` opening `/lib/libc.so.6` or `/etc/ld.so.cache`),
-        // transparently resolve against `/ext4<path>` and `cairn-store` (`linux.lib.<basename>`).
+        // transparently resolve against `/ext4<path>`, `cairn-store` (`linux.lib.<basename>`),
+        // and virtual `/etc/{resolv.conf,hosts,nsswitch.conf}` defaults.
         if existing.is_none() && !writable && !creat && !is_store {
             if let Some((buf, resolved_store, resolved_name)) = resolve_sysroot_read_file(&full_path)
             {
                 existing = Some(buf);
                 is_store = resolved_store;
                 target_name = resolved_name;
+            } else if let Some(virt) = virtual_etc_file(&full_path) {
+                existing = Some(virt.to_vec());
             }
         }
 
@@ -3202,8 +2985,9 @@ impl LinuxEmuState {
             return 0;
         }
         let mut out: Vec<u8> = Vec::with_capacity(count.min(4096));
-        while *pos < entries.len() {
-            let rec = &entries[*pos];
+        let mut next_pos = *pos;
+        while next_pos < entries.len() {
+            let rec = &entries[next_pos];
             let name_bytes = rec.name.as_bytes();
             let raw_len = 19 + name_bytes.len() + 1;
             let reclen = (raw_len + 7) & !7;
@@ -3213,7 +2997,7 @@ impl LinuxEmuState {
                 }
                 break;
             }
-            let d_off = (*pos + 1) as i64;
+            let d_off = (next_pos + 1) as i64;
             let start = out.len();
             out.resize(start + reclen, 0);
             out[start..start + 8].copy_from_slice(&rec.ino.to_le_bytes());
@@ -3222,11 +3006,12 @@ impl LinuxEmuState {
             out[start + 18] = rec.d_type;
             out[start + 19..start + 19 + name_bytes.len()].copy_from_slice(name_bytes);
             out[start + 19 + name_bytes.len()] = 0;
-            *pos += 1;
+            next_pos += 1;
         }
         if !out.is_empty() && mem.write_guest(dirp_va, &out).is_err() {
             return EFAULT;
         }
+        *pos = next_pos;
         out.len() as i64
     }
 
@@ -3457,14 +3242,28 @@ impl LinuxEmuState {
             OpenFileKind::DevNull | OpenFileKind::DevRandom => {
                 ((fd_num + 10) as u64, S_IFCHR | 0o666, 1u32, 0i64)
             }
-            OpenFileKind::File { data, .. } => {
-                (100 + fd_num as u64, S_IFREG | 0o644, 1u32, data.len() as i64)
+            OpenFileKind::File {
+                path,
+                is_store,
+                data,
+                ..
+            } => {
+                let ino = if *is_store {
+                    store_inode(path)
+                } else {
+                    path_inode(path)
+                };
+                (ino, file_mode_for_path(path), 1u32, data.len() as i64)
             }
-            OpenFileKind::Dir { .. } => (200 + fd_num as u64, S_IFDIR | 0o755, 2u32, 0i64),
+            OpenFileKind::Dir { path, .. } => {
+                let ino = if path == "/" { 2 } else { path_inode(path) };
+                (ino, S_IFDIR | 0o755, 2u32, 0i64)
+            }
             OpenFileKind::PipeRead(_) | OpenFileKind::PipeWrite(_) => {
                 (300 + fd_num as u64, S_IFIFO | 0o600, 1u32, 0i64)
             }
             OpenFileKind::Socket(_) => (400 + fd_num as u64, S_IFSOCK | 0o777, 1u32, 0i64),
+            OpenFileKind::Epoll(_) => (500 + fd_num as u64, 0o600, 1u32, 0i64),
         };
         Ok(info)
     }
@@ -3480,17 +3279,30 @@ impl LinuxEmuState {
             let Ok(buf) = cairn::std::store::get(rest) else {
                 return Err(ENOENT);
             };
-            return Ok((200, S_IFREG | 0o644, 1, buf.len() as i64));
+            return Ok((
+                store_inode(rest),
+                file_mode_for_path(rest),
+                1,
+                buf.len() as i64,
+            ));
         }
         if let Ok(meta) = cairn::std::fs::metadata(full_path) {
             return if meta.is_dir {
-                Ok((201, S_IFDIR | 0o755, 2, meta.size as i64))
+                Ok((path_inode(full_path), S_IFDIR | 0o755, 2, meta.size as i64))
             } else {
-                Ok((200, S_IFREG | 0o644, 1, meta.size as i64))
+                Ok((
+                    path_inode(full_path),
+                    file_mode_for_path(full_path),
+                    1,
+                    meta.size as i64,
+                ))
             };
         }
         if let Some(info) = resolve_sysroot_stat(full_path) {
             return Ok(info);
+        }
+        if let Some(virt) = virtual_etc_file(full_path) {
+            return Ok((path_inode(full_path), S_IFREG | 0o644, 1, virt.len() as i64));
         }
         Err(ENOENT)
     }
@@ -3516,7 +3328,17 @@ impl LinuxEmuState {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if raw_path.is_empty() && (dirfd >= 0 || (flags & AT_EMPTY_PATH) != 0) {
+        if raw_path.is_empty() {
+            if (flags & AT_EMPTY_PATH) == 0 {
+                return ENOENT;
+            }
+            if dirfd == AT_FDCWD {
+                let (ino, mode, nlink, size) = match self.stat_path_info(&self.cwd) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                return write_linux_stat(mem, arch_id, stat_va, ino, mode, nlink, size);
+            }
             return self.sys_fstat(mem, arch_id, dirfd, stat_va);
         }
         let full_path = match self.resolve_at(dirfd, &raw_path) {
@@ -3539,26 +3361,39 @@ impl LinuxEmuState {
         _mask: u64,
         statx_va: u64,
     ) -> i64 {
+        // Reject mutually exclusive AT_STATX_FORCE_SYNC (0x2000) | AT_STATX_DONT_SYNC (0x4000).
+        if (flags & 0x6000) == 0x6000 {
+            return EINVAL;
+        }
         let raw_path = match mem.read_guest_cstr(path_va, 512) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let (ino, mode, nlink, size) =
-            if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-                match self.stat_fd_info(dirfd) {
+        let (ino, mode, nlink, size) = if raw_path.is_empty() {
+            if (flags & AT_EMPTY_PATH) == 0 {
+                return ENOENT;
+            }
+            if dirfd == AT_FDCWD {
+                match self.stat_path_info(&self.cwd) {
                     Ok(v) => v,
                     Err(e) => return e,
                 }
             } else {
-                let full_path = match self.resolve_at(dirfd, &raw_path) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                };
-                match self.stat_path_info(&full_path) {
+                match self.stat_fd_info(dirfd) {
                     Ok(v) => v,
                     Err(e) => return e,
                 }
+            }
+        } else {
+            let full_path = match self.resolve_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e,
             };
+            match self.stat_path_info(&full_path) {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        };
 
         let blocks = ((size.max(0) as u64) + 511) / 512;
         let mut sx = [0u8; 256];
@@ -3594,15 +3429,22 @@ impl LinuxEmuState {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if full_path == "/" || full_path == "/dev/null" || full_path == "/dev/urandom" {
+        if full_path == "/"
+            || full_path == "/dev/null"
+            || full_path == "/dev/urandom"
+            || full_path == "/proc/self/exe"
+            || full_path == self.exe_path
+        {
             return 0;
         }
         let exists = if let Some(rest) = full_path.strip_prefix("/store/") {
             cairn::std::store::exists(rest).unwrap_or(false)
         } else if cairn::std::fs::exists(&full_path) {
             true
+        } else if resolve_sysroot_stat(&full_path).is_some() {
+            true
         } else {
-            resolve_sysroot_stat(&full_path).is_some()
+            virtual_etc_file(&full_path).is_some()
         };
         if exists { 0 } else { ENOENT }
     }
@@ -3611,7 +3453,10 @@ impl LinuxEmuState {
     // Descriptor duplication (`dup`/`dup2`/`dup3`/`fcntl`) & ioctl
     // -----------------------------------------------------------------------
 
-    fn sys_ioctl(&self, mem: &mut GuestMem, fd_num: i32, req: u64, arg: u64) -> i64 {
+    fn sys_ioctl(&mut self, mem: &mut GuestMem, fd_num: i32, req: u64, arg: u64) -> i64 {
+        if let Some(rc) = self.try_common_ioctl(mem, fd_num, req, arg) {
+            return rc;
+        }
         let file_rc = match self.get_file(fd_num) {
             Ok(f) => f,
             Err(e) => return e,
@@ -3626,42 +3471,90 @@ impl LinuxEmuState {
         }
         match req {
             TIOCGWINSZ => {
+                let tty = self.tty.lock();
                 let mut ws = [0u8; 8];
-                ws[0..2].copy_from_slice(&24u16.to_le_bytes());
-                ws[2..4].copy_from_slice(&80u16.to_le_bytes());
+                ws[0..2].copy_from_slice(&tty.rows.to_le_bytes());
+                ws[2..4].copy_from_slice(&tty.cols.to_le_bytes());
+                drop(tty);
                 if mem.write_guest(arg, &ws).is_err() {
                     return EFAULT;
                 }
                 0
             }
+            TIOCSWINSZ => {
+                let mut ws = [0u8; 8];
+                if mem.read_guest(arg, &mut ws).is_err() {
+                    return EFAULT;
+                }
+                let mut tty = self.tty.lock();
+                let rows = u16::from_le_bytes([ws[0], ws[1]]);
+                let cols = u16::from_le_bytes([ws[2], ws[3]]);
+                if rows > 0 {
+                    tty.rows = rows;
+                }
+                if cols > 0 {
+                    tty.cols = cols;
+                }
+                0
+            }
+            TIOCGPGRP => {
+                let pgid = self.tty.lock().fg_pgid;
+                if mem.write_guest_u32(arg, pgid).is_err() {
+                    return EFAULT;
+                }
+                0
+            }
+            TIOCSPGRP => {
+                let Ok(pgid) = mem.read_guest_u32(arg) else {
+                    return EFAULT;
+                };
+                self.tty.lock().fg_pgid = pgid;
+                0
+            }
             TCGETS => {
-                // Return standard cooked-mode Linux `struct __kernel_termios` (36 bytes):
-                // c_iflag (u32) = ICRNL (0x0100) | IXON (0x0400) = 0x0500
-                // c_oflag (u32) = OPOST (0x0001) | ONLCR (0x0004) = 0x0005
-                // c_cflag (u32) = B38400 (0x000F) | CS8 (0x0030) | CREAD (0x0080) = 0x00BF
-                // c_lflag (u32) = ISIG (0x0001) | ICANON (0x0002) | ECHO (0x0008) | ECHOE (0x0010) | ECHOK (0x0020) = 0x003B
-                // c_line  (u8)  + c_cc[19] (19 bytes) = 36 bytes total on x86_64/aarch64/riscv64.
-                let mut termios = [0u8; 36];
-                termios[0..4].copy_from_slice(&0x0500u32.to_le_bytes());
-                termios[4..8].copy_from_slice(&0x0005u32.to_le_bytes());
-                termios[8..12].copy_from_slice(&0x00BFu32.to_le_bytes());
-                termios[12..16].copy_from_slice(&0x003Bu32.to_le_bytes());
+                let termios = self.tty.lock().termios;
                 if mem.write_guest(arg, &termios).is_err() {
                     return EFAULT;
                 }
                 0
             }
+            TCSETS | TCSETSW | TCSETSF => {
+                let mut termios = [0u8; 36];
+                if mem.read_guest(arg, &mut termios).is_err() {
+                    return EFAULT;
+                }
+                let mut tty = self.tty.lock();
+                tty.termios = termios;
+                if req == TCSETSF {
+                    tty.canon_line.clear();
+                    tty.ready.clear();
+                }
+                0
+            }
             TCGETS2 => {
-                // Return Linux `struct termios2` (44 bytes = 36-byte __kernel_termios + c_ispeed + c_ospeed).
+                let tty = self.tty.lock();
                 let mut termios2 = [0u8; 44];
-                termios2[0..4].copy_from_slice(&0x0500u32.to_le_bytes());
-                termios2[4..8].copy_from_slice(&0x0005u32.to_le_bytes());
-                termios2[8..12].copy_from_slice(&0x00BFu32.to_le_bytes());
-                termios2[12..16].copy_from_slice(&0x003Bu32.to_le_bytes());
-                termios2[36..40].copy_from_slice(&38400u32.to_le_bytes());
-                termios2[40..44].copy_from_slice(&38400u32.to_le_bytes());
+                termios2[0..36].copy_from_slice(&tty.termios);
+                termios2[36..40].copy_from_slice(&tty.ispeed.to_le_bytes());
+                termios2[40..44].copy_from_slice(&tty.ospeed.to_le_bytes());
+                drop(tty);
                 if mem.write_guest(arg, &termios2).is_err() {
                     return EFAULT;
+                }
+                0
+            }
+            TCSETS2 | TCSETSW2 | TCSETSF2 => {
+                let mut termios2 = [0u8; 44];
+                if mem.read_guest(arg, &mut termios2).is_err() {
+                    return EFAULT;
+                }
+                let mut tty = self.tty.lock();
+                tty.termios.copy_from_slice(&termios2[0..36]);
+                tty.ispeed = u32::from_le_bytes(termios2[36..40].try_into().unwrap_or([0; 4]));
+                tty.ospeed = u32::from_le_bytes(termios2[40..44].try_into().unwrap_or([0; 4]));
+                if req == TCSETSF2 {
+                    tty.canon_line.clear();
+                    tty.ready.clear();
                 }
                 0
             }
@@ -3704,7 +3597,9 @@ impl LinuxEmuState {
             },
             F_SETFL => match self.fds[fd_num as usize].as_ref() {
                 Some(fd) => {
-                    fd.file.lock().open_flags = arg as u32;
+                    let mut f = fd.file.lock();
+                    let acc = f.open_flags & (O_ACCMODE as u32);
+                    f.open_flags = acc | ((arg as u32) & !(O_ACCMODE as u32));
                     0
                 }
                 None => EBADF,
@@ -4350,55 +4245,6 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-fn read_guest_sockaddr_in(mem: &mut GuestMem, addr_va: u64, addrlen: u32) -> Result<([u8; 4], u16), i64> {
-    if addr_va == 0 || addrlen < 16 {
-        return Err(EINVAL);
-    }
-    let mut raw = [0u8; 16];
-    mem.read_guest(addr_va, &mut raw)?;
-    let family = u16::from_le_bytes([raw[0], raw[1]]);
-    if family != AF_INET {
-        return Err(EAFNOSUPPORT);
-    }
-    let port = u16::from_be_bytes([raw[2], raw[3]]);
-    let ip = [raw[4], raw[5], raw[6], raw[7]];
-    Ok((ip, port))
-}
-
-fn write_guest_sockaddr_in(
-    mem: &mut GuestMem,
-    addr_va: u64,
-    addrlen_va: u64,
-    ip: [u8; 4],
-    port: u16,
-) -> Result<(), i64> {
-    let max_len = mem.read_guest_u32(addrlen_va)? as usize;
-    let mut raw = [0u8; 16];
-    raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
-    raw[2..4].copy_from_slice(&port.to_be_bytes());
-    raw[4..8].copy_from_slice(&ip);
-    let copy_n = max_len.min(16);
-    if copy_n > 0 {
-        mem.write_guest(addr_va, &raw[..copy_n])?;
-    }
-    mem.write_guest_u32(addrlen_va, 16)?;
-    Ok(())
-}
-
-fn map_cairn_err(err: cairn::Error) -> i64 {
-    match err {
-        cairn::Error::Errno(code) => match code {
-            cairn_errno::ERR_AGAIN => EAGAIN,
-            cairn_errno::ERR_TIMEOUT => ETIMEDOUT,
-            cairn_errno::ERR_PERM => EACCES,
-            cairn_errno::ERR_INVAL => EINVAL,
-            cairn_errno::ERR_NOSYS => ENOSYS,
-            _ => EACCES,
-        },
-        _ => EACCES,
-    }
-}
-
 fn write_uts_field(dst: &mut [u8], text: &str) {
     let bytes = text.as_bytes();
     let n = bytes.len().min(dst.len().saturating_sub(1));
@@ -4473,7 +4319,7 @@ fn write_console_crlf(data: &[u8]) {
 /// `(flags, newsp, ptid, tls, ctid)`.
 ///
 /// - `aarch64` / `riscv64`: `(flags, newsp, ptid, tls, ctid)`
-/// - `x86_64`: `(flags, newsp, ptid, ctid, tls)` (note `ctid` and `tls` are swapped!)
+/// - `x86_64`: `(flags, newsp, ptid, ctid, tls)` (`ctid` and `tls` are swapped)
 #[inline]
 pub(crate) fn decode_clone_args(arch_id: u32, a: &[u64; 6]) -> (u64, u64, u64, u64, u64) {
     if arch_id == trap_arch::X86_64 {
@@ -4519,8 +4365,9 @@ fn is_shared_lib_path(full_path: &str) -> bool {
         || basename.contains(".so.")
 }
 
-/// Transparently resolve read-only Linux sysroot paths (e.g. `/lib/libc.so.6`, `/etc/ld.so.cache`)
-/// from `/ext4<path>` or immutable `cairn-store` objects (`linux.lib.<basename>` / `<basename>`).
+/// Transparently resolve read-only Linux sysroot paths (e.g. `/lib/libc.so.6`, `/usr/lib/libm.so.6`)
+/// from `/ext4<path>`, merged `/ext4/lib/<basename>` / `/ext4/usr/lib/<basename>`, or immutable
+/// `cairn-store` objects (`linux.lib.<basename>` / `<basename>`).
 fn resolve_sysroot_read_file(full_path: &str) -> Option<(Vec<u8>, bool, String)> {
     if can_try_ext4_sysroot(full_path) {
         let ext4_path = format!("/ext4{full_path}");
@@ -4530,6 +4377,18 @@ fn resolve_sysroot_read_file(full_path: &str) -> Option<(Vec<u8>, bool, String)>
     }
     if is_shared_lib_path(full_path) {
         if let Some(base) = full_path.rsplit('/').next().filter(|s| !s.is_empty()) {
+            let direct_lib = full_path == format!("/lib/{base}")
+                || full_path == format!("/usr/lib/{base}")
+                || full_path == format!("/lib64/{base}")
+                || full_path == format!("/usr/lib64/{base}");
+            if direct_lib {
+                for dir in ["/ext4/lib", "/ext4/usr/lib"] {
+                    let cand = format!("{dir}/{base}");
+                    if let Ok(bytes) = cairn::std::fs::read(&cand) {
+                        return Some((bytes, false, cand));
+                    }
+                }
+            }
             let store_key = format!("linux.lib.{base}");
             if let Ok(bytes) = cairn::std::store::get(&store_key) {
                 return Some((bytes, true, store_key));
@@ -4542,26 +4401,109 @@ fn resolve_sysroot_read_file(full_path: &str) -> Option<(Vec<u8>, bool, String)>
     None
 }
 
+/// Deterministic FNV-1a 64-bit inode derived from a canonical VFS path (`>= 1000`,
+/// avoiding collisions with reserved synthetic inodes `1..999` and preventing `ld-linux.so`
+/// from falsely deduplicating distinct shared libraries opened on reused file descriptors).
+#[inline]
+pub(crate) fn path_inode(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    1000u64.saturating_add(h % (u64::MAX - 1000))
+}
+
+#[inline]
+fn store_inode(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in b"store:".iter().chain(name.as_bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    1000u64.saturating_add(h % (u64::MAX - 1000))
+}
+
+#[inline]
+fn is_bin_path(path: &str) -> bool {
+    path.starts_with("/bin/") || path.starts_with("/usr/bin/")
+}
+
+#[inline]
+fn file_mode_for_path(path: &str) -> u32 {
+    if is_shared_lib_path(path) || is_bin_path(path) {
+        S_IFREG | 0o755
+    } else {
+        S_IFREG | 0o644
+    }
+}
+
 /// Transparently stat Linux sysroot paths via `/ext4<path>` or `cairn-store`.
 fn resolve_sysroot_stat(full_path: &str) -> Option<(u64, u32, u32, i64)> {
     if can_try_ext4_sysroot(full_path) {
         let ext4_path = format!("/ext4{full_path}");
         if let Ok(meta) = cairn::std::fs::metadata(&ext4_path) {
             return if meta.is_dir {
-                Some((201, S_IFDIR | 0o755, 2, meta.size as i64))
+                Some((path_inode(&ext4_path), S_IFDIR | 0o755, 2, meta.size as i64))
             } else {
-                Some((200, S_IFREG | 0o644, 1, meta.size as i64))
+                Some((
+                    path_inode(&ext4_path),
+                    file_mode_for_path(&ext4_path),
+                    1,
+                    meta.size as i64,
+                ))
             };
         }
     }
     if is_shared_lib_path(full_path) {
         if let Some(base) = full_path.rsplit('/').next().filter(|s| !s.is_empty()) {
+            let direct_lib = full_path == format!("/lib/{base}")
+                || full_path == format!("/usr/lib/{base}")
+                || full_path == format!("/lib64/{base}")
+                || full_path == format!("/usr/lib64/{base}");
+            if direct_lib {
+                for dir in ["/ext4/lib", "/ext4/usr/lib"] {
+                    let cand = format!("{dir}/{base}");
+                    if let Ok(meta) = cairn::std::fs::metadata(&cand)
+                        && !meta.is_dir
+                    {
+                        return Some((
+                            path_inode(&cand),
+                            S_IFREG | 0o755,
+                            1,
+                            meta.size as i64,
+                        ));
+                    }
+                }
+            }
             let store_key = format!("linux.lib.{base}");
             if let Ok(bytes) = cairn::std::store::get(&store_key) {
-                return Some((200, S_IFREG | 0o755, 1, bytes.len() as i64));
+                return Some((
+                    store_inode(&store_key),
+                    file_mode_for_path(&store_key),
+                    1,
+                    bytes.len() as i64,
+                ));
             }
             if let Ok(bytes) = cairn::std::store::get(base) {
-                return Some((200, S_IFREG | 0o755, 1, bytes.len() as i64));
+                return Some((
+                    store_inode(base),
+                    file_mode_for_path(base),
+                    1,
+                    bytes.len() as i64,
+                ));
+            }
+        }
+    }
+    if is_bin_path(full_path) {
+        if let Some(base) = full_path.rsplit('/').next().filter(|s| !s.is_empty()) {
+            if let Ok(bytes) = cairn::std::store::get(base) {
+                return Some((
+                    store_inode(base),
+                    S_IFREG | 0o755,
+                    1,
+                    bytes.len() as i64,
+                ));
             }
         }
     }
@@ -4693,5 +4635,749 @@ mod tests {
         assert_eq!(st.rlimits[RLIMIT_NOFILE as usize], (1024, 1024));
         assert_eq!(st.rlimits[RLIMIT_AS as usize], (RLIM_INFINITY, RLIM_INFINITY));
         assert_eq!(st.alive_thread_count(), 1);
+    }
+
+    fn trap_frame(arch_id: u32, nr: u64, args: [u64; 6], vcore_id: u32) -> SyscallTrapFrame {
+        SyscallTrapFrame {
+            nr,
+            args,
+            pc: 0x4000_1234,
+            sp: 0x7EFF_F000,
+            tls_base: 0x5000_9000,
+            ret: 0,
+            child_domain_id: 2,
+            child_vcore_id: vcore_id,
+            arch_id,
+            _pad: 0,
+        }
+    }
+
+    #[test]
+    fn end_to_end_uname_and_rseq_across_all_arches() {
+        use crate::guest_mem::test_mock_kernel::with_mock_guest_kernel;
+
+        with_mock_guest_kernel(|| {
+            let mut gm = GuestMem::new(CapId(1), CapId(2));
+            let mut pending = VecDeque::new();
+            let buf_va = gm
+                .mmap_anon(0, 4096, 3, MapFixedMode::None, &mut pending)
+                .unwrap();
+            let mut emu = LinuxEmuState::new(10, "/bin/test");
+
+            for &(arch, nr_uname, nr_rseq, expected_machine) in &[
+                (trap_arch::AARCH64, 160u64, 293u64, "aarch64"),
+                (trap_arch::X86_64, 63u64, 334u64, "x86_64"),
+                (trap_arch::RISCV64, 160u64, 293u64, "riscv64"),
+            ] {
+                // `uname`
+                let f = trap_frame(arch, nr_uname, [buf_va, 0, 0, 0, 0, 0], 0);
+                assert_eq!(emu.dispatch(&mut gm, &f, &mut pending), SyscallAction::Resume(0));
+                let mut uts = [0u8; 390];
+                gm.read_guest(buf_va, &mut uts).unwrap();
+                fn cstr(slice: &[u8]) -> &str {
+                    let nul = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                    core::str::from_utf8(&slice[..nul]).unwrap()
+                }
+                assert_eq!(cstr(&uts[0..65]), "Linux");
+                let release = cstr(&uts[130..195]);
+                assert_eq!(release, "6.6.0-cairn");
+                let mut parts = release.split(['.', '-']);
+                let major: u32 = parts.next().unwrap().parse().unwrap();
+                let minor: u32 = parts.next().unwrap().parse().unwrap();
+                assert!((major, minor) >= (5, 15), "glibc requires release >= 5.15.0");
+                assert_eq!(cstr(&uts[260..325]), expected_machine);
+
+                // `rseq` must return `-ENOSYS` cleanly.
+                let fr = trap_frame(arch, nr_rseq, [buf_va, 32, 0, 0x5305_3053, 0, 0], 0);
+                assert_eq!(
+                    emu.dispatch(&mut gm, &fr, &mut pending),
+                    SyscallAction::Resume(ENOSYS)
+                );
+            }
+
+            gm.cleanup(&mut pending);
+        });
+    }
+
+    #[test]
+    fn end_to_end_statx_fstat_newfstatat_parity_and_unique_inodes() {
+        use crate::guest_mem::test_mock_kernel::with_mock_guest_kernel;
+        use cairn::mock::{MockHost, MockStoreObj, with_mock_runtime};
+
+        let mut host = MockHost::new()
+            .with_file("/ext4/lib/libc.so.6", vec![0x7F; 8192])
+            .with_file("/ext4/lib/libm.so.6", vec![0x55; 4096]);
+        host.store.insert(
+            String::from("linux.lib.libz.so.1"),
+            MockStoreObj::new(1, vec![0xAA; 1234]),
+        );
+
+        let _ = with_mock_runtime(host, || {
+            with_mock_guest_kernel(|| {
+                let mut gm = GuestMem::new(CapId(1), CapId(2));
+                let mut pending = VecDeque::new();
+                let scratch = gm
+                    .mmap_anon(0, 8192, 3, MapFixedMode::None, &mut pending)
+                    .unwrap();
+                let path_va = scratch;
+                let stat_va = scratch + 512;
+                let statx_va = scratch + 1024;
+                let mut emu = LinuxEmuState::new(10, "/bin/app");
+
+                // 1. Open `/lib/libc.so.6` (resolved via `/ext4/lib/libc.so.6`), check fstat/newfstatat/statx parity.
+                gm.write_guest(path_va, b"/lib/libc.so.6\0").unwrap();
+                let SyscallAction::Resume(fd_libc) = emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 56, [AT_FDCWD as u64, path_va, O_RDONLY, 0, 0, 0], 0),
+                    &mut pending,
+                ) else {
+                    panic!("expected openat resume");
+                };
+                assert_eq!(fd_libc, 3);
+
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 80, [fd_libc as u64, stat_va, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut st_fd = [0u8; 128];
+                gm.read_guest(stat_va, &mut st_fd).unwrap();
+                let fd_ino = u64::from_le_bytes(st_fd[8..16].try_into().unwrap());
+                let fd_mode = u32::from_le_bytes(st_fd[16..20].try_into().unwrap());
+                let fd_size = i64::from_le_bytes(st_fd[48..56].try_into().unwrap());
+                assert_eq!(fd_size, 8192);
+                assert_eq!(fd_mode, S_IFREG | 0o755);
+
+                // `newfstatat("/lib/libc.so.6")` must match `fstat(fd_libc)` exactly.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            79,
+                            [AT_FDCWD as u64, path_va, stat_va, 0, 0, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut st_path = [0u8; 128];
+                gm.read_guest(stat_va, &mut st_path).unwrap();
+                assert_eq!(st_fd, st_path, "newfstatat must match fstat byte-for-byte");
+
+                // `statx("/lib/libc.so.6")` and `statx(fd_libc, "", AT_EMPTY_PATH)` must match too.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            291,
+                            [AT_FDCWD as u64, path_va, 0, 0x7FF, statx_va, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut sx = [0u8; 256];
+                gm.read_guest(statx_va, &mut sx).unwrap();
+                assert_eq!(u32::from_le_bytes(sx[0..4].try_into().unwrap()), 0x07FF);
+                assert_eq!(u16::from_le_bytes(sx[28..30].try_into().unwrap()), fd_mode as u16);
+                assert_eq!(u64::from_le_bytes(sx[32..40].try_into().unwrap()), fd_ino);
+                assert_eq!(u64::from_le_bytes(sx[40..48].try_into().unwrap()), 8192);
+
+                gm.write_guest(path_va, b"\0").unwrap();
+                // Empty path WITHOUT `AT_EMPTY_PATH` must return `-ENOENT` for both `statx` and `newfstatat`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            291,
+                            [AT_FDCWD as u64, path_va, 0, 0x7FF, statx_va, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(ENOENT)
+                );
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            79,
+                            [AT_FDCWD as u64, path_va, stat_va, 0, 0, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(ENOENT)
+                );
+                // Conflicting `AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC` must return `-EINVAL`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            291,
+                            [fd_libc as u64, path_va, AT_EMPTY_PATH | 0x6000, 0x7FF, statx_va, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(EINVAL)
+                );
+                // Empty path WITH `AT_EMPTY_PATH` stats `fd_libc`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            291,
+                            [fd_libc as u64, path_va, AT_EMPTY_PATH, 0x7FF, statx_va, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut sx_fd = [0u8; 256];
+                gm.read_guest(statx_va, &mut sx_fd).unwrap();
+                assert_eq!(sx_fd, sx);
+
+                // 2. Close fd 3 and open `/lib/libm.so.6` (reusing fd 3): inode MUST differ!
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 57, [fd_libc as u64, 0, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                gm.write_guest(path_va, b"/lib/libm.so.6\0").unwrap();
+                let SyscallAction::Resume(fd_libm) = emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 56, [AT_FDCWD as u64, path_va, O_RDONLY, 0, 0, 0], 0),
+                    &mut pending,
+                ) else {
+                    panic!();
+                };
+                assert_eq!(fd_libm, 3, "fd 3 reused like ld-linux.so");
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 80, [fd_libm as u64, stat_va, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut st_libm = [0u8; 128];
+                gm.read_guest(stat_va, &mut st_libm).unwrap();
+                let libm_ino = u64::from_le_bytes(st_libm[8..16].try_into().unwrap());
+                assert_ne!(libm_ino, fd_ino, "distinct .so files must have distinct st_ino");
+
+                // 3. `statx` & `openat` over `cairn-store` (`linux.lib.libz.so.1`) agree on size & ino.
+                gm.write_guest(path_va, b"/lib/libz.so.1\0").unwrap();
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            291,
+                            [AT_FDCWD as u64, path_va, 0, 0x7FF, statx_va, 0],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut sx_z = [0u8; 256];
+                gm.read_guest(statx_va, &mut sx_z).unwrap();
+                let z_ino = u64::from_le_bytes(sx_z[32..40].try_into().unwrap());
+                assert_eq!(u64::from_le_bytes(sx_z[40..48].try_into().unwrap()), 1234);
+                let SyscallAction::Resume(fd_z) = emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 56, [AT_FDCWD as u64, path_va, O_RDONLY, 0, 0, 0], 0),
+                    &mut pending,
+                ) else {
+                    panic!();
+                };
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 80, [fd_z as u64, stat_va, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                let mut st_z = [0u8; 128];
+                gm.read_guest(stat_va, &mut st_z).unwrap();
+                assert_eq!(u64::from_le_bytes(st_z[8..16].try_into().unwrap()), z_ino);
+
+                gm.cleanup(&mut pending);
+            });
+        });
+    }
+
+    #[test]
+    fn end_to_end_file_backed_mmap_map_fixed_mprotect_pread64_lseek() {
+        use crate::guest_mem::test_mock_kernel::with_mock_guest_kernel;
+        use crate::guest_mem::{PROT_EXEC, PROT_READ, PROT_WRITE};
+        use cairn::mock::{MockHost, with_mock_runtime};
+
+        // Construct a 3-page fake shared library in `/ext4/lib/libdemo.so`:
+        //   page 0 [0x0000..0x1000): ELF header marker 0xAA
+        //   page 1 [0x1000..0x2000): .text code marker 0xBB
+        //   page 2 [0x2000..0x2800): 2 KiB initialized .data marker 0xCC (rest zero-padded .bss)
+        let mut so_bytes = vec![0u8; 0x2800];
+        so_bytes[0x0000..0x1000].fill(0xAA);
+        so_bytes[0x1000..0x2000].fill(0xBB);
+        so_bytes[0x2000..0x2800].fill(0xCC);
+        so_bytes[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+
+        let host = MockHost::new().with_file("/ext4/lib/libdemo.so", so_bytes);
+
+        let _ = with_mock_runtime(host, || {
+            with_mock_guest_kernel(|| {
+                let mut gm = GuestMem::new(CapId(1), CapId(2));
+                let mut pending = VecDeque::new();
+                let scratch = gm
+                    .mmap_anon(0, 4096, PROT_READ | PROT_WRITE, MapFixedMode::None, &mut pending)
+                    .unwrap();
+                let mut emu = LinuxEmuState::new(10, "/bin/app");
+
+                // 1. `openat("/lib/libdemo.so", O_RDONLY)`
+                gm.write_guest(scratch, b"/lib/libdemo.so\0").unwrap();
+                let SyscallAction::Resume(fd) = emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 56, [AT_FDCWD as u64, scratch, O_RDONLY, 0, 0, 0], 0),
+                    &mut pending,
+                ) else {
+                    panic!();
+                };
+                assert!(fd >= 3);
+
+                // 2. `pread64(fd, buf, 16, 0x1000)` reads `.text` without moving cursor from 0.
+                let io_buf = scratch + 256;
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 67, [fd as u64, io_buf, 16, 0x1000, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(16)
+                );
+                let mut got = [0u8; 16];
+                gm.read_guest(io_buf, &mut got).unwrap();
+                assert_eq!(got, [0xBB; 16]);
+
+                // 3. `read(fd, buf, 4)` still reads from offset 0 (`\x7fELF`), then `lseek` works.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 63, [fd as u64, io_buf, 4, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(4)
+                );
+                let mut hdr = [0u8; 4];
+                gm.read_guest(io_buf, &mut hdr).unwrap();
+                assert_eq!(&hdr, b"\x7fELF");
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 62, [fd as u64, 0, SEEK_END, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0x2800)
+                );
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 62, [fd as u64, 0x2000, SEEK_SET, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0x2000)
+                );
+
+                // 4. `ld-linux.so` mapping sequence:
+                //    a) Reserve 4 pages PROT_NONE
+                let SyscallAction::Resume(base_i64) = emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        222,
+                        [0, 4 * 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+                        0,
+                    ),
+                    &mut pending,
+                ) else {
+                    panic!();
+                };
+                assert!(base_i64 > 0);
+                let base = base_i64 as u64;
+
+                //    b) `MAP_FIXED_NOREPLACE` over reservation must fail with `EEXIST`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            222,
+                            [
+                                base + 4096,
+                                4096,
+                                PROT_READ | PROT_EXEC,
+                                MAP_PRIVATE | MAP_FIXED_NOREPLACE,
+                                fd as u64,
+                                0x1000,
+                            ],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(EEXIST)
+                );
+
+                //    c) `MAP_FIXED` `.text` (RX) at `base + 0x1000` from file offset `0x1000`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            222,
+                            [
+                                base + 0x1000,
+                                4096,
+                                PROT_READ | PROT_EXEC,
+                                MAP_PRIVATE | MAP_FIXED,
+                                fd as u64,
+                                0x1000,
+                            ],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume((base + 0x1000) as i64)
+                );
+                let mut text_b = [0u8; 4];
+                gm.read_guest(base + 0x1000, &mut text_b).unwrap();
+                assert_eq!(text_b, [0xBB; 4]);
+
+                //    d) `MAP_FIXED` `.data + .bss` (2 pages RW) at `base + 0x2000` from offset `0x2000`.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(
+                            trap_arch::AARCH64,
+                            222,
+                            [
+                                base + 0x2000,
+                                8192,
+                                PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_FIXED,
+                                fd as u64,
+                                0x2000,
+                            ],
+                            0,
+                        ),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume((base + 0x2000) as i64)
+                );
+                let mut data_head = [0u8; 4];
+                let mut bss_tail = [0u8; 4];
+                gm.read_guest(base + 0x2000, &mut data_head).unwrap();
+                gm.read_guest(base + 0x2800, &mut bss_tail).unwrap();
+                assert_eq!(data_head, [0xCC; 4]);
+                assert_eq!(bss_tail, [0x00; 4], "file-backed mmap tail must be zero-padded");
+
+                //    e) `mprotect` RELRO split: page 2 -> PROT_READ, page 3 remains PROT_READ|PROT_WRITE.
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 226, [base + 0x2000, 4096, PROT_READ, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                assert_eq!(
+                    gm.write_guest_u32(base + 0x2000, 0x1234),
+                    Err(EFAULT),
+                    "RELRO page must reject writes"
+                );
+                assert!(
+                    gm.write_guest_u32(base + 0x3000, 0x1234).is_ok(),
+                    "post-RELRO page must remain writable"
+                );
+
+                //    f) `munmap` & `close`
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 215, [base, 4 * 4096, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+                assert_eq!(
+                    emu.dispatch(
+                        &mut gm,
+                        &trap_frame(trap_arch::AARCH64, 57, [fd as u64, 0, 0, 0, 0, 0], 0),
+                        &mut pending,
+                    ),
+                    SyscallAction::Resume(0)
+                );
+
+                gm.cleanup(&mut pending);
+            });
+        });
+    }
+
+    #[test]
+    fn end_to_end_futex_wait_wake_bitset_and_multithread_clone_exit() {
+        use crate::guest_mem::test_mock_kernel::{
+            futex_wakes, spawned_vcores, with_mock_guest_kernel,
+        };
+        use crate::guest_mem::{CLONE_DATA_VA, CLONE_TRAMPOLINE_VA, PROT_READ, PROT_WRITE};
+
+        with_mock_guest_kernel(|| {
+            let mut gm = GuestMem::new(CapId(1), CapId(2));
+            let mut pending = VecDeque::new();
+            let page = gm
+                .mmap_anon(0, 8192, PROT_READ | PROT_WRITE, MapFixedMode::None, &mut pending)
+                .unwrap();
+            let futex_va = page;
+            let ts_va = page + 16;
+            let ptid_va = page + 64;
+            let ctid_va = page + 68;
+            let robust_head_out = page + 80;
+            let robust_len_out = page + 88;
+            let child_stack_top = page + 8192;
+
+            let mut emu = LinuxEmuState::new(42, "/bin/mt-app");
+            gm.write_guest_u32(futex_va, 7).unwrap();
+
+            // 1. `futex` WAIT mismatch -> EAGAIN
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 98, [futex_va, FUTEX_WAIT | 0x80, 99, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(EAGAIN)
+            );
+            // 2. `futex` WAIT with `FUTEX_CLOCK_REALTIME` -> ENOSYS
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        98,
+                        [futex_va, FUTEX_WAIT | FUTEX_CLOCK_REALTIME, 7, 0, 0, 0],
+                        0,
+                    ),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(ENOSYS)
+            );
+            // 3. `futex` WAIT match -> `SyscallAction::FutexWait` with relative timeout
+            gm.write_guest_u64(ts_va, 0).unwrap();
+            gm.write_guest_u64(ts_va + 8, 5_000_000).unwrap();
+            let act = emu.dispatch(
+                &mut gm,
+                &trap_frame(trap_arch::AARCH64, 98, [futex_va, FUTEX_WAIT | 0x80, 7, ts_va, 0, 0], 0),
+                &mut pending,
+            );
+            match act {
+                SyscallAction::FutexWait {
+                    uaddr,
+                    expected,
+                    timeout_ns,
+                    vcore_id,
+                    alive_threads,
+                    ..
+                } => {
+                    assert_eq!(uaddr, futex_va);
+                    assert_eq!(expected, 7);
+                    assert_eq!(timeout_ns, Some(5_000_000));
+                    assert_eq!(vcore_id, 0);
+                    assert_eq!(alive_threads, 1);
+                }
+                other => panic!("expected FutexWait, got {other:?}"),
+            }
+            // 4. `FUTEX_WAIT_BITSET` / `FUTEX_WAKE_BITSET` reject `val3 == 0` with `EINVAL`.
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        98,
+                        [futex_va, FUTEX_WAIT_BITSET | 0x80, 7, 0, 0, 0],
+                        0,
+                    ),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(EINVAL)
+            );
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        98,
+                        [futex_va, FUTEX_WAKE_BITSET | 0x80, 1, 0, 0, 0],
+                        0,
+                    ),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(EINVAL)
+            );
+            // Valid `FUTEX_WAKE_BITSET` submits `OP_FUTEX(WAKE)`.
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        98,
+                        [futex_va, FUTEX_WAKE_BITSET | 0x80, 2, 0, 0, u32::MAX as u64],
+                        0,
+                    ),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(0)
+            );
+            assert_eq!(futex_wakes().len(), 1);
+            assert_eq!(futex_wakes()[0].1, 2);
+
+            // 5. `set_tid_address`, `set_robust_list` / `get_robust_list`, `gettid`
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 96, [ptid_va, 0, 0, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(42)
+            );
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 99, [0x5000_1234, 24, 0, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(0)
+            );
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(
+                        trap_arch::AARCH64,
+                        100,
+                        [0, robust_head_out, robust_len_out, 0, 0, 0],
+                        0,
+                    ),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(0)
+            );
+            assert_eq!(gm.read_guest_u64(robust_head_out).unwrap(), 0x5000_1234);
+            assert_eq!(gm.read_guest_u64(robust_len_out).unwrap(), 24);
+
+            // 6. `clone(CLONE_THREAD | CLONE_VM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)`
+            let clone_flags = CLONE_THREAD
+                | CLONE_VM
+                | CLONE_SETTLS
+                | CLONE_PARENT_SETTID
+                | CLONE_CHILD_SETTID
+                | CLONE_CHILD_CLEARTID;
+            let child_tls = 0x5000_A000u64;
+            let SyscallAction::Resume(child_tid) = emu.dispatch(
+                &mut gm,
+                &trap_frame(
+                    trap_arch::AARCH64,
+                    220,
+                    [clone_flags, child_stack_top, ptid_va, child_tls, ctid_va, 0],
+                    0,
+                ),
+                &mut pending,
+            ) else {
+                panic!("expected clone resume");
+            };
+            assert_eq!(child_tid, 43);
+            assert_eq!(gm.read_guest_u32(ptid_va).unwrap(), 43);
+            assert_eq!(gm.read_guest_u32(ctid_va).unwrap(), 43);
+
+            // Verify `OP_VCORE_CREATE` launched trampoline + populated `ThreadInitBlock`.
+            let vcs = spawned_vcores();
+            assert_eq!(vcs.len(), 1);
+            assert_eq!(vcs[0].entry_va, CLONE_TRAMPOLINE_VA);
+            assert_eq!(vcs[0].sp, child_stack_top);
+            assert_eq!(vcs[0].arg0, CLONE_DATA_VA);
+            assert_eq!(gm.read_guest_u64(CLONE_DATA_VA).unwrap(), 0x4000_1234);
+            assert_eq!(gm.read_guest_u64(CLONE_DATA_VA + 8).unwrap(), child_stack_top);
+            assert_eq!(gm.read_guest_u64(CLONE_DATA_VA + 16).unwrap(), child_tls);
+
+            // Secondary VCore `gettid` returns `43`, `tgkill` validates tid.
+            let child_vcore = vcs[0].vcore_id;
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 178, [0; 6], child_vcore),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(43)
+            );
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 131, [42, 43, 0, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(0)
+            );
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 131, [42, 9999, 0, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Resume(ESRCH)
+            );
+
+            // Secondary VCore `exit(0)` zeros `*ctid_va` and returns `ExitThread` with wake address.
+            let exit_act = emu.dispatch(
+                &mut gm,
+                &trap_frame(trap_arch::AARCH64, 93, [0; 6], child_vcore),
+                &mut pending,
+            );
+            match exit_act {
+                SyscallAction::ExitThread {
+                    vcore_cap,
+                    wake_futex_host_va,
+                } => {
+                    assert_eq!(vcore_cap, vcs[0].cap);
+                    assert!(wake_futex_host_va.is_some());
+                }
+                other => panic!("expected ExitThread, got {other:?}"),
+            }
+            assert_eq!(gm.read_guest_u32(ctid_va).unwrap(), 0, "CLEARTID must zero *ctid");
+
+            // Main VCore `exit_group(7)` terminates cleanly.
+            assert_eq!(
+                emu.dispatch(
+                    &mut gm,
+                    &trap_frame(trap_arch::AARCH64, 94, [7, 0, 0, 0, 0, 0], 0),
+                    &mut pending,
+                ),
+                SyscallAction::Terminate(7)
+            );
+
+            gm.cleanup(&mut pending);
+        });
     }
 }

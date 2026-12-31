@@ -1,0 +1,27 @@
+[package]
+name = "cairn-sak-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sak-ui"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-abi.workspace = true
+cairn-gpu.workspace = true
+cairn-rt.workspace = true
+cairn-svc.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true
+
+[package.metadata.cairn]
+tier = "system"
+caps = "sys,gui"
+ui = "gui"
+label = "SAK Inbox"
+desc = "1-click SAK capability approvals"
+icon = "SK"

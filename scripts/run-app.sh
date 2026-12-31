@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fast 1-second inner dev loop for running a single Cairn OS app via direct `-kernel` boot.
+# Run a single Cairn OS app via direct `-kernel` boot.
 #
 # Reuses cached `build/run-app/direct-Image-aarch64` and `build/run-app/init` (rebuilding
 # only if missing or CAIRN_REBUILD_KERNEL=1), builds ONLY the requested crate (or takes
@@ -36,6 +36,7 @@ Options:
   --release          Build crate (and cached kernel/init if rebuilt) with --release
   --rebuild-kernel   Force rebuild of cached direct-boot kernel & init
   --arch <arch>      Target architecture: aarch64 (default) or riscv64
+  --with <elf>       Stage an extra ELF binary into the initrd (repeatable)
   -h, --help         Show this help
 
 Examples:
@@ -45,6 +46,7 @@ Examples:
 EOF
 }
 
+EXTRA_ELFS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --release)
@@ -61,6 +63,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --arch=*)
             ARCH="${1#*=}"
+            shift
+            ;;
+        --with)
+            EXTRA_ELFS+=("${2:-}")
+            shift 2
+            ;;
+        --with=*)
+            EXTRA_ELFS+=("${1#*=}")
             shift
             ;;
         -h|--help)
@@ -142,9 +152,9 @@ TMP_DIR=""
 KERNEL_TMP=""
 INIT_TMP=""
 cleanup_tmp() {
-    [[ -n "$TMP_DIR" ]] && rm -rf "$TMP_DIR"
-    [[ -n "$KERNEL_TMP" ]] && rm -f "$KERNEL_TMP"
-    [[ -n "$INIT_TMP" ]] && rm -f "$INIT_TMP"
+    if [[ -n "$TMP_DIR" ]]; then rm -rf "$TMP_DIR"; fi
+    if [[ -n "$KERNEL_TMP" ]]; then rm -f "$KERNEL_TMP"; fi
+    if [[ -n "$INIT_TMP" ]]; then rm -f "$INIT_TMP"; fi
 }
 trap cleanup_tmp EXIT
 
@@ -167,7 +177,7 @@ if [[ "$REBUILD_KERNEL" == "1" || ! -f "$KERNEL_IMAGE" || ! -f "$INIT_CACHE" ]];
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
         --quiet
 
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
+    RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         -p cairn-init \
         --target "$TARGET" \
@@ -259,7 +269,7 @@ PY
     BIN_NAME="${RESOLVED#*$'\t'}"
 
     echo "[run-app] Building $PKG_NAME ($BIN_NAME) for $TARGET ($PROFILE_DIR)..." >&2
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
+    RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         -p "$PKG_NAME" \
         --target "$TARGET" \
@@ -281,19 +291,32 @@ mkdir -p "$STAGE_DIR"
 
 cp "$INIT_CACHE" "$STAGE_DIR/init.elf"
 cp "$APP_ELF" "$STAGE_DIR/$BIN_NAME"
+TAR_FILES=(init.elf "$BIN_NAME" run.cmd)
 if STRIP_TOOL="$(find_tool llvm-strip || true)" && [[ -n "$STRIP_TOOL" ]]; then
     "$STRIP_TOOL" --strip-debug "$STAGE_DIR/$BIN_NAME" || true
 fi
+for extra in ${EXTRA_ELFS[@]+"${EXTRA_ELFS[@]}"}; do
+    if [[ ! -f "$extra" ]]; then
+        echo "[run-app] error: --with file not found: $extra" >&2
+        exit 1
+    fi
+    extra_base="$(basename "$extra")"
+    extra_name="${extra_base%.elf}"
+    cp "$extra" "$STAGE_DIR/$extra_name"
+    if [[ -n "${STRIP_TOOL:-}" ]]; then
+        "$STRIP_TOOL" --strip-debug "$STAGE_DIR/$extra_name" || true
+    fi
+    TAR_FILES+=("$extra_name")
+done
 
 {
-    printf '%s' "$BIN_NAME"
+    printf '%s\0' "$BIN_NAME"
     for arg in ${APP_ARGS[@]+"${APP_ARGS[@]}"}; do
-        printf ' %s' "$arg"
+        printf '%s\0' "$arg"
     done
-    printf '\n'
 } > "$STAGE_DIR/run.cmd"
 
-COPYFILE_DISABLE=1 tar --format=ustar -cf "$BUNDLE_TAR" -C "$STAGE_DIR" init.elf "$BIN_NAME" run.cmd
+COPYFILE_DISABLE=1 tar --format=ustar -cf "$BUNDLE_TAR" -C "$STAGE_DIR" "${TAR_FILES[@]}"
 
 # 4. Boot QEMU via direct -kernel (Apple Silicon HVF on arm64 macOS, TCG fallback elsewhere)
 HOST_OS="$(uname -s)"

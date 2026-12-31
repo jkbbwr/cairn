@@ -1036,8 +1036,10 @@ impl HdaController {
         if max_len == 0 {
             return 0;
         }
-        dma_rmb();
         let lpib = (self.input_lpib() as usize) % HDA_PCM_BUF_BYTES;
+        // Order DMA buffer loads strictly AFTER observing the hardware `SDnLPIB` write cursor
+        // so weakly-ordered CPUs (AArch64/RISC-V) never read stale pre-DMA PCM samples.
+        dma_rmb();
         let avail = ((lpib + HDA_PCM_BUF_BYTES - self.in_read_pos) % HDA_PCM_BUF_BYTES) & !3;
         let take = avail.min(max_len);
         if take == 0 {

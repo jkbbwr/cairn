@@ -80,6 +80,9 @@ struct MockHost {
     dns_flushed: usize,
     dev_calls: Vec<String>,
     crash_calls: Vec<String>,
+    vouch_reqs: Vec<(String, Vec<String>, u8, String)>,
+    vouch_poll_queue: VecDeque<(u8, u8)>,
+    vouch_cancels: Vec<u64>,
 }
 
 impl MockHost {
@@ -198,6 +201,9 @@ impl MockHost {
             dns_flushed: 0,
             dev_calls: Vec::new(),
             crash_calls: Vec::new(),
+            vouch_reqs: Vec::new(),
+            vouch_poll_queue: VecDeque::new(),
+            vouch_cancels: Vec::new(),
         }
     }
 
@@ -810,6 +816,38 @@ impl ShellHost for MockHost {
     fn crash_clear(&mut self) -> Result<String, i64> {
         self.crash_calls.push("clear".into());
         Ok("cleared 1 crash dump(s)".into())
+    }
+
+    fn vouch_request(
+        &mut self,
+        prog: &str,
+        args: &[&str],
+        scope: u8,
+        extra_caps: &str,
+    ) -> Result<(u64, u8, String), i64> {
+        self.vouch_reqs.push((
+            prog.into(),
+            args.iter().map(|s| (*s).into()).collect(),
+            scope,
+            extra_caps.into(),
+        ));
+        if prog == "no-such-binary" {
+            return Err(errno::ERR_INVAL);
+        }
+        let caps = if extra_caps.is_empty() {
+            String::from("sys")
+        } else {
+            String::from(extra_caps)
+        };
+        Ok((7, 0, caps))
+    }
+
+    fn vouch_poll(&mut self, _req_id: u64) -> Result<(u8, u8), i64> {
+        Ok(self.vouch_poll_queue.pop_front().unwrap_or((1, 1)))
+    }
+
+    fn vouch_cancel(&mut self, req_id: u64) {
+        self.vouch_cancels.push(req_id);
     }
 
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
@@ -1751,7 +1789,7 @@ fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
     assert!(host.take_out().contains("Shell Built-ins:"));
 
     // Simple K=V env: no default inheritance, inline K=V works, `env -E` explicitly inherits,
-    // `unset` removes vars, and reading another domain's env is capability-gated!
+    // `unset` removes vars, and reading another domain's env is capability-gated.
     let mut st = ShellState::default();
     exec_command_with_state(&mut host, &mut st, "set TABSTOP=2");
     exec_command_with_state(&mut host, &mut st, "SECRET=hunter2");
@@ -1797,7 +1835,7 @@ fn commands_dmesg_logs_top_htop_and_standalone_elf_exec() {
     exec_command(&mut host, "rand 4");
     assert!(host.take_out().contains("a0a1a2a3"));
 
-    // Pipes, filters (`grep`, `head`, `tail`, `wc`), and redirection (`>`, `>>`)!
+    // Pipes, filters (`grep`, `head`, `tail`, `wc`), and redirection (`>`, `>>`).
     exec_command(&mut host, "dmesg | grep IOMMU");
     let piped = host.take_out();
     assert!(piped.contains("smmuv3 active"));
@@ -1914,7 +1952,6 @@ fn user_privilege_denies_admin_commands_and_ignores_back() {
         "blk info",
         "blk read 0",
         "test",
-        "shutdown",
     ] {
         exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, cmd);
         let out = host.take_out();
@@ -1929,6 +1966,18 @@ fn user_privilege_denies_admin_commands_and_ignores_back() {
     }
     assert!(host.revoked.is_empty());
     assert!(host.spawned.is_empty());
+
+    // `shutdown` is capability-gated: missing `sys` reports the missing cap and suggests `vouch shutdown`.
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "shutdown");
+    let shut_out = host.take_out();
+    assert!(
+        shut_out.contains("missing required capabilities") && shut_out.contains("sys"),
+        "expected missing cap diag for shutdown, got: {shut_out}"
+    );
+    assert!(
+        shut_out.contains("vouch shutdown"),
+        "expected vouch hint for shutdown, got: {shut_out}"
+    );
 
     // `help` notes Ctrl+] toggle in both User and Admin modes, and `back` in Admin mode.
     exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "help");
@@ -2218,7 +2267,7 @@ fn quoting_var_expansion_defaults_and_exit_status() {
     exec_command_with_state(&mut host, &mut state, "EMPTY=");
     let _ = host.take_out();
 
-    // Single quotes preserve `$VAR` literally; double quotes and unquoted expand!
+    // Single quotes preserve `$VAR` literally; double quotes and unquoted expand.
     exec_command_with_state(&mut host, &mut state, "echo 'literal $NAME ${NAME}'");
     assert_eq!(host.take_out(), "literal $NAME ${NAME}\n");
 
@@ -2362,7 +2411,7 @@ fn redirections_stdin_stderr_and_merge() {
     );
     let _ = host.take_out();
 
-    // `< path` stdin redirect into built-in pipeline!
+    // `< path` stdin redirect into built-in pipeline.
     exec_command_with_state(&mut host, &mut state, "sort -u < /ext4/lines.txt | wc -l");
     assert_eq!(host.take_out().trim(), "3");
 
@@ -2372,7 +2421,7 @@ fn redirections_stdin_stderr_and_merge() {
     let err_saved = String::from_utf8(host.fs_cat("/ext4/err.log", 1024).unwrap()).unwrap();
     assert!(err_saved.contains("failed"));
 
-    // `2>&1` merges stderr into stdout so pipelines like `grep` can filter errors!
+    // `2>&1` merges stderr into stdout so pipelines like `grep` can filter errors.
     exec_command_with_state(
         &mut host,
         &mut state,
@@ -2564,7 +2613,7 @@ fn history_builtin_help_topics_typo_suggestion_rc_and_lightweight_prompt() {
     // RC lines do not pollute interactive command history.
     assert!(rc_state.history.is_empty());
 
-    // Lightweight prompt completion context does NOT scan `/ext4` recursively on every prompt tick!
+    // Lightweight prompt completion context does not scan `/ext4` recursively on every prompt tick.
     host.ext4_mkdir("/ext4/deep").unwrap();
     host.ext4_write("/ext4/deep/file.txt", b"data").unwrap();
     host.fs_ls_calls.clear();
@@ -3040,7 +3089,7 @@ fn core_service_commands_audit_time_session_dns_dev_crash() {
     exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "dns flush");
     assert_eq!(state.last_exit_code, 0);
     assert!(host.take_out().contains("flushed"));
-    // Backwards-compatible `dns <hostname>` resolution still works!
+    // `dns <hostname>` resolution works.
     exec_command_with_state(&mut host, &mut state, "dns example.com");
     assert_eq!(state.last_exit_code, 0);
     assert!(host.take_out().contains("93.184.216.34"));
@@ -3290,7 +3339,7 @@ fn which_and_ref_resolution_and_ambiguity_reporting() {
     assert!(amb.contains("#51"), "amb={amb}");
     assert!(amb.contains("#52"), "amb={amb}");
 
-    // Active `scope space=prod` disambiguates `ref dup.conf` to `#52`!
+    // Active `scope space=prod` disambiguates `ref dup.conf` to `#52`.
     exec_command_with_state(&mut host, &mut state, "scope space=prod");
     let _ = host.take_out();
     exec_command_with_state(&mut host, &mut state, "ref dup.conf");
@@ -3410,7 +3459,7 @@ fn kill_and_time_tz_user_gate_and_kill_exit_codes() {
     assert!(out.contains("ERR_PERM"), "out={out}");
     assert!(host.time_tz_calls.is_empty());
 
-    // Admin `kill` returns non-zero on error instead of hardcoding 0.
+    // Admin `kill` returns non-zero on error.
     exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "kill");
     assert_eq!(state.last_exit_code, 1);
     let _ = host.take_out();
@@ -3461,4 +3510,246 @@ fn mv_resolves_store_id_and_store_prefix_and_capture_host_unseal_and_ping_clamp(
     host.ping_calls.clear();
     exec_command_with_state(&mut host, &mut state, "ping 10.0.2.2 65536");
     assert_eq!(host.ping_calls.len(), 10);
+}
+
+#[test]
+fn sak_inbox_and_capset_commands_admin_gated_and_reject_always() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // User-tier shell must deny all SAK Inbox & CapAttestation commands.
+    for cmd in [
+        "inbox",
+        "approve 1 --once",
+        "deny 1",
+        "grants",
+        "caplist",
+        "capset /ext4/bin/httpd +net",
+        "caprevoke /ext4/bin/httpd",
+    ] {
+        exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, cmd);
+        let out = host.take_out();
+        assert_eq!(state.last_exit_code, 1, "cmd '{cmd}' should fail in User mode");
+        assert!(
+            out.contains("Trusted Admin Console") || out.contains("Admin"),
+            "cmd '{cmd}' missing admin gate message: {out}"
+        );
+    }
+
+    // Even in Admin mode, `--always` is rejected by design (only ephemeral `--once`/`--this-run`).
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::Admin, "approve 1 --always");
+    let out = host.take_out();
+    assert_eq!(state.last_exit_code, 1);
+    assert!(out.contains("--always is disabled by design"), "out={out}");
+}
+
+#[test]
+fn store_ls_hides_noisy_metadata_by_default_and_shows_on_verbose() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+    host.store.push(MockStoreEntry {
+        id: 24,
+        name: String::from("mixer"),
+        generation: 29,
+        sealed: true,
+        tags: vec![
+            (String::from("name"), String::from("mixer")),
+            (String::from("owner"), String::from("sys")),
+            (String::from("kind"), String::from("bin")),
+            (String::from("format"), String::from("elf")),
+            (String::from("created_ns"), String::from("1798436800251616000")),
+            (String::from("updated_ns"), String::from("1798668500421075000")),
+            (String::from("sha256"), String::from("9bf70523b2659f7f")),
+            (String::from("tier"), String::from("admin")),
+            (String::from("caps"), String::from("none")),
+            (String::from("audio"), String::from("mixer")),
+            (String::from("sealed"), String::from("true")),
+        ],
+        data: vec![0u8; 1024],
+    });
+
+    exec_command_with_state(&mut host, &mut state, "scope kind=bin");
+    let _ = host.take_out();
+
+    // Default `ls` keeps one clean row without redundant/noisy metadata or active scope tags.
+    exec_command_with_state(&mut host, &mut state, "ls");
+    let compact = host.take_out();
+    assert!(compact.contains("#24"), "compact={compact}");
+    assert!(compact.contains("mixer"), "compact={compact}");
+    assert!(compact.contains("owner"), "compact={compact}");
+    assert!(compact.contains("tier"), "compact={compact}");
+    assert!(compact.contains("audio"), "compact={compact}");
+    assert!(!compact.contains("1798436800251616000"), "compact={compact}");
+    assert!(!compact.contains("9bf70523b2659f7f"), "compact={compact}");
+    assert!(!compact.contains("kind=bin"), "compact={compact}");
+    assert!(compact.contains("ls -v"), "compact={compact}");
+
+    // `ls -v` displays the hidden metadata cleanly on an indented `meta:` line.
+    exec_command_with_state(&mut host, &mut state, "ls -v");
+    let verbose = host.take_out();
+    assert!(verbose.contains("meta:"), "verbose={verbose}");
+    assert!(verbose.contains("9bf70523b2659f7f"), "verbose={verbose}");
+    assert!(verbose.contains("1798436800251616000"), "verbose={verbose}");
+}
+
+#[test]
+fn run_sandbox_parses_flags_and_passes_attenuating_props() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // Full sandbox flags + program args (including flags meant for the target program).
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "run --untrusted --ro --no-net smp-probe --verbose arg2",
+    );
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.exec_calls.len(), 1);
+    assert_eq!(host.exec_calls[0].0, "smp-probe");
+    assert_eq!(host.exec_calls[0].1, vec!["--verbose", "arg2"]);
+
+    let props = &host.exec_props[0];
+    assert!(
+        props
+            .iter()
+            .any(|(k, v)| k == "LAUNCH_TIER" && v == "untrusted"),
+        "props={props:?}"
+    );
+    assert!(
+        props.iter().any(|(k, v)| k == "LAUNCH_FS_RO" && v == "1"),
+        "props={props:?}"
+    );
+    assert!(
+        props.iter().any(|(k, v)| k == "LAUNCH_NO_NET" && v == "1"),
+        "props={props:?}"
+    );
+
+    // Partial flags: only `--untrusted` sets LAUNCH_TIER, without setting RO/NO_NET.
+    host.exec_calls.clear();
+    host.exec_props.clear();
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "run --untrusted -- smp-probe --help");
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.exec_calls.len(), 1);
+    assert_eq!(host.exec_calls[0].0, "smp-probe");
+    assert_eq!(host.exec_calls[0].1, vec!["--help"]);
+    let p2 = &host.exec_props[0];
+    assert!(p2.iter().any(|(k, v)| k == "LAUNCH_TIER" && v == "untrusted"));
+    assert!(!p2.iter().any(|(k, _)| k == "LAUNCH_FS_RO"));
+    assert!(!p2.iter().any(|(k, _)| k == "LAUNCH_NO_NET"));
+
+    // `--help` prints usage and exits 0 without invoking exec_program_with_props.
+    host.exec_calls.clear();
+    let _ = host.take_out();
+    exec_command_with_state(&mut host, &mut state, "run --help");
+    let help_out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(host.exec_calls.is_empty());
+    assert!(help_out.contains("usage: run [--untrusted] [--ro] [--no-net]"), "help_out={help_out}");
+    assert!(help_out.contains("--untrusted"), "help_out={help_out}");
+    assert!(help_out.contains("--ro"), "help_out={help_out}");
+    assert!(help_out.contains("--no-net"), "help_out={help_out}");
+
+    // Missing program prints usage error and exits non-zero.
+    exec_command_with_state(&mut host, &mut state, "run --untrusted --ro");
+    let missing_out = host.take_out();
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.exec_calls.is_empty());
+    assert!(missing_out.contains("missing <program>"), "missing_out={missing_out}");
+    assert!(missing_out.contains("usage: run"), "missing_out={missing_out}");
+
+    // Unknown flag before program is rejected cleanly.
+    exec_command_with_state(&mut host, &mut state, "run --escalate smp-probe");
+    let bad_flag_out = host.take_out();
+    assert_eq!(state.last_exit_code, 1);
+    assert!(host.exec_calls.is_empty());
+    assert!(bad_flag_out.contains("unknown flag '--escalate'"), "bad_flag_out={bad_flag_out}");
+
+    // Unknown program returns 127.
+    exec_command_with_state(&mut host, &mut state, "run --untrusted no-such-binary");
+    let not_found_out = host.take_out();
+    assert_eq!(state.last_exit_code, 127);
+    assert!(not_found_out.contains("not found"), "not_found_out={not_found_out}");
+
+    // Registered in KNOWN_COMMANDS and `help run` works.
+    assert!(KNOWN_COMMANDS.contains(&"run"));
+    exec_command_with_state(&mut host, &mut state, "help run");
+    let topic_out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(topic_out.contains("--untrusted"), "topic_out={topic_out}");
+}
+
+#[test]
+fn vouch_requests_missing_caps_polls_approves_cancels_and_denies() {
+    let mut host = MockHost::new();
+    let mut state = ShellState::default();
+
+    // 1. User shell: `vouch smp-probe --flag` submits request, polls PENDING -> APPROVED,
+    //    and runs the binary with `LAUNCH_VOUCH_REQ=7`.
+    host.vouch_poll_queue.push_back((0, 0)); // PENDING
+    host.vouch_poll_queue.push_back((1, 1)); // APPROVED (ONCE)
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "vouch smp-probe --flag",
+    );
+    let out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(out.contains("requesting [") && out.contains("sys") && out.contains("SAK #7"));
+    assert!(out.contains("approved #7"));
+    assert_eq!(host.vouch_reqs.len(), 1);
+    assert_eq!(host.vouch_reqs[0].0, "smp-probe");
+    assert_eq!(host.vouch_reqs[0].1, vec!["--flag"]);
+    assert_eq!(host.vouch_reqs[0].2, 1); // ONCE
+    assert_eq!(host.exec_calls.len(), 1);
+    assert!(
+        host.exec_props[0]
+            .iter()
+            .any(|(k, v)| k == "LAUNCH_VOUCH_REQ" && v == "7")
+    );
+
+    // 2. `--this-run --cap net,fs:w` forwards scope=2 and extra_caps cleanly.
+    host.vouch_reqs.clear();
+    host.exec_calls.clear();
+    host.exec_props.clear();
+    host.vouch_poll_queue.push_back((1, 2)); // APPROVED (THIS_RUN)
+    exec_command_with_privilege(
+        &mut host,
+        &mut state,
+        ShellPrivilege::User,
+        "vouch --this-run --cap net,fs:w smp-probe",
+    );
+    let _ = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert_eq!(host.vouch_reqs[0].2, 2);
+    assert_eq!(host.vouch_reqs[0].3, "net,fs:w");
+
+    // 3. SAK denial exits 1 and does NOT execute the binary.
+    host.exec_calls.clear();
+    host.vouch_poll_queue.push_back((2, 0)); // DENIED
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "vouch smp-probe");
+    let deny_out = host.take_out();
+    assert_eq!(state.last_exit_code, 1);
+    assert!(deny_out.contains("denied by SAK"), "deny_out={deny_out}");
+    assert!(host.exec_calls.is_empty());
+
+    // 4. Ctrl+C while pending cancels request #7 cleanly and exits 130.
+    host.vouch_cancels.clear();
+    host.vouch_poll_queue.push_back((0, 0));
+    host.rx.push_back(0x03);
+    exec_command_with_privilege(&mut host, &mut state, ShellPrivilege::User, "vouch smp-probe");
+    let cancel_out = host.take_out();
+    assert_eq!(state.last_exit_code, 130);
+    assert_eq!(host.vouch_cancels, vec![7]);
+    assert!(cancel_out.contains("cancelled"), "cancel_out={cancel_out}");
+    assert!(host.exec_calls.is_empty());
+
+    // 5. Registered in KNOWN_COMMANDS and `help vouch` works.
+    assert!(KNOWN_COMMANDS.contains(&"vouch"));
+    exec_command_with_state(&mut host, &mut state, "help vouch");
+    let help_out = host.take_out();
+    assert_eq!(state.last_exit_code, 0);
+    assert!(help_out.contains("vouch shutdown"), "help_out={help_out}");
 }

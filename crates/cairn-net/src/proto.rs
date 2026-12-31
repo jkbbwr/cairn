@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` + `alloc` wire-format codecs and RFC 1071 checksums
+//! `#![no_std]` + `alloc` wire-format codecs and RFC 1071 checksums
 //! for Ethernet II, ARP, IPv4, ICMP Echo, UDP, and TCP.
 
 use alloc::vec::Vec;
@@ -262,7 +262,7 @@ impl Default for NetConfig {
 }
 
 /// Accumulates big-endian 16-bit one's-complement words into `acc` (RFC 1071) using
-/// 64-bit word accumulation (~4x faster than 16-bit scalar loops across all 64-bit arches).
+/// 64-bit word accumulation.
 #[inline]
 pub fn checksum_add(acc: u32, data: &[u8]) -> u32 {
     let mut sum: u64 = acc as u64;

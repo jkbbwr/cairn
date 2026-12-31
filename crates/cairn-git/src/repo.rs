@@ -1,5 +1,5 @@
 //! High-level Git repository operations over a generic [`GitFs`] trait,
-//! plus an in-memory [`MemGitFs`] for 100% `#![no_std]` unit testing.
+//! plus an in-memory [`MemGitFs`] for `#![no_std]` unit testing.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;

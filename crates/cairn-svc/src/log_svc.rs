@@ -15,7 +15,7 @@
 //! - **Admin-gated segment rotation**: `ROTATE_SEGMENT` freezes the current log or audit
 //!   segment for persistence into `cairn-store` under pathless names:
 //!   - `(owner: "log", kind: "log", name: "segment-<epoch>")`
-//!   - `(owner: "log", kind: "audit", name: "audit-<epoch>")` (sealed on rotation!)
+//!   - `(owner: "log", kind: "audit", name: "audit-<epoch>")` (sealed on rotation)
 //! - **Bounded memory**: Fixed-capacity ring buffers (`512` structured log entries +
 //!   `256` audit entries) with bounded message length (`LOG_MAX_MESSAGE_LEN = 256`) prevent
 //!   unbounded heap growth under log floods.
@@ -1026,7 +1026,7 @@ impl LogEngine {
                 let ok = write_fixed(&mut w, &AUDIT_SEGMENT_MAGIC)
                     && w.write_u32(LOG_SEGMENT_VERSION)
                     && w.write_u64(epoch)
-                    && w.write_bool(true) // sealed on rotation!
+                    && w.write_bool(true) // sealed on rotation
                     && write_fixed(&mut w, &self.audit_anchor_hash)
                     && write_fixed(&mut w, &self.audit_head_hash)
                     && w.write_u32(self.audit_entries.len() as u32)
@@ -1772,7 +1772,7 @@ mod tests {
         assert_eq!(v_ok.count, 3);
         assert_eq!(v_ok.head_hash, h3);
 
-        // Tamper with a single character in entry 2's message -> MUST fail verification!
+        // Tamper with a single character in entry 2's message -> must fail verification.
         engine.audit_entries[1].entry.message = String::from("vault unlocked via Argon2id slot 1");
         let v_tampered = engine.verify_audit_chain();
         assert!(!v_tampered.valid);
@@ -1808,7 +1808,7 @@ mod tests {
         assert_eq!(audit_seg.store_name, "audit-1");
         assert!(!audit_seg.store_name.contains('.'));
 
-        // Independently verify rotated sealed audit segment bytes!
+        // Independently verify rotated sealed audit segment bytes.
         let (ep, cnt, head) =
             verify_audit_segment_bytes(&audit_seg.bytes).expect("sealed audit segment valid");
         assert_eq!(ep, 1);
@@ -1816,13 +1816,13 @@ mod tests {
         assert_eq!(head, r2.chain_hash);
         assert_ne!(r1.chain_hash, r2.chain_hash);
 
-        // Flipping any byte in the exported audit segment payload MUST fail verification!
+        // Flipping any byte in the exported audit segment payload must fail verification.
         let mut tampered_bytes = audit_seg.bytes.clone();
         let last = tampered_bytes.len() - 1;
         tampered_bytes[last] ^= 0x01;
         assert!(verify_audit_segment_bytes(&tampered_bytes).is_err());
 
-        // Subsequent audit entries in epoch 2 cryptographically chain from epoch 1's head_hash!
+        // Subsequent audit entries in epoch 2 cryptographically chain from epoch 1's head_hash.
         let r3 = engine.append_audit(
             40,
             400,
@@ -2030,7 +2030,7 @@ mod tests {
         assert_eq!(verify.count, 2);
         assert_eq!(verify.head_hash, a2.chain_hash);
 
-        // 4. ROTATE_SEGMENT must be Admin-gated!
+        // 4. ROTATE_SEGMENT must be Admin-gated.
         assert_eq!(client.rotate_segment(&mut sys, true), Err(errno::ERR_PERM));
 
         admin_flag.store(true, Ordering::Release);

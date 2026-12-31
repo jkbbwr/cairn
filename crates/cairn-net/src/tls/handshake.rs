@@ -410,7 +410,7 @@ impl Tls13Client {
         let c_ap = master_secret.derive_secret(b"c ap traffic", &sf_hash);
         let s_ap = master_secret.derive_secret(b"s ap traffic", &sf_hash);
 
-        // Compute & encrypt Client Finished using client_hs_traffic keys!
+        // Compute and encrypt Client Finished using client_hs_traffic keys.
         let client_fin_key = if use_sha384 {
             let mut k = [0u8; 48];
             self.client_hs_traffic.expand_label(b"finished", &[], &mut k);
@@ -507,6 +507,9 @@ impl Tls13Client {
                     // Ignore post-handshake session tickets cleanly.
                 }
                 HS_KEY_UPDATE => {
+                    if !self.rx_hs_buf.is_empty() {
+                        return Err(TlsError::UnexpectedMessage);
+                    }
                     self.handle_key_update(&msg[4..])?;
                 }
                 _ => return Err(TlsError::UnexpectedMessage),
@@ -601,7 +604,7 @@ impl Tls13Client {
                         self.transcript.update(&msg);
                     }
                     HS_FINISHED => {
-                        if !self.saw_encrypted_extensions {
+                        if !self.saw_encrypted_extensions || !self.rx_hs_buf.is_empty() {
                             return Err(TlsError::UnexpectedMessage);
                         }
                         let client_fin = self.finish_handshake(&msg)?;
@@ -614,6 +617,9 @@ impl Tls13Client {
                 TlsState::Established => match msg_type {
                     HS_NEW_SESSION_TICKET => {}
                     HS_KEY_UPDATE => {
+                        if !self.rx_hs_buf.is_empty() {
+                            return Err(TlsError::UnexpectedMessage);
+                        }
                         self.handle_key_update(&msg[4..])?;
                     }
                     _ => return Err(TlsError::UnexpectedMessage),

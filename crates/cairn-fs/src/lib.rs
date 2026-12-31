@@ -2,7 +2,7 @@
 
 //! Cairn OS userspace filesystem, VirtIO storage/host-share drivers, and capability-attenuated VFS (`cairn-fs`).
 //!
-//! Zero external dependencies, `#![no_std]` + `alloc`, stable Rust 2024:
+//! `#![no_std]` + `alloc` modules:
 //! - [`fat`]: Zero-allocation read-only FAT12/FAT16/FAT32 + MBR filesystem with VFAT LFN support.
 //! - [`fat32`]: Full read/write FAT32 filesystem with cluster allocation and UTF-16LE VFAT LFN generation.
 //! - [`virtio`]: Userspace VirtIO-PCI 1.0 modern block driver backed by native hardware IOMMU DMA.

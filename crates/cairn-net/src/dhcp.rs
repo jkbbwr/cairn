@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` + `alloc` RFC 2131 DHCPv4 client packet codec and
+//! `#![no_std]` + `alloc` RFC 2131 DHCPv4 client packet codec and
 //! option parser.
 
 use alloc::vec;

@@ -19,12 +19,14 @@ mod tests;
 
 pub use client::{ProcClient, ProcStdout};
 pub use codec::{
-    FS_STAT_WIRE_LEN, FsDirEntrySummary, FsStatSummary, ProcDomainRecord, StoreObjSummary,
-    StoreSnapSummary, decode_fs_dir_entry, decode_fs_path_req, decode_fs_stat_resp,
-    decode_proc_spawn_arg, decode_proc_spawn_env_count, decode_proc_spawn_env_pair,
-    decode_proc_spawn_header, decode_store_name_req, decode_store_obj_summary,
-    decode_store_query_req, decode_store_snap_summary, decode_store_tag_pair, decode_store_tag_req,
-    encode_fs_dir_entry, encode_fs_path_req, encode_fs_stat_resp, encode_proc_spawn_req,
+    FS_STAT_WIRE_LEN, FsDirEntrySummary, FsStatSummary, IPC_CHANNEL_DEFAULT_VA,
+    PROC_WAIT_FLAG_KILL, PROC_WAIT_FLAG_NONBLOCK, ProcDomainRecord, ProcSpawnIpcReply,
+    SakInboxEntrySummary, StoreObjSummary, StoreSnapSummary, decode_fs_dir_entry,
+    decode_fs_path_req, decode_fs_stat_resp, decode_proc_spawn_arg, decode_proc_spawn_env_count,
+    decode_proc_spawn_env_pair, decode_proc_spawn_header, decode_sak_inbox_entry,
+    decode_store_name_req, decode_store_obj_summary, decode_store_query_req,
+    decode_store_snap_summary, decode_store_tag_pair, decode_store_tag_req, encode_fs_dir_entry,
+    encode_fs_path_req, encode_fs_stat_resp, encode_proc_spawn_req, encode_sak_inbox_entry,
     encode_store_name_req, encode_store_obj_summary, encode_store_query_req,
     encode_store_snap_summary, encode_store_tag_req, proc_op,
 };
@@ -37,5 +39,5 @@ pub use launch::{
 pub use lifecycle::{
     EXIT_INTERRUPTED, LIFECYCLE_MAGIC, LIFECYCLE_MAILBOX_SIZE, LIFECYCLE_MIN_SLOT_LEN,
     LifecycleEvent, LifecycleEventKind, LifecycleMailbox, LifecycleState, lifecycle_flag,
-    lifecycle_mailbox_from_slab, lifecycle_mailbox_offset,
+    init_lifecycle_mailbox_in_slab, lifecycle_mailbox_from_slab, lifecycle_mailbox_offset,
 };

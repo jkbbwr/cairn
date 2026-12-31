@@ -492,15 +492,15 @@ impl<'a> Cursor<'a> {
 /// Compact per-block occupancy bitmap over `0..total_blocks`.
 #[derive(Clone, Debug)]
 pub(crate) struct BlockBitmap {
-    bits: Vec<u8>,
+    words: Vec<u64>,
     total_blocks: u64,
 }
 
 impl BlockBitmap {
     pub(crate) fn new(total_blocks: u64) -> Self {
-        let byte_len = (total_blocks as usize).div_ceil(8);
+        let word_len = (total_blocks as usize).div_ceil(64);
         Self {
-            bits: vec![0u8; byte_len],
+            words: vec![0u64; word_len],
             total_blocks,
         }
     }
@@ -508,9 +508,9 @@ impl BlockBitmap {
     #[inline]
     pub(crate) fn set(&mut self, block: u64) {
         if block < self.total_blocks {
-            let idx = (block >> 3) as usize;
-            let mask = 1u8 << (block & 7);
-            self.bits[idx] |= mask;
+            let idx = (block >> 6) as usize;
+            let mask = 1u64 << (block & 63);
+            self.words[idx] |= mask;
         }
     }
 
@@ -519,19 +519,41 @@ impl BlockBitmap {
         if block >= self.total_blocks {
             return true;
         }
-        let idx = (block >> 3) as usize;
-        let mask = 1u8 << (block & 7);
-        (self.bits[idx] & mask) != 0
+        let idx = (block >> 6) as usize;
+        let mask = 1u64 << (block & 63);
+        (self.words[idx] & mask) != 0
     }
 
     pub(crate) fn set_range(&mut self, start: u64, count: u64) {
         let end = start.saturating_add(count).min(self.total_blocks);
-        for b in start..end {
-            self.set(b);
+        if start >= end {
+            return;
+        }
+        let mut cur = start;
+        let start_bit = (cur & 63) as u32;
+        if start_bit != 0 {
+            let rem_in_word = 64 - start_bit;
+            let take = ((end - cur) as u32).min(rem_in_word);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << start_bit
+            };
+            self.words[(cur >> 6) as usize] |= mask;
+            cur += take as u64;
+        }
+        while cur + 64 <= end {
+            self.words[(cur >> 6) as usize] = u64::MAX;
+            cur += 64;
+        }
+        if cur < end {
+            let rem = (end - cur) as u32;
+            let mask = (1u64 << rem) - 1;
+            self.words[(cur >> 6) as usize] |= mask;
         }
     }
 
     pub(crate) fn count_ones(&self) -> u64 {
-        self.bits.iter().map(|b| u64::from(b.count_ones())).sum()
+        self.words.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 }

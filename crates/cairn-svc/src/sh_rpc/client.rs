@@ -985,4 +985,143 @@ impl ShellRpcClient {
             Ok(())
         }
     }
+
+    /// Admin-only (SAK): lists pending SAK Inbox requests into `out`.
+    pub fn sak_inbox_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SAK_INBOX_LIST, [0; 4], out)
+    }
+
+    /// Admin-only (SAK): approves or denies pending request `req_id` with ephemeral `scope`.
+    pub fn sak_inbox_decide(
+        &mut self,
+        sys: &mut SystemRing,
+        req_id: u64,
+        approve: bool,
+        scope: u8,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_resp_only(
+            sys,
+            sh_op::SAK_INBOX_DECIDE,
+            [req_id, u64::from(approve), scope as u64, 0],
+            out,
+        )
+    }
+
+    /// Admin-only (SAK): lists active ephemeral grants on live domains into `out`.
+    pub fn sak_grants_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SAK_GRANTS_LIST, [0; 4], out)
+    }
+
+    /// Admin-only (SAK): lists and verifies signed `CapAttestation` records into `out`.
+    pub fn sak_cap_list(&mut self, sys: &mut SystemRing, out: &mut [u8]) -> Result<usize, i64> {
+        self.call_resp_only(sys, sh_op::SAK_CAP_LIST, [0; 4], out)
+    }
+
+    /// Admin-only (SAK): hashes `path` and signs a `CapAttestation` with `caps_spec`.
+    pub fn sak_cap_set(
+        &mut self,
+        sys: &mut SystemRing,
+        path: &str,
+        caps_spec: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::SAK_CAP_SET, [0; 4], Some(0), out, |w| {
+            w.write_str16(path) && w.write_str16(caps_spec)
+        })
+    }
+
+    /// Admin-only (SAK): revokes the signed `CapAttestation` for `target`.
+    pub fn sak_cap_revoke(
+        &mut self,
+        sys: &mut SystemRing,
+        target: &str,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        self.call_req_resp(sys, sh_op::SAK_CAP_REVOKE, [0; 4], Some(0), out, |w| {
+            w.write_str16(target)
+        })
+    }
+
+    /// Submits a non-blocking `vouch` SAK Inbox capability request for `prog` + `args` +
+    /// optional `extra_caps` (`sh_op::VOUCH_REQUEST`).
+    ///
+    /// Returns `(req_id, perm_state, missing_caps_summary)` where `req_id == 0` means no
+    /// capabilities are missing and the caller can execute `prog` directly.
+    pub fn vouch_request(
+        &mut self,
+        sys: &mut SystemRing,
+        prog: &str,
+        args: &[&str],
+        scope: u8,
+        extra_caps: &str,
+        out: &mut [u8],
+    ) -> Result<(u64, u8, usize), i64> {
+        let n = self.call_req_resp(
+            sys,
+            sh_op::VOUCH_REQUEST,
+            [scope as u64, 0, 0, 0],
+            Some(0),
+            out,
+            |w| {
+                if !w.write_str16(prog) || !w.write_u16(args.len() as u16) {
+                    return false;
+                }
+                for a in args {
+                    if !w.write_str16(a) {
+                        return false;
+                    }
+                }
+                w.write_str16(extra_caps)
+            },
+        )?;
+        let mut r = crate::WireReader::new(&out[..n]);
+        let req_id = r.read_u64().ok_or(errno::ERR_INVAL)?;
+        let state = r.read_u8().ok_or(errno::ERR_INVAL)?;
+        let caps_len = r.read_u16().ok_or(errno::ERR_INVAL)? as usize;
+        let offset = 8 + 1 + 2;
+        if offset + caps_len > n {
+            return Err(errno::ERR_INVAL);
+        }
+        out.copy_within(offset..offset + caps_len, 0);
+        Ok((req_id, state, caps_len))
+    }
+
+    /// Non-blocking poll for a `vouch` SAK Inbox request (`sh_op::VOUCH_POLL`).
+    pub fn vouch_poll(&mut self, sys: &mut SystemRing, req_id: u64) -> Result<(u8, u8), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::VOUCH_POLL,
+                user_data: ud,
+                args: [req_id, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok((cqe.result as u8, cqe.aux32 as u8))
+        }
+    }
+
+    /// Cancels a pending `vouch` SAK Inbox request (`sh_op::VOUCH_CANCEL`).
+    pub fn vouch_cancel(&mut self, sys: &mut SystemRing, req_id: u64) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: sh_op::VOUCH_CANCEL,
+                user_data: ud,
+                args: [req_id, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
 }

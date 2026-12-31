@@ -438,6 +438,19 @@ impl Runtime {
         }
     }
 
+    /// Maps (if not yet mapped) and returns a shared reference to Ring-0's read-only
+    /// [`ClockVdsoPage`], allowing lock-free monotonic reads without holding [`Runtime`].
+    pub fn clock_vdso_page(&mut self) -> Option<&'static ClockVdsoPage> {
+        #[cfg(target_os = "none")]
+        {
+            self.ensure_clock_vdso()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            None
+        }
+    }
+
     /// Queries the monotonic clock in nanoseconds using the zero-syscall read-only
     /// [`ClockVdsoPage`] when available, falling back to `OP_SYS_INFO(3)` otherwise.
     pub fn monotonic_ns(&mut self) -> u64 {
@@ -475,7 +488,7 @@ impl Runtime {
     }
 
     /// Parks the calling VCore for `ns` nanoseconds using Ring-0's pure timer sleep
-    /// (`OP_WAIT_ANY([INVALID; 3], ns)` — immune to stale doorbell watch CQEs).
+    /// (`OP_TIMER_ARM` — immune to stale doorbell watch CQEs).
     pub fn sleep_ns(&mut self, ns: u64) {
         if ns == 0 {
             self.yield_now();
@@ -590,7 +603,7 @@ pub struct Clock<'a> {
 }
 
 impl Clock<'_> {
-    /// Returns the monotonic timestamp in nanoseconds (`OP_SYS_INFO(3)`).
+    /// Returns the monotonic timestamp in nanoseconds.
     #[inline]
     pub fn now_ns(&mut self) -> u64 {
         self.rt.monotonic_ns()

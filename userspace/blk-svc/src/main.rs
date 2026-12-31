@@ -13,7 +13,7 @@ use core::panic::PanicInfo;
 use core::ptr;
 
 use cairn_abi::iommu_kind;
-use cairn_fs::{SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
+use cairn_fs::{BlockDevice, BlockReader, SECTOR_SIZE, VirtioBlkDriver, virtio::DMA_LEN};
 use cairn_nvme::{DEFAULT_DMA_IOVA as NVME_DMA_IOVA, NvmeDriver};
 use cairn_rt::{CapId, Cqe, PAGE_SIZE, Sqe, SystemRing, UserBootstrap, errno, opcode};
 use cairn_std::DemandZeroHeap;
@@ -76,18 +76,18 @@ impl BlkBackend {
     }
 
     #[inline]
-    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
         match self {
-            Self::Virtio(d) => d.read_sector(lba, buf),
-            Self::Nvme(d) => d.read_sector(lba, buf),
+            Self::Virtio(d) => d.read_sectors(lba, buf),
+            Self::Nvme(d) => d.read_sectors(lba, buf),
         }
     }
 
     #[inline]
-    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
         match self {
-            Self::Virtio(d) => d.write_sector(lba, buf),
-            Self::Nvme(d) => d.write_sector(lba, buf),
+            Self::Virtio(d) => d.write_sectors(lba, buf),
+            Self::Nvme(d) => d.write_sectors(lba, buf),
         }
     }
 
@@ -187,7 +187,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         |_st, _sys| {},
         |sqe, slab, inflight| {
             if sqe.opcode == blk_op::READ_SECTOR || sqe.opcode == blk_op::WRITE_SECTOR {
-                if sqe.len != SECTOR_SIZE as u32 {
+                let len = sqe.len as usize;
+                if len == 0 || !len.is_multiple_of(SECTOR_SIZE) {
                     errno::ERR_INVAL
                 } else {
                     RpcServer::acquire_slab_range(slab, inflight, sqe, true)
@@ -269,24 +270,19 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             0,
                         )
                     } else {
-                        let mut tmp = [0u8; SECTOR_SIZE];
-                        let io_res = match st.driver.as_mut() {
-                            Some(drv) => drv.read_sector(sqe.args[0], &mut tmp),
-                            None => Err(errno::ERR_INVAL),
-                        };
-                        let result = match io_res {
-                            Ok(()) => match srv.slab_mut().slot_slice_mut(
-                                sqe.slot_idx,
-                                sqe.slab_offset,
-                                SECTOR_SIZE as u32,
-                            ) {
-                                Some(dst) => {
-                                    dst.copy_from_slice(&tmp);
-                                    SECTOR_SIZE as i64
-                                }
+                        let result = match srv.slab_mut().slot_slice_mut(
+                            sqe.slot_idx,
+                            sqe.slab_offset,
+                            sqe.len,
+                        ) {
+                            Some(dst) => match st.driver.as_mut() {
+                                Some(drv) => match drv.read_sectors(sqe.args[0], dst) {
+                                    Ok(()) => sqe.len as i64,
+                                    Err(e) => e,
+                                },
                                 None => errno::ERR_INVAL,
                             },
-                            Err(e) => e,
+                            None => errno::ERR_INVAL,
                         };
                         let _ = srv.release_slot(sqe.slot_idx);
                         Cqe::slab(
@@ -313,22 +309,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                             0,
                         )
                     } else {
-                        let mut tmp = [0u8; SECTOR_SIZE];
                         let result = match srv.slab().slot_slice(
                             sqe.slot_idx,
                             sqe.slab_offset,
-                            SECTOR_SIZE as u32,
+                            sqe.len,
                         ) {
-                            Some(src) => {
-                                tmp.copy_from_slice(src);
-                                match st.driver.as_mut() {
-                                    Some(drv) => match drv.write_sector(sqe.args[0], &tmp) {
-                                        Ok(()) => SECTOR_SIZE as i64,
-                                        Err(e) => e,
-                                    },
-                                    None => errno::ERR_INVAL,
-                                }
-                            }
+                            Some(src) => match st.driver.as_mut() {
+                                Some(drv) => match drv.write_sectors(sqe.args[0], src) {
+                                    Ok(()) => sqe.len as i64,
+                                    Err(e) => e,
+                                },
+                                None => errno::ERR_INVAL,
+                            },
                             None => errno::ERR_INVAL,
                         };
                         let _ = srv.release_slot(sqe.slot_idx);

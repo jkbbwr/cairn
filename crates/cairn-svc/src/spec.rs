@@ -1,4 +1,4 @@
-//! Static, zero-overhead Cairn OS protocol, opcode, SQE/CQE contract, and capability model
+//! Static Cairn OS protocol, opcode, SQE/CQE contract, and capability model
 //! reference tables (`cairn-svc::spec`) powering `man`-style `describe` introspection.
 //!
 //! Every opcode entry binds directly to its authoritative `cairn_abi::opcode::*` or
@@ -583,6 +583,20 @@ const KERNEL_OPS: &[OpSpec] = &[
         "result = OK",
         &["ERR_BADCAP", "ERR_INVAL"],
         "OP_VCORE_WAKE cap=SELF_DOMAIN args=[vcore_id, 0, 0, 0]",
+    ),
+    op(
+        opcode::OP_DOMAIN_SET_NAME,
+        "domain_set_name",
+        "Set a Domain's 24-byte kernel debug name for Ring-0 [FAULT] diagnostics",
+        "SELF_DOMAIN(READ) or Child Domain(GRANT)",
+        &[
+            f("cap_or_grant", "Target Domain CapId (SELF_DOMAIN or child)"),
+            f("args[0..3]", "Up to 24 ASCII bytes packed as 3 x little-endian u64"),
+            f("args[3] / len", "Name byte length (0..=24; 0 = NUL-terminated)"),
+        ],
+        "result = OK, aux32 = stored_byte_len",
+        &["ERR_BADCAP", "ERR_PERM", "ERR_REVOKED"],
+        "sqe_domain_set_name(dom_cap, \"fb-svc\", ud)",
     ),
     op(
         opcode::OP_IOMMU_MAP,
@@ -2093,7 +2107,7 @@ const FB_OPS: &[OpSpec] = &[
         &[f("slab[0]", "Destination buffer for FbDomainRecord[]")],
         "Cqe::slab(result=bytes_written)",
         &["ERR_PERM", "ERR_INVAL"],
-        "top --gui",
+        "gtop",
     ),
     op(
         fb_op::INJECT_INPUT,
@@ -3559,6 +3573,8 @@ const PROC_OPS: &[OpSpec] = &[
     op(proc_op::PROC_SPAWN, "proc_spawn", "Spawn an isolated child program with explicit args & scoped env", "Session(PROC_SPAWN)", &[f("slab[0]", "(name, args[], env[])"), f("args[0..2]", "dst_slot=1, dst_max_len")], "Cqe::slab(result=stdout_len, extra=exit_code)", &["ERR_PERM", "ERR_INVAL"], "Command::new(\"ls\").output()"),
     op(proc_op::NET_OPEN_CHANNEL, "net_open_channel", "Open a dedicated lock-free direct net-svc SPSC ring for a worker VCore", "Session(NET)", &[f("args[0]", "target_va for direct ring mapping")], "result = child_db_cap, aux32 = slab_slot|gen, aux64 = slot_size|ring_len", &["ERR_PERM", "ERR_BUSY"], "net::open_direct_channel(va)"),
     op(proc_op::LIFECYCLE_POST, "lifecycle_post", "Post a typed LifecycleEvent into a supervised domain's LifecycleMailbox", "TrustTier::System", &[f("args[0]", "target_cap_id"), f("args[1]", "event_bit"), f("args[2]", "grace_ms"), f("args[3]", "arg")], "Cqe::simple(result=seq)", &["ERR_PERM", "ERR_BADCAP", "ERR_NOSYS"], "stop %1 2000"),
+    op(proc_op::PROC_SPAWN_IPC, "proc_spawn_ipc", "Spawn a concurrent isolated child domain paired with a direct zero-copy SPSC IPC ring", "Session(PROC_SPAWN)", &[f("slab[0]", "(name, args[], env[])"), f("args[0..2]", "parent_ring_va, dst_slot=1")], "Cqe::slab(result=24, slot_idx=1) -> ProcSpawnIpcReply", &["ERR_PERM", "ERR_INVAL", "ERR_BUSY"], "cairn_ipc_spawn(\"ipc-pong\", ...)"),
+    op(proc_op::PROC_WAIT_IPC, "proc_wait_ipc", "Wait for or terminate a concurrent IPC child domain", "Session(PROC_SPAWN)", &[f("args[0]", "child_handle"), f("args[1]", "flags (KILL|NONBLOCK)")], "Cqe::simple(result=exit_code, aux32=faulted)", &["ERR_INVAL", "ERR_AGAIN"], "cairn_ipc_wait(&ch, &code)"),
 ];
 
 // ============================================================================
@@ -3779,7 +3795,7 @@ const SH_OPS: &[OpSpec] = &[
     op(sh_op::CRASH_CLEAR, "crash_clear", "Admin-gated crash dump clear (ERR_PERM on User sh)", "TrustTier::System (Admin Console)", &[], "ERR_PERM on User tier", &["ERR_PERM"], "crash clear"),
     op(sh_op::AUDIO_CMD, "audio_cmd", "Execute an audio subcommand against audio-svc", "TrustTier::User", &[f("slab[0]", "args: str16"), f("args[0]", "max_resp")], "Cqe::slab(result=byte_len, slot_idx=1)", &["ERR_PERM", "ERR_INVAL"], "audio melody"),
     op(sh_op::DEBUG_TOPPLE, "debug_topple", "Admin-gated CAIRN TOPPLED fatal screen trigger", "TrustTier::System (Admin Console)", &[f("args[0]", "mode (0=kernel, 1=init)")], "ERR_PERM on User tier", &["ERR_PERM"], "topple"),
-    op(sh_op::LIST_DOMAINS, "list_domains", "Admin-gated active supervisor domain list", "TrustTier::System (Admin Console)", &[f("args[0]", "max_resp")], "Cqe::slab(result=byte_len, slot_idx=1)", &["ERR_PERM"], "ps"),
+    op(sh_op::LIST_DOMAINS, "list_domains", "Admin-gated active supervisor domain list", "TrustTier::System (Admin Console)", &[f("slab[1]", "len = max_resp")], "Cqe::slab(result=byte_len, slot_idx=1)", &["ERR_PERM"], "ps / sv"),
     op(sh_op::SYSTEM_SHUTDOWN, "system_shutdown", "Admin-gated graceful system poweroff or reboot", "TrustTier::System (Admin Console)", &[f("args[0]", "exit_code"), f("args[1]", "reboot (0=poweroff, 1=reboot)")], "ERR_PERM on User tier", &["ERR_PERM"], "shutdown"),
 ];
 

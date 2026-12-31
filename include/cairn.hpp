@@ -1035,6 +1035,297 @@ template <CapKind Kind = CapKind::Any>
 } // namespace env
 
 /* -------------------------------------------------------------------------
+ * Cairn-Style Concurrent Child Spawn & Zero-Copy SPSC IPC (`cairn::ipc`)
+ * ------------------------------------------------------------------------- */
+
+namespace ipc {
+
+struct ChildExit {
+    int32_t code;
+    bool faulted;
+
+    [[nodiscard]] constexpr bool is_clean() const noexcept {
+        return !faulted && code == 0;
+    }
+};
+
+struct ReceivedMsg {
+    uint16_t op;
+    uint64_t tag;
+    size_t len;
+};
+
+struct Reply {
+    uint64_t tag;
+    int64_t result;
+    size_t len;
+
+    [[nodiscard]] constexpr bool is_ok() const noexcept {
+        return result >= 0;
+    }
+};
+
+class ChildChannel {
+public:
+    constexpr ChildChannel() noexcept : ch_{} {}
+
+    ChildChannel(const ChildChannel &) = delete;
+    ChildChannel &operator=(const ChildChannel &) = delete;
+
+    constexpr ChildChannel(ChildChannel &&other) noexcept : ch_(other.ch_) {
+        other.ch_.active = 0U;
+        other.ch_.child_handle = 0U;
+    }
+
+    ChildChannel &operator=(ChildChannel &&other) noexcept {
+        if (this != &other) {
+            if (valid()) {
+                (void)cairn_ipc_wait(&ch_, CAIRN_IPC_WAIT_KILL, nullptr);
+            }
+            ch_ = other.ch_;
+            other.ch_.active = 0U;
+            other.ch_.child_handle = 0U;
+        }
+        return *this;
+    }
+
+    ~ChildChannel() noexcept {
+        if (valid()) {
+            (void)cairn_ipc_wait(&ch_, CAIRN_IPC_WAIT_KILL, nullptr);
+        }
+    }
+
+    [[nodiscard]] static Result<ChildChannel> spawn(
+        const char *prog,
+        const char *args_nul_sep = nullptr,
+        size_t args_len = 0U) noexcept {
+        cairn_ipc_channel_t ch{};
+        int64_t rc = cairn_ipc_spawn(prog, args_nul_sep, args_len, &ch);
+        if (rc < 0) {
+            return Result<ChildChannel>::err(rc);
+        }
+        return Result<ChildChannel>::ok(ChildChannel(ch));
+    }
+
+    [[nodiscard]] static Result<ChildChannel> spawn(
+        const char *prog,
+        Span<const StrView> args) noexcept {
+        if (args.empty()) {
+            return spawn(prog, nullptr, 0U);
+        }
+        char packed[512] = {};
+        size_t pos = 0U;
+        for (size_t i = 0U; i < args.size(); ++i) {
+            const StrView arg = args[i];
+            if (arg.size() > 0U && arg.data() == nullptr) {
+                return Result<ChildChannel>::err(CAIRN_ERR_INVAL);
+            }
+            if (pos + arg.size() + 1U > sizeof(packed)) {
+                return Result<ChildChannel>::err(CAIRN_ERR_OVERFLOW);
+            }
+            for (size_t j = 0U; j < arg.size(); ++j) {
+                packed[pos++] = arg[j];
+            }
+            packed[pos++] = '\0';
+        }
+        return spawn(prog, packed, pos);
+    }
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return ch_.active != 0U;
+    }
+
+    [[nodiscard]] explicit constexpr operator bool() const noexcept {
+        return valid();
+    }
+
+    [[nodiscard]] constexpr uint32_t peer_domain_id() const noexcept {
+        return ch_.peer_domain_id;
+    }
+
+    [[nodiscard]] constexpr uint32_t child_handle() const noexcept {
+        return ch_.child_handle;
+    }
+
+    [[nodiscard]] constexpr uint32_t ring_len() const noexcept {
+        return ch_.ring_len;
+    }
+
+    [[nodiscard]] constexpr uint32_t slot_size() const noexcept {
+        return ch_.slot_size;
+    }
+
+    [[nodiscard]] constexpr const cairn_ipc_channel_t &raw() const noexcept {
+        return ch_;
+    }
+
+    [[nodiscard]] Result<size_t> call(
+        uint16_t op,
+        Span<const uint8_t> req,
+        Span<uint8_t> resp) noexcept {
+        int64_t rc = cairn_ipc_call(&ch_, op, req.data(), req.size(), resp.data(), resp.size());
+        if (rc < 0) {
+            return Result<size_t>::err(rc);
+        }
+        size_t len = static_cast<size_t>(rc);
+        return Result<size_t>::ok(len < resp.size() ? len : resp.size());
+    }
+
+    [[nodiscard]] Result<size_t> call(
+        uint16_t op,
+        StrView req,
+        Span<uint8_t> resp) noexcept {
+        return call(op, req.as_bytes(), resp);
+    }
+
+    [[nodiscard]] Result<uint64_t> send(uint16_t op, Span<const uint8_t> req) noexcept {
+        int64_t rc = cairn_ipc_send(&ch_, op, req.data(), req.size());
+        if (rc < 0) {
+            return Result<uint64_t>::err(rc);
+        }
+        return Result<uint64_t>::ok(static_cast<uint64_t>(rc));
+    }
+
+    [[nodiscard]] Result<uint64_t> send(uint16_t op, StrView req) noexcept {
+        return send(op, req.as_bytes());
+    }
+
+    [[nodiscard]] Result<Reply> poll_reply(
+        Span<uint8_t> resp,
+        uint32_t timeout_ms = 0U) noexcept {
+        uint64_t tag = 0U;
+        int64_t rc = cairn_ipc_poll_reply(&ch_, &tag, resp.data(), resp.size(), timeout_ms);
+        if (tag == 0U && rc < 0) {
+            return Result<Reply>::err(rc);
+        }
+        size_t copied = 0U;
+        if (rc > 0) {
+            size_t n = static_cast<size_t>(rc);
+            copied = n < resp.size() ? n : resp.size();
+        }
+        return Result<Reply>::ok(Reply{tag, rc, copied});
+    }
+
+    [[nodiscard]] Result<ChildExit> wait(uint32_t flags = 0U) noexcept {
+        int32_t code = 0;
+        int64_t rc = cairn_ipc_wait(&ch_, flags, &code);
+        if (rc < 0) {
+            return Result<ChildExit>::err(rc);
+        }
+        return Result<ChildExit>::ok(ChildExit{code, rc != 0});
+    }
+
+    [[nodiscard]] Result<ChildExit> try_wait() noexcept {
+        return wait(CAIRN_IPC_WAIT_NONBLOCK);
+    }
+
+    [[nodiscard]] Result<ChildExit> kill() noexcept {
+        return wait(CAIRN_IPC_WAIT_KILL);
+    }
+
+private:
+    explicit constexpr ChildChannel(const cairn_ipc_channel_t &ch) noexcept : ch_(ch) {}
+
+    cairn_ipc_channel_t ch_;
+};
+
+class ParentChannel {
+public:
+    constexpr ParentChannel() noexcept : ch_{} {}
+
+    ParentChannel(const ParentChannel &) = delete;
+    ParentChannel &operator=(const ParentChannel &) = delete;
+
+    constexpr ParentChannel(ParentChannel &&other) noexcept : ch_(other.ch_) {
+        other.ch_.active = 0U;
+    }
+
+    ParentChannel &operator=(ParentChannel &&other) noexcept {
+        if (this != &other) {
+            ch_ = other.ch_;
+            other.ch_.active = 0U;
+        }
+        return *this;
+    }
+
+    ~ParentChannel() noexcept {
+        ch_.active = 0U;
+    }
+
+    [[nodiscard]] static Result<ParentChannel> attach() noexcept {
+        cairn_ipc_channel_t ch{};
+        int64_t rc = cairn_ipc_attach_parent(&ch);
+        if (rc < 0) {
+            return Result<ParentChannel>::err(rc);
+        }
+        return Result<ParentChannel>::ok(ParentChannel(ch));
+    }
+
+    [[nodiscard]] constexpr bool valid() const noexcept {
+        return ch_.active != 0U;
+    }
+
+    [[nodiscard]] explicit constexpr operator bool() const noexcept {
+        return valid();
+    }
+
+    [[nodiscard]] constexpr uint32_t peer_domain_id() const noexcept {
+        return ch_.peer_domain_id;
+    }
+
+    [[nodiscard]] constexpr uint32_t ring_len() const noexcept {
+        return ch_.ring_len;
+    }
+
+    [[nodiscard]] constexpr uint32_t slot_size() const noexcept {
+        return ch_.slot_size;
+    }
+
+    [[nodiscard]] constexpr const cairn_ipc_channel_t &raw() const noexcept {
+        return ch_;
+    }
+
+    [[nodiscard]] Result<ReceivedMsg> recv(Span<uint8_t> buf, uint32_t timeout_ms) noexcept {
+        uint16_t op = 0U;
+        uint64_t tag = 0U;
+        int64_t rc = cairn_ipc_recv(&ch_, &op, &tag, buf.data(), buf.size(), timeout_ms);
+        if (rc < 0) {
+            return Result<ReceivedMsg>::err(rc);
+        }
+        return Result<ReceivedMsg>::ok(ReceivedMsg{op, tag, static_cast<size_t>(rc)});
+    }
+
+    [[nodiscard]] Result<ReceivedMsg> try_recv(Span<uint8_t> buf) noexcept {
+        return recv(buf, 0U);
+    }
+
+    [[nodiscard]] Result<void> reply(
+        uint64_t tag,
+        int64_t status,
+        Span<const uint8_t> resp = {}) noexcept {
+        int64_t rc = cairn_ipc_reply(&ch_, tag, status, resp.data(), resp.size());
+        if (rc < 0) {
+            return Result<void>::err(rc);
+        }
+        return Result<void>::ok();
+    }
+
+    [[nodiscard]] Result<void> reply(
+        uint64_t tag,
+        int64_t status,
+        StrView resp) noexcept {
+        return reply(tag, status, resp.as_bytes());
+    }
+
+private:
+    explicit constexpr ParentChannel(const cairn_ipc_channel_t &ch) noexcept : ch_(ch) {}
+
+    cairn_ipc_channel_t ch_;
+};
+
+} // namespace ipc
+
+/* -------------------------------------------------------------------------
  * Process & Domain Helpers
  * ------------------------------------------------------------------------- */
 

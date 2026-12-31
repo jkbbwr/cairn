@@ -1,7 +1,7 @@
-//! CI integration test suite (30 tests) split into cohesive submodules:
+//! CI integration test suite split into cohesive submodules:
 //! - [`core`]: kernel primitives, capabilities, IPC, faults, SMP/FPU/TLS, slab/QSBR/VA hardening, IRQ/kmsg/logd
 //! - [`storage`]: PCIe/IOMMU VirtIO-blk, FAT, ext4, `cairn-store`, POSIX shim, `blk-svc`, VirtIO-net
-//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), Wave C system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`), live service mesh + audit/crash streaming + Stage-2 store ELF exec, and live signed `.stone` repo dogfooding (`sqlite3`, `qjs`, `git`, `tcc`, `trace`)
+//! - [`services`]: `boot.tree` supervisor, `broker-svc`, standalone ELFs, `edit`/`store`, multi-language ELFs, MicroPython & `sh` SAK, `vault-svc`/`pty-svc`/`usb-svc`/`hid-svc` & TLS/SSH, isolated `fs-svc` (`DirCap` + `mounts.conf`), system services (`time-svc`/`log-svc`/`session-svc`/`crash-svc`/`dns-svc`/`dev-svc`), live service mesh + audit/crash streaming + Stage-2 store ELF exec, and live signed `.stone` repo dogfooding (`sqlite3`, `qjs`, `git`, `tcc`, `trace`)
 
 mod core;
 mod services;
@@ -167,6 +167,9 @@ pub(crate) fn run_all_tests(suite: &mut TestSuite, archive: TarArchive<'static>)
     });
     suite.run("intel_hda_audio_svc_mixer_playback_and_capture", |ctx| {
         services::test_intel_hda_audio_svc_mixer_playback_and_capture(ctx, archive)
+    });
+    suite.run("sak_inbox_and_launch_cap_attestation", |ctx| {
+        services::test_sak_inbox_and_launch_cap_attestation(ctx, archive)
     });
 }
 

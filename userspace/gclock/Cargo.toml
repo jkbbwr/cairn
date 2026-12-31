@@ -1,0 +1,26 @@
+[package]
+name = "cairn-gclock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gclock"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-abi.workspace = true
+cairn-gpu.workspace = true
+cairn-rt.workspace = true
+cairn-svc.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true
+
+[package.metadata.cairn]
+caps = "none"
+ui = "gui"
+label = "Clock"
+desc = "Analog clock & stopwatch"
+icon = "◷"

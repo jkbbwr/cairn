@@ -2447,7 +2447,7 @@ mod tests {
         assert_eq!(pk_by_name.kind, VaultKeyKind::Ed25519);
         assert_eq!(pk_by_name.public_key_bytes(), &ed_pub);
 
-        // 5. Ed25519 signing oracle: verify signature externally with public key ONLY!
+        // 5. Ed25519 signing oracle: verify signature externally with public key only.
         let msg = b"ssh-ed25519 handshake transcript hash";
         let sig = client
             .sign_ed25519(&mut sys, ed_id, "", msg)
@@ -2455,7 +2455,7 @@ mod tests {
         assert!(ed25519_verify(&ed_pub, msg, &sig));
         assert!(!ed25519_verify(&ed_pub, b"tampered", &sig));
 
-        // 6. X25519 ECDH oracle: verify shared secret matches independent peer side!
+        // 6. X25519 ECDH oracle: verify shared secret matches independent peer side.
         let peer_sk = [0x42u8; 32];
         let peer_pk = x25519_public_key(peer_sk);
         let shared_from_vault = client
@@ -2499,7 +2499,7 @@ mod tests {
             .expect("EXPORT_ENVELOPE");
         assert_eq!(&exported[..4], &VAULT_DB_MAGIC);
 
-        // 10. LOCK immediately zeroizes DEK and all unlocked private key material!
+        // 10. LOCK immediately zeroizes DEK and all unlocked private key material.
         client.lock(&mut sys).expect("LOCK");
         assert!(locked_verified.load(Ordering::Acquire));
         let st_locked = client.status(&mut sys).expect("STATUS locked");

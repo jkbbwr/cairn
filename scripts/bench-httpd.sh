@@ -2,7 +2,7 @@
 # Apples-to-apples Cairn OS (`userspace/httpd`) vs macOS (`bench/httpd-host`)
 # RFC-9112 HTTP/1.1 benchmark suite.
 #
-# Both servers compile the EXACT same `#![no_std]` `httparse` HTTP/1.1 protocol
+# Both servers compile the exact same `#![no_std]` `httparse` HTTP/1.1 protocol
 # engine (`userspace/httpd/src/http.rs`):
 #   - macOS host : Darwin kernel TCP + std::net + httpd-host (--release)
 #   - Cairn OS   : VirtIO-net + cairn-net + net-svc + cairn::task + httpd (--release, HVF)
@@ -359,7 +359,7 @@ cairn_results = {}
 
 try:
     # ------------------------------------------------------------------
-    # Phase 1: macOS host baseline (`bench/httpd-host`)
+    # 1. macOS host baseline (`bench/httpd-host`)
     # ------------------------------------------------------------------
     print(f"\n[bench-httpd] Starting macOS httpd-host on 127.0.0.1:{host_port}...")
     host_proc = subprocess.Popen(
@@ -380,7 +380,7 @@ try:
     cleanup()
 
     # ------------------------------------------------------------------
-    # Phase 2: Cairn OS (`userspace/httpd` under QEMU + EDK2/Limine + SMMUv3)
+    # 2. Cairn OS (`userspace/httpd` under QEMU + EDK2/Limine + SMMUv3)
     # ------------------------------------------------------------------
     qemu_cmd = [
         "qemu-system-aarch64",
@@ -520,7 +520,7 @@ try:
         cleanup()
 
     # ------------------------------------------------------------------
-    # Phase 3: Side-by-side comparison table
+    # 3. Side-by-side comparison table
     # ------------------------------------------------------------------
     print("\n" + "=" * 102)
     print(f"  HTTP/1.1 Benchmark Comparison: Cairn OS vs macOS ({accel_label}, -c {concurrency} -z {duration})")

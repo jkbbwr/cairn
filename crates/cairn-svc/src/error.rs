@@ -1,6 +1,6 @@
 //! Cairn-native structured service error type ([`CairnError`]) wrapping [`ErrorDetail`].
 //!
-//! Bridges zero-overhead negative `errno::*` fast paths with rich slab-backed diagnostics
+//! Bridges negative `errno::*` fast paths with slab-backed diagnostics
 //! (`cqe_flags::ERROR_DETAIL`), capability rights diffs, actionable hints, and causal chains.
 
 use alloc::string::String;

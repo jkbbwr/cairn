@@ -304,6 +304,18 @@ impl CSpace {
         Ok((cap_id, allocated_new))
     }
 
+    /// Updates `cdt_node` in-place on an occupied slot without bumping its generation.
+    #[inline]
+    pub fn set_cdt_node(&mut self, cap_id: CapId, cdt_node: u32) -> Result<(), i64> {
+        let (l1_idx, l2_idx) = Self::split_index(cap_id).ok_or(errno::ERR_BADCAP)?;
+        let slab = self.l1[l1_idx].as_mut().ok_or(errno::ERR_BADCAP)?;
+        if (slab.occupied & (1u64 << l2_idx)) == 0 {
+            return Err(errno::ERR_BADCAP);
+        }
+        slab.slots[l2_idx].cdt_node = cdt_node;
+        Ok(())
+    }
+
     /// Look up `cap_id` in O(1) and verify it is live and holds all `required_rights`.
     ///
     /// Errors:

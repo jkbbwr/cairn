@@ -438,21 +438,21 @@ impl ArmSmmuV3 {
         let hw_evtqs = (idr1 >> 16) & 0x1F;
         let evtq_log2 = EVTQ_LOG2SIZE.min(hw_evtqs.max(1));
 
-        // 1. Disable SMMU before reconfiguring tables and queues.
+        // Disable SMMU before reconfiguring tables and queues.
         smmu.write32(REG_CR0, 0);
         if !smmu.poll_cr0ack(CR0_ENABLE_ALL, 0) {
             return None;
         }
 
-        // 2. Allocate Stream Table (prefer 2-level supporting up to 65,536 SIDs with only
-        //    8 KiB L1 footprint; fall back to linear up to 4096 STEs if ST_LEVEL == 0),
-        //    plus Command Queue and Event Queue.
+        // Allocate Stream Table (prefer 2-level supporting up to 65,536 SIDs with an
+        // 8 KiB L1 footprint; fall back to linear up to 4096 STEs if ST_LEVEL == 0),
+        // plus Command Queue and Event Queue.
         let (strtab_phys, strtab_entries, strtab_base_cfg, two_level_strtab) = if supports_2lvl {
             let log2size = hw_sidsize.min(STRTAB_2LVL_MAX_LOG2);
             let l1_entries = 1usize << (log2size - STRTAB_2LVL_SPLIT);
             let l1_bytes = (l1_entries * 8).max(64);
             let l1_pages = l1_bytes.div_ceil(PAGE_SIZE);
-            // Zeroed L1STDs have Span = 0 -> hardware aborts all unattached streams!
+            // Zeroed L1STDs have Span = 0 so hardware aborts all unattached streams.
             let phys = alloc_aligned_contiguous(l1_pages, l1_bytes.next_power_of_two())?;
             let cfg = STRTAB_FMT_2LVL | (STRTAB_2LVL_SPLIT << 6) | (log2size & 0x3F);
             (phys, 1usize << log2size, cfg, true)
@@ -491,12 +491,12 @@ impl ArmSmmuV3 {
         smmu.evtq_log2size = evtq_log2;
         dsb_sy();
 
-        // 3. Program CR1 (WB cacheable, inner-shareable) and CR2 (PTM | RECINVSID).
+        // Program CR1 (WB cacheable, inner-shareable) and CR2 (PTM | RECINVSID).
         let cr1: u32 = (0b11 << 10) | (0b01 << 8) | (0b01 << 6) | (0b11 << 4) | (0b01 << 2) | 0b01;
         smmu.write32(REG_CR1, cr1);
         smmu.write32(REG_CR2, (1 << 2) | (1 << 1));
 
-        // 4. Program Stream Table, Command Queue, and Event Queue registers.
+        // Program Stream Table, Command Queue, and Event Queue registers.
         smmu.write64(REG_STRTAB_BASE, (1u64 << 62) | (strtab_phys.0 & !0x3F));
         smmu.write32(REG_STRTAB_BASE_CFG, strtab_base_cfg);
 
@@ -515,13 +515,13 @@ impl ArmSmmuV3 {
         smmu.write32(REG_EVTQ_CONS, 0);
         dsb_sy();
 
-        // 5. Enable SMMU, Command Queue, and Event Queue.
+        // Enable SMMU, Command Queue, and Event Queue.
         smmu.write32(REG_CR0, CR0_ENABLE_ALL);
         if !smmu.poll_cr0ack(CR0_ENABLE_ALL, CR0_ENABLE_ALL) {
             return None;
         }
 
-        // 6. Invalidate all cached stream configs and TLB entries.
+        // Invalidate all cached stream configs and TLB entries.
         smmu.push_cmd(CMD_CFGI_ALL, 31).ok()?;
         smmu.push_cmd(CMD_TLBI_NSNH_ALL, 0).ok()?;
         smmu.push_cmd(CMD_TLBI_NH_ALL, 0).ok()?;
@@ -721,8 +721,9 @@ impl ArmSmmuV3 {
                 frame::free_frame(dom.cd_phys);
             }
         } else {
+            self.domains[slot] = Some(dom);
             crate::kbootln!(
-                "[smmu] cmdq fault during free_domain(dom={}); retaining page-table frames",
+                "[smmu] cmdq fault during free_domain(dom={}); quarantining domain & tables",
                 domain_id
             );
         }

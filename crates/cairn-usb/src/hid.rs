@@ -238,40 +238,61 @@ impl BootKeyboardParser {
         let mut written = 0usize;
 
         // 1. Apply modifier transitions first so new non-modifier keys see updated Ctrl/Shift/Alt/Super.
+        // Only commit a modifier bit to `prev_mods` when its event fits in `out` so a small
+        // caller buffer never loses a release/press transition.
         let mod_diff = mods ^ self.prev_mods;
         if mod_diff != 0 {
             for bit in 0..8usize {
-                if (mod_diff & (1u8 << bit)) != 0 {
-                    let pressed = (mods & (1u8 << bit)) != 0;
+                let mask = 1u8 << bit;
+                if (mod_diff & mask) != 0 {
+                    if written >= out.len() {
+                        break;
+                    }
+                    let pressed = (mods & mask) != 0;
                     let evdev = BOOT_MOD_KEYS[bit];
                     if let Some(ev) =
                         self.keymap
                             .process(VirtioInputEvent::new(EV_KEY, evdev, u32::from(pressed)))
                     {
-                        if written < out.len() {
-                            out[written] = ev;
-                            written += 1;
-                        }
+                        out[written] = ev;
+                        written += 1;
                     }
+                    self.prev_mods ^= mask;
                 }
             }
-            self.prev_mods = mods;
         }
+
+        let mut next_prev_keys = [0u8; 6];
+        let mut next_len = 0usize;
 
         // 2. Emit releases for keys in prev_keys that are no longer in keys.
         for &old_k in &self.prev_keys {
-            if old_k >= 0x04 && !keys.contains(&old_k) {
-                let evdev = hid_usage_to_evdev(old_k);
-                if evdev != KEY_RESERVED {
-                    if self.last_pressed_evdev == evdev {
-                        self.last_pressed_evdev = KEY_RESERVED;
+            if old_k < 0x04 {
+                continue;
+            }
+            if keys.contains(&old_k) {
+                if next_len < 6 && !next_prev_keys[..next_len].contains(&old_k) {
+                    next_prev_keys[next_len] = old_k;
+                    next_len += 1;
+                }
+                continue;
+            }
+            let evdev = hid_usage_to_evdev(old_k);
+            if evdev != KEY_RESERVED {
+                if written >= out.len() {
+                    // Defer this release to the next report so the key never gets stuck.
+                    if next_len < 6 && !next_prev_keys[..next_len].contains(&old_k) {
+                        next_prev_keys[next_len] = old_k;
+                        next_len += 1;
                     }
-                    if let Some(ev) = self.keymap.process(VirtioInputEvent::new(EV_KEY, evdev, 0)) {
-                        if written < out.len() {
-                            out[written] = ev;
-                            written += 1;
-                        }
-                    }
+                    continue;
+                }
+                if self.last_pressed_evdev == evdev {
+                    self.last_pressed_evdev = KEY_RESERVED;
+                }
+                if let Some(ev) = self.keymap.process(VirtioInputEvent::new(EV_KEY, evdev, 0)) {
+                    out[written] = ev;
+                    written += 1;
                 }
             }
         }
@@ -281,18 +302,24 @@ impl BootKeyboardParser {
             if new_k >= 0x04 && !self.prev_keys.contains(&new_k) {
                 let evdev = hid_usage_to_evdev(new_k);
                 if evdev != KEY_RESERVED {
+                    if written >= out.len() {
+                        // Defer press until the next report rather than marking it held silently.
+                        continue;
+                    }
                     self.last_pressed_evdev = evdev;
                     if let Some(ev) = self.keymap.process(VirtioInputEvent::new(EV_KEY, evdev, 1)) {
-                        if written < out.len() {
-                            out[written] = ev;
-                            written += 1;
-                        }
+                        out[written] = ev;
+                        written += 1;
                     }
+                }
+                if next_len < 6 && !next_prev_keys[..next_len].contains(&new_k) {
+                    next_prev_keys[next_len] = new_k;
+                    next_len += 1;
                 }
             }
         }
 
-        self.prev_keys = keys;
+        self.prev_keys = next_prev_keys;
         written
     }
 
@@ -301,36 +328,42 @@ impl BootKeyboardParser {
     pub fn release_all(&mut self, out: &mut [InputEvent]) -> usize {
         let mut written = 0usize;
 
-        for &k in &self.prev_keys {
+        for slot in &mut self.prev_keys {
+            let k = *slot;
             if k >= 0x04 {
                 let evdev = hid_usage_to_evdev(k);
                 if evdev != KEY_RESERVED {
+                    if written >= out.len() {
+                        continue;
+                    }
                     if let Some(ev) = self.keymap.process(VirtioInputEvent::new(EV_KEY, evdev, 0)) {
-                        if written < out.len() {
-                            out[written] = ev;
-                            written += 1;
-                        }
+                        out[written] = ev;
+                        written += 1;
                     }
                 }
+                *slot = 0;
             }
         }
-        self.prev_keys = [0; 6];
-        self.last_pressed_evdev = KEY_RESERVED;
+        if self.prev_keys == [0; 6] {
+            self.last_pressed_evdev = KEY_RESERVED;
+        }
 
         let mods = self.prev_mods;
         if mods != 0 {
             for bit in 0..8usize {
-                if (mods & (1u8 << bit)) != 0 {
+                let mask = 1u8 << bit;
+                if (mods & mask) != 0 {
+                    if written >= out.len() {
+                        break;
+                    }
                     let evdev = BOOT_MOD_KEYS[bit];
                     if let Some(ev) = self.keymap.process(VirtioInputEvent::new(EV_KEY, evdev, 0)) {
-                        if written < out.len() {
-                            out[written] = ev;
-                            written += 1;
-                        }
+                        out[written] = ev;
+                        written += 1;
                     }
+                    self.prev_mods &= !mask;
                 }
             }
-            self.prev_mods = 0;
         }
 
         written
@@ -383,17 +416,18 @@ impl BootMouseParser {
         let diff = buttons ^ self.prev_buttons;
         if diff != 0 {
             for b in 0..3u8 {
-                if (diff & (1u8 << b)) != 0 {
+                let mask = 1u8 << b;
+                if (diff & mask) != 0 {
                     if written < out.len() {
                         out[written] = InputEvent::PointerButton {
                             button: b,
-                            pressed: (buttons & (1u8 << b)) != 0,
+                            pressed: (buttons & mask) != 0,
                         };
                         written += 1;
+                        self.prev_buttons ^= mask;
                     }
                 }
             }
-            self.prev_buttons = buttons;
         }
 
         if wheel != 0 && written < out.len() {
@@ -409,15 +443,16 @@ impl BootMouseParser {
         let mut written = 0usize;
         let buttons = self.prev_buttons;
         for b in 0..3u8 {
-            if (buttons & (1u8 << b)) != 0 && written < out.len() {
+            let mask = 1u8 << b;
+            if (buttons & mask) != 0 && written < out.len() {
                 out[written] = InputEvent::PointerButton {
                     button: b,
                     pressed: false,
                 };
                 written += 1;
+                self.prev_buttons &= !mask;
             }
         }
-        self.prev_buttons = 0;
         written
     }
 }
@@ -505,10 +540,31 @@ pub struct HidReportParser {
 struct GlobalState {
     usage_page: u32,
     logical_min: i32,
-    logical_max: i32,
+    /// Raw unsigned encoding and byte width of the most recent Logical Maximum item,
+    /// resolved lazily against `logical_min` at Main Input item time so out-of-order
+    /// Logical Maximum / Logical Minimum pairs (HID 1.11 §6.2.2.7) decode accurately.
+    logical_max_raw: u32,
+    logical_max_len: u8,
     report_size: u32,
     report_count: u32,
     report_id: Option<u8>,
+}
+
+impl GlobalState {
+    #[inline]
+    fn resolved_logical_max(&self) -> i32 {
+        if self.logical_min >= 0 {
+            self.logical_max_raw as i32
+        } else {
+            match self.logical_max_len {
+                0 => 0,
+                1 => (self.logical_max_raw as u8) as i8 as i32,
+                2 => (self.logical_max_raw as u16) as i16 as i32,
+                4 => self.logical_max_raw as i32,
+                _ => 0,
+            }
+        }
+    }
 }
 
 #[inline]
@@ -597,13 +653,8 @@ impl HidReportParser {
                     0x0 => global.usage_page = read_item_unsigned(data),
                     0x1 => global.logical_min = read_item_signed(data),
                     0x2 => {
-                        // Logical Max is unsigned if logical_min >= 0 and high bit could be value
-                        // (e.g. QEMU usb-tablet uses 0x7FFF = 32767 or 0xFFFF = 65535).
-                        if global.logical_min >= 0 {
-                            global.logical_max = read_item_unsigned(data) as i32;
-                        } else {
-                            global.logical_max = read_item_signed(data);
-                        }
+                        global.logical_max_raw = read_item_unsigned(data);
+                        global.logical_max_len = data.len() as u8;
                     }
                     0x7 => global.report_size = read_item_unsigned(data),
                     0x8 => {
@@ -648,6 +699,10 @@ impl HidReportParser {
 
                         let count = global.report_count.min(64) as usize;
                         let size = global.report_size.min(32) as u8;
+                        let advance_bits = global
+                            .report_count
+                            .saturating_mul(global.report_size)
+                            .min(u16::MAX as u32) as u16;
 
                         if size > 0 && count > 0 {
                             // Find or allocate per-Report-ID candidate parser so multi-Report-ID
@@ -701,8 +756,9 @@ impl HidReportParser {
                                         // Usage Page 0x09: Button bitfield
                                         cand.parser.button_bit_offset = cand.bit_cursor;
                                         cand.parser.button_count = (count.min(8)) as u8;
-                                    } else if global.usage_page == 0x01 {
+                                    } else if global.usage_page == 0x01 && global.report_size <= 32 {
                                         // Usage Page 0x01: Generic Desktop (X=0x30, Y=0x31, Wheel=0x38)
+                                        let logical_max = global.resolved_logical_max();
                                         for field_idx in 0..count {
                                             let usage = if field_idx < usage_count {
                                                 usages[field_idx]
@@ -722,7 +778,7 @@ impl HidReportParser {
                                                 bit_offset: field_bit,
                                                 bit_size: size,
                                                 logical_min: global.logical_min,
-                                                logical_max: global.logical_max,
+                                                logical_max,
                                                 is_relative: is_rel,
                                             };
                                             match usage & 0xFFFF {
@@ -740,8 +796,7 @@ impl HidReportParser {
                                         }
                                     }
                                 }
-                                cand.bit_cursor =
-                                    cand.bit_cursor.saturating_add((count as u16) * (size as u16));
+                                cand.bit_cursor = cand.bit_cursor.saturating_add(advance_bits);
                                 cand.parser.total_bits = cand.bit_cursor;
                             }
                         }

@@ -606,10 +606,13 @@ void S_UpdateSounds(void* listener_p)
 	}
     }
     // kill music if it is a single-play && finished
-    // if (	mus_playing
-    //      && !I_QrySongPlaying(mus_playing->handle)
-    //      && !mus_paused )
-    // S_StopMusic();
+    {
+	extern int I_QrySongPlaying(int handle);
+	if (mus_playing
+	    && !I_QrySongPlaying(mus_playing->handle)
+	    && !mus_paused)
+	    S_StopMusic();
+    }
 }
 
 
@@ -662,8 +665,11 @@ S_ChangeMusic
     else
 	music = &S_music[musicnum];
 
-    if (mus_playing == music)
-	return;
+    {
+	extern int I_QrySongPlaying(int handle);
+	if (mus_playing == music && I_QrySongPlaying(mus_playing->handle))
+	    return;
+    }
 
     // shutdown old music
     S_StopMusic();

@@ -1,4 +1,4 @@
-//! Zero-dependency, `#![no_std]` read-only FAT12/FAT16/FAT32 + MBR filesystem.
+//! `#![no_std]` read-only FAT12/FAT16/FAT32 + MBR filesystem.
 //!
 //! Supports:
 //! - MBR partition table detection (including QEMU `vvfat` partitions at LBA 63) as well as
@@ -1128,7 +1128,7 @@ mod tests {
             make_83_entry(b"EFI        ", ATTR_DIRECTORY, 4, 0),
             make_83_entry(b"EMPTY   DAT", 0x20, 0, 0),
         ];
-        // Fill remaining 14 slots of cluster 2 with deleted markers so scan continues to cluster 3!
+        // Fill remaining 14 slots of cluster 2 with deleted markers so scan continues to cluster 3.
         let mut c2_full = root_c2;
         while c2_full.len() < 16 {
             let mut del = [0u8; 32];
@@ -1137,7 +1137,7 @@ mod tests {
         }
         write_dir_entries(&mut disk, cluster_lba(2), &c2_full);
 
-        // Root dir cluster 3: VERSION.TXT (tests multi-cluster root directory!).
+        // Root dir cluster 3: VERSION.TXT (multi-cluster root directory).
         let root_c3 = vec![make_83_entry(b"VERSION TXT", 0x20, 11, ver.len() as u32)];
         write_dir_entries(&mut disk, cluster_lba(3), &root_c3);
 
@@ -1360,7 +1360,7 @@ mod tests {
             }
         };
 
-        // Cluster 341 has FAT12 byte offset 341 + 170 = 511 -> straddles FAT sector boundary!
+        // Cluster 341 has FAT12 byte offset 341 + 170 = 511 (straddles FAT sector boundary).
         set_fat12(&mut disk, 0, 0xFF0);
         set_fat12(&mut disk, 1, 0xFFF);
         set_fat12(&mut disk, 2, 341);

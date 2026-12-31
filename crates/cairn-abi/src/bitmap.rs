@@ -1,4 +1,4 @@
-//! Kernel-RW / Consumer-RW atomic `ActiveBitmap` wakeup page (§4).
+//! Kernel-RW / Consumer-RW atomic `ActiveBitmap` wakeup page.
 //!
 //! Kernel marks rings active via atomic `fetch_or`; consumer claims and clears
 //! pending rings in userspace via atomic `swap(0)` with zero syscall traps and

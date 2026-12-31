@@ -51,7 +51,7 @@ const MAX_PENDING_CQES: usize = 64;
 const MAX_PENDING_CQES_NO_ALLOC: usize = 16;
 
 /// Short user-space spin iterations before yielding/parking on cross-core SPSC replies
-/// (~8 us on Apple Silicon HVF, eliminating kernel yield traps during 16-32 KiB slab IPCs).
+/// to avoid kernel yield traps during multi-KiB slab IPCs.
 const CLIENT_SPIN_ITERS: u32 = 8192;
 
 /// Short user-space spin iterations in [`RpcServer::run_loop`] before arming Dekker idle park.
@@ -59,7 +59,7 @@ const SERVER_SPIN_ITERS: u32 = 64;
 
 /// Yield stride between periodic `OP_WAIT_ANY` kernel parks on bare-metal Cairn targets.
 #[cfg(target_os = "none")]
-const WAIT_ANY_YIELD_STRIDE: u32 = 128;
+const WAIT_ANY_YIELD_STRIDE: u32 = 8;
 
 /// Per-park timeout (`5 ms`) used by periodic `OP_WAIT_ANY` in [`RpcClient`].
 #[cfg(target_os = "none")]
@@ -417,14 +417,21 @@ impl RpcClient {
         sys: &mut S,
         mut sys_ud: Option<&mut u64>,
         target_ud: u64,
+        rang_doorbell: bool,
     ) -> Result<Cqe, i64> {
         if let Some(cqe) = self.pop_pending_cqe(target_ud) {
-            sys.drain_cq_discard();
+            if rang_doorbell {
+                sys.drain_cq_discard();
+            }
             return Ok(cqe);
         }
 
         let max_iters = self.max_wait_iters.max(1);
         let mut iter = 0u32;
+        #[allow(unused_mut)]
+        let mut did_sys_op = rang_doorbell;
+        #[allow(unused_mut)]
+        let mut did_arm = false;
         while iter < max_iters {
             // Fast zero-trap cross-core poll burst before entering the kernel.
             let spin_limit = if iter == 0 { CLIENT_SPIN_ITERS } else { 1 };
@@ -443,8 +450,12 @@ impl RpcClient {
                     self.ring.commit_cq();
                 }
                 if let Some(cqe) = matched {
-                    self.ring.clear_cq_notify_on_empty();
-                    sys.drain_cq_discard();
+                    if did_arm {
+                        self.ring.clear_cq_notify_on_empty();
+                    }
+                    if did_sys_op {
+                        sys.drain_cq_discard();
+                    }
                     return Ok(cqe);
                 }
                 if spin + 1 < spin_limit {
@@ -457,10 +468,13 @@ impl RpcClient {
                 // Drain stale System CQ entries & ActiveBitmap bits BEFORE arming Dekker CQ
                 // notify so any server doorbell WATCH CQE raised after arming is preserved for
                 // `OP_WAIT_ANY(SELF_SYSTEM_RING)`.
+                did_sys_op = true;
                 sys.prepare_wait_any();
                 if !self.ring.arm_cq_notify_and_check_empty() {
+                    iter += 1;
                     continue;
                 }
+                did_arm = true;
                 let wait_ud = match sys_ud.as_deref_mut() {
                     Some(seq) => {
                         *seq = seq.wrapping_add(1);
@@ -497,7 +511,7 @@ impl RpcClient {
         sys: &mut S,
         target_ud: u64,
     ) -> Result<Cqe, i64> {
-        self.wait_for_cqe_inner(sys, None, target_ud)
+        self.wait_for_cqe_inner(sys, None, target_ud, false)
     }
 
     /// Core SPSC submission, Dekker doorbell ring, and bounded CQE wait loop.
@@ -525,6 +539,7 @@ impl RpcClient {
         }
 
         // Dekker SeqCst flush: only ring peer doorbell when consumer armed SQ_NOTIFY_ON_EMPTY.
+        let mut rang_doorbell = false;
         if self.ring.flush_sq() && self.doorbell != CapId::INVALID {
             let db_ud = match sys_ud.as_deref_mut() {
                 Some(seq) => {
@@ -537,9 +552,10 @@ impl RpcClient {
                 None => self.doorbell_ud_tag | target_ud,
             };
             sys.ring_doorbell(self.doorbell, db_ud);
+            rang_doorbell = true;
         }
 
-        self.wait_for_cqe_inner(sys, sys_ud, target_ud)
+        self.wait_for_cqe_inner(sys, sys_ud, target_ud, rang_doorbell)
     }
 
     /// Submits a pre-built [`Sqe`] (including optional slab descriptors) and waits for its [`Cqe`].
@@ -1359,7 +1375,7 @@ mod tests {
         let slab = unsafe { SlabView::new(slab_mem.as_mut_ptr(), 1, 1, 128, 4) };
         let mut client = RpcClient::new(peer_prod, slab, CapId::INVALID).with_max_wait_iters(64);
 
-        // Pre-populate CQ with out-of-order replies: ud=200 arrives BEFORE ud=100!
+        // Pre-populate CQ with out-of-order replies: ud=200 arrives before ud=100.
         peer_cons.push_cqe(Cqe::simple(200, 2222, 0)).unwrap();
         peer_cons.push_cqe(Cqe::simple(100, 1111, 0)).unwrap();
         peer_cons.flush_cq();
@@ -1369,7 +1385,7 @@ mod tests {
         assert_eq!(c1.result, 1111);
         assert_eq!(client.pending_cqe_count(), 1);
 
-        // Subsequent wait for ud=200 must immediately retrieve the buffered CQE!
+        // Subsequent wait for ud=200 must immediately retrieve the buffered CQE.
         let c2 = client.wait_for_cqe(&mut sys, 200).expect("ud=200");
         assert_eq!(c2.result, 2222);
         assert_eq!(client.pending_cqe_count(), 0);
@@ -1443,7 +1459,7 @@ mod tests {
             }
         });
 
-        // 1. Rich ErrorDetail round-trips over SPSC ring with rights diff & causal chain preserved!
+        // 1. Rich ErrorDetail round-trips over SPSC ring with rights diff & causal chain preserved.
         let ud1 = client.next_user_data();
         let rich_err = client
             .submit_sqe_checked(
@@ -1465,7 +1481,7 @@ mod tests {
         assert!(rendered.contains("rights: missing CAPTURE (held: PLAY)"));
         assert!(rendered.contains("caused by: [cdt] capability denied: attenuated endpoint lacks CAPTURE bit (@11)"));
 
-        // 2. Plain legacy Cqe::simple negative errno synthesizes a clean CairnError fallback!
+        // 2. Plain Cqe::simple negative errno synthesizes a CairnError fallback.
         let ud2 = client.next_user_data();
         let plain_err = client
             .submit_sqe_checked(

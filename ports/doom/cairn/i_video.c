@@ -1,11 +1,11 @@
 /*
  * Cairn OS Video & Input Backend for id Software DOOM (`i_video.c`).
  *
- * Opens a 640x400 ARGB8888/BGRX8888 compositor surface via `cairn_fb_window_open`,
- * converts Doom's 256-color PLAYPAL framebuffer (`screens[0]`, 320x200) via fast
- * 2x nearest-neighbor scaling (with automatic 1x fallback if surface is 320x200),
- * presents frames via `cairn_fb_present`, and translates `cairn_fb_poll_event`
- * keyboard/mouse/close events into Doom `event_t` messages.
+ * Opens a 320x200 ARGB8888/BGRX8888 compositor surface via `cairn_fb_window_open`,
+ * converts Doom's 256-color PLAYPAL framebuffer (`screens[0]`, 320x200) into it
+ * (with aspect-preserving scaling handled by `fb-svc`), presents frames via
+ * `cairn_fb_present`, and translates `cairn_fb_poll_event` keyboard/mouse/close
+ * events into Doom `event_t` messages.
  */
 
 #include <stdint.h>
@@ -264,10 +264,15 @@ void I_GetEvent(void) {
                 D_PostEvent(&dev);
             }
         } else if (ev.kind == CAIRN_FB_EVENT_POINTER_MOVE) {
+            static uint64_t g_last_mouse_ns = 0ULL;
+            uint64_t now_ns = cairn_time_ns();
             int dx = 0;
             int dy = 0;
             if (ev.flags & CAIRN_FB_MOD_ABS) {
-                if (g_last_mouse_x >= 0) {
+                /* Re-anchor cleanly after focus loss / long idle gaps so returning focus never
+                 * causes a large synthetic camera jump. */
+                if (g_last_mouse_x >= 0 && g_last_mouse_ns != 0ULL &&
+                    now_ns >= g_last_mouse_ns && (now_ns - g_last_mouse_ns) < 250000000ULL) {
                     dx = (ev.x - g_last_mouse_x) * 4;
                     dy = (g_last_mouse_y - ev.y) * 4;
                 }
@@ -277,6 +282,7 @@ void I_GetEvent(void) {
                 dx = ev.x * 4;
                 dy = -ev.y * 4;
             }
+            g_last_mouse_ns = now_ns;
             if (dx != 0 || dy != 0) {
                 event_t dev;
                 dev.type = ev_mouse;

@@ -23,7 +23,7 @@ pub const fn is_xhci_pci_class(packed_class: u64) -> bool {
 }
 
 // ============================================================================
-// Architecture-specific DMA memory barriers (mirrors cairn-nvme / cairn-virtio)
+// Architecture-specific DMA memory barriers
 // ============================================================================
 
 /// Orders prior TRB / DMA buffer stores before subsequent cycle-bit toggle or doorbell MMIO writes.
@@ -209,7 +209,7 @@ pub mod crcr {
 pub mod portsc {
     /// Current Connect Status (RO).
     pub const CCS: u32 = 1 << 0;
-    /// Port Enabled/Disabled (RW1CS — writing 1 disables port!).
+    /// Port Enabled/Disabled (RW1CS — writing 1 disables port).
     pub const PED: u32 = 1 << 1;
     /// Over-current Active (RO).
     pub const OCA: u32 = 1 << 3;

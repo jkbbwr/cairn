@@ -1,0 +1,7 @@
+[package]
+name = "cairn-window"
+version = "0.1.0"
+edition = "2024"
+description = "Low-level Cairn OS zero-copy pixel window & input surface over cairn.fb.v1"
+
+[workspace]

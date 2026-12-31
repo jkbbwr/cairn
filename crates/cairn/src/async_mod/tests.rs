@@ -735,7 +735,7 @@ fn cross_thread_oneshot_and_mpsc_between_executors() {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     // Thread B: independent `block_on` executor receiving over bounded `mpsc`, replying via
-    // `oneshot`, and then parking until woken instantaneously by `shutdown_tx`.
+    // `oneshot`, and then parking until woken by `shutdown_tx`.
     let worker = host_std::thread::spawn(move || {
         block_on(async move {
             let mut sum = 0u64;
@@ -775,4 +775,19 @@ fn cross_thread_oneshot_and_mpsc_between_executors() {
 
     worker.join().expect("worker thread exited cleanly");
     assert_eq!(total, (1..=100u64).sum::<u64>());
+}
+
+#[test]
+fn block_on_drop_with_pending_spawned_sleep_does_not_deadlock() {
+    // When a spawned task holding a pending `Sleep` future is still alive as `block_on`
+    // exits, `BlockOnGuard::drop` must drop task futures *outside* the executor spinlock
+    // so `Sleep::drop` does not self-deadlock.
+    let val = block_on(async {
+        let _dangling = spawn(async {
+            sleep_ms(60_000).await;
+        });
+        yield_now().await;
+        42u32
+    });
+    assert_eq!(val, 42);
 }

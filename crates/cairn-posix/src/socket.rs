@@ -1,6 +1,6 @@
 //! Level-1 `#![no_std]` + `alloc` userspace POSIX IPv4 socket table (`AF_INET`).
 //!
-//! 100% userspace with `#![forbid(unsafe_code)]`: every socket `fd` lives in a
+//! Userspace-only (`#![forbid(unsafe_code)]`): every socket `fd` lives in a
 //! domain-local [`SocketTable`] backed by any [`PosixNetBackend`] implementation
 //! (e.g., a Cairn userspace VirtIO-Net `NetStack` or [`LoopbackNetBackend`]).
 

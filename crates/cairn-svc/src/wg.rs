@@ -2165,7 +2165,7 @@ mod tests {
         let mut alice = LoopbackWgNode::spawn(0xA11CE_0001, t0);
         let mut bob = LoopbackWgNode::spawn(0xB0B00_0002, t0);
 
-        // 1. Alice generates her keypair INSIDE wg-svc (private key NEVER leaves wg-svc!).
+        // 1. Alice generates her keypair inside wg-svc (private key stays inside wg-svc).
         let alice_key = alice
             .client
             .gen_key(&mut alice.client_sys, false)
@@ -2244,7 +2244,7 @@ mod tests {
             .add_peer(&mut bob.client_sys, &peer_alice)
             .expect("bob add_peer alice");
 
-        // 4. Full Noise_IKpsk2 handshake over SPSC RPCs!
+        // 4. Full Noise_IKpsk2 handshake over SPSC RPCs.
         let init = alice
             .client
             .initiate_handshake(&mut alice.client_sys, &bob_pub)
@@ -2281,7 +2281,7 @@ mod tests {
             }
         );
 
-        // 5. Bidirectional encrypted IPv4 & IPv6 tunnel packets!
+        // 5. Bidirectional encrypted IPv4 & IPv6 tunnel packets.
         let pkt_v4 = encode_ipv4(
             Ipv4Addr([10, 200, 0, 1]),
             Ipv4Addr([10, 200, 0, 2]),
@@ -2309,7 +2309,7 @@ mod tests {
             }
         );
 
-        // Replay of the exact same encrypted datagram MUST be rejected (ERR_PERM)!
+        // Replay of the exact same encrypted datagram must be rejected (ERR_PERM).
         assert_eq!(
             bob.client
                 .receive_datagram(&mut bob.client_sys, Some(alice_ep), &enc_v4.datagram),
@@ -2341,7 +2341,7 @@ mod tests {
             }
         );
 
-        // 6. Advance clock by 25s -> POLL_TIMERS produces an encrypted Type 4 keepalive!
+        // 6. Advance clock by 25s -> POLL_TIMERS produces an encrypted Type 4 keepalive.
         let t_ka = t0 + 25 * NS_PER_SEC;
         alice.clock_ns.store(t_ka, Ordering::Relaxed);
         let ka_events = alice
@@ -2359,7 +2359,7 @@ mod tests {
             .expect("bob receive keepalive");
         assert_eq!(bob_ka, WgReceiveResult::Keepalive { peer_pubkey: alice_pub });
 
-        // 7. Advance clock to +120s (REKEY_AFTER_TIME_SECS) -> POLL_TIMERS emits InitiateRekey!
+        // 7. Advance clock to +120s (REKEY_AFTER_TIME_SECS) -> POLL_TIMERS emits InitiateRekey.
         let t_rekey = t0 + 120 * NS_PER_SEC;
         let rekey_events = alice
             .client

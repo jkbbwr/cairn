@@ -1,4 +1,4 @@
-//! Zero-dependency parser and live supervision tree renderer for Cairn's declarative `boot.tree`.
+//! Parser and live supervision tree renderer for Cairn's declarative `boot.tree`.
 //!
 //! Parses nested `supervisor` / `service` blocks from `userspace/boot.tree` without recursion
 //! or external crates, and renders a UTF-8 box-drawing supervision graph overlaid with live

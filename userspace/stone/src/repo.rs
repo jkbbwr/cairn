@@ -810,7 +810,7 @@ mod tests {
         )
         .unwrap();
 
-        // tcc is already installed -> skipped; base-headers installed before cairn-sdk!
+        // tcc is already installed -> skipped; base-headers installed before cairn-sdk.
         let names: Vec<&str> = plan.iter().map(|p| p.candidate.entry.pkg.as_str()).collect();
         assert_eq!(names, vec!["base-headers", "cairn-sdk"]);
         assert!(plan.iter().all(|p| p.is_dependency));
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(forced.len(), 1);
         assert!(forced[0].is_rebuild);
 
-        // 2. Installed with different SHA-256 at the same version -> automatic rebuild upgrade!
+        // 2. Installed with different SHA-256 at the same version -> automatic rebuild upgrade.
         installed.get_mut("doom").unwrap().bundle_sha256 = Some(hex_encode(&[0x11u8; 32]));
         let rebuilt = resolve_install_plan(&["doom"], &cands, &installed, false).unwrap();
         assert_eq!(rebuilt.len(), 1);

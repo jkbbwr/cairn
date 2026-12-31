@@ -1,7 +1,7 @@
 //! Host-side Cairn OS `stone` CLI for Ed25519 key generation and `.stone` (`STN1`) signed
 //! package bundle packing, inspection, and verification.
 //!
-//! Produces 100% byte-for-byte compatible `STN1` signed bundles matching Cairn's in-OS
+//! Produces byte-for-byte compatible `STN1` signed bundles matching Cairn's in-OS
 //! `userspace/stone/src/bundle.rs` format so bundles packed on the host are directly accepted
 //! by Cairn's in-OS `stone add` and `stone verify`.
 
@@ -2050,7 +2050,7 @@ entry=hello\n";
         assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
 
         // Re-running `stone index` in the same repo_dir must skip existing `index.stone`
-        // cleanly and still index only the 2 `.stone` bundles!
+        // and still index only the 2 `.stone` bundles.
         let custom_out = dir.join("custom-out").join("my-index.stone");
         let reindex_out = dispatch(&[
             "index".into(),
@@ -2096,7 +2096,7 @@ entry=hello\n";
             .unwrap_err();
         assert!(err.contains("invalid Ed25519 signature"), "got: {err}");
 
-        // Corrupt a bundle in repo_dir -> `stone index` must reject it!
+        // Corrupt a bundle in repo_dir -> `stone index` must reject it.
         let mut corrupt = fs::read(&libfoo_bundle).unwrap();
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0x01;
@@ -2125,7 +2125,7 @@ entry=hello\n";
         fs::create_dir_all(&repo_dir).unwrap();
         let (sk_path, pk_path, _) = run_keygen("multi", &keys_dir).expect("keygen");
 
-        // 1. Multi-object `bin` bundle with tags + bundled asset (DOOM-style).
+        // 1. Multi-object `bin` bundle with tags + bundled asset.
         let doom_elf = dir.join("doom.elf");
         let doom_wad = dir.join("DOOM.wad");
         fs::write(&doom_elf, make_mock_elf(183, Some(b"CAIRN_ABI\0N0"))).unwrap();

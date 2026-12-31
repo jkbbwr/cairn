@@ -34,6 +34,23 @@ fn test_ctx() -> CompletionContext {
     }
 }
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ch.is_ascii_alphabetic() {
+                in_esc = false;
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn feed(ed: &mut LineEditor, bytes: &[u8], ctx: &CompletionContext) -> (Vec<EditEvent>, String) {
     let mut events = Vec::new();
     let mut out = String::new();
@@ -199,14 +216,53 @@ fn history_navigation_and_ctrl_r_reverse_search() {
     feed(&mut ed, b"\x1b[B", &ctx);
     assert_eq!(ed.buffer(), "draft");
 
-    // Ctrl+R reverse search + Esc cancels and restores draft
+    // Ctrl+R reverse search + standalone Esc (flushed on timeout) cancels and restores draft
     let (_, out) = feed(&mut ed, b"\x12lsp", &ctx);
+    let plain_out = strip_ansi(&out);
     assert!(ed.is_searching());
-    assert!(out.contains("(reverse-i-search)"));
-    assert!(out.contains("lspci"));
+    assert!(plain_out.contains("(reverse-i-search)"));
+    assert!(plain_out.contains("lspci"));
     feed(&mut ed, &[0x1b], &ctx);
+    let mut esc_out = String::new();
+    ed.flush_pending_esc(&ctx, &mut esc_out);
     assert!(!ed.is_searching());
     assert_eq!(ed.buffer(), "draft");
+
+    // Ctrl+G cancels reverse search immediately without waiting for timeout
+    feed(&mut ed, b"\x12lsp\x07", &ctx);
+    assert!(!ed.is_searching());
+    assert_eq!(ed.buffer(), "draft");
+
+    // Ctrl+R + Left/Right arrow accepts matched command instead of leaking `[D`/`[C`
+    feed(&mut ed, b"\x12caps\x1b[D", &ctx);
+    assert!(!ed.is_searching());
+    assert_eq!(ed.buffer(), "caps init");
+    assert_eq!(ed.cursor(), "caps init".len() - 1);
+
+    // Clear line and verify Ctrl+R cycles older matches, wraps around, and Ctrl+S steps forward
+    feed(&mut ed, &[0x15], &ctx);
+    ed.push_history("stone status");
+    ed.push_history("stone install doom");
+    let (_, out1) = feed(&mut ed, b"\x12stone", &ctx);
+    assert!(strip_ansi(&out1).contains("stone install doom"));
+    let (_, out2) = feed(&mut ed, &[0x12], &ctx);
+    assert!(strip_ansi(&out2).contains("stone status"));
+    // Wrap around back to newest match
+    let (_, out3) = feed(&mut ed, &[0x12], &ctx);
+    assert!(strip_ansi(&out3).contains("stone install doom"));
+    // Step backward then Ctrl+S forward
+    feed(&mut ed, &[0x12], &ctx);
+    let (_, out4) = feed(&mut ed, &[0x13], &ctx);
+    assert!(strip_ansi(&out4).contains("stone install doom"));
+
+    // Failed search displays `(failed reverse-i-search)` and Backspace recovers cleanly
+    let (_, out_fail) = feed(&mut ed, b"zzz", &ctx);
+    assert!(strip_ansi(&out_fail).contains("(failed reverse-i-search)"));
+    let (_, out_rec) = feed(&mut ed, &[0x7f, 0x7f, 0x7f], &ctx);
+    let last_rec = strip_ansi(out_rec.rsplit('\r').next().unwrap_or(""));
+    assert!(!last_rec.contains("failed"));
+    assert!(last_rec.contains("stone install doom"));
+    feed(&mut ed, &[0x07], &ctx);
 
     // Ctrl+R reverse search + Enter accepts and submits match
     let (evs, _) = feed(&mut ed, b"\x12caps\r", &ctx);
@@ -579,9 +635,10 @@ fn utf8_multibyte_editing_and_ctrl_r_search() {
     let mut search_seq = vec![0x12]; // Ctrl+R
     search_seq.extend_from_slice("日本".as_bytes());
     let (_, out) = feed(&mut ed, &search_seq, &ctx);
+    let plain = strip_ansi(&out);
     assert!(ed.is_searching());
-    assert!(out.contains("日本"));
-    assert!(out.contains("echo café 日本🚀"));
+    assert!(plain.contains("日本"));
+    assert!(plain.contains("echo café 日本🚀"));
 
     let (evs, _) = feed(&mut ed, b"\r", &ctx);
     assert_eq!(evs, vec![EditEvent::Submit("echo café 日本🚀".into())]);
@@ -632,7 +689,7 @@ fn modern_keybinds_word_jumps_kill_ring_yank_and_undo() {
     feed(&mut ed, &[0x19], &ctx);
     assert_eq!(ed.buffer(), "one two three ");
 
-    // Ctrl+_ (0x1f) undoes yank, then undoes Alt+D, then undoes Alt+Backspace!
+    // Ctrl+_ (0x1f) undoes yank, then undoes Alt+D, then undoes Alt+Backspace.
     feed(&mut ed, &[0x1f], &ctx);
     assert_eq!(ed.buffer(), " two three ");
     feed(&mut ed, &[0x1f], &ctx);

@@ -39,7 +39,8 @@ impl InitShellHost {
     /// Handle one `cairn.sh.v1` User-tier RPC SQE from the isolated `sh` domain.
     /// Returns `(reply_cqe, sak_triggered)`.
     pub(super) fn handle_sh_rpc_sqe(&mut self, sqe: Sqe, slab: SlabView) -> (Cqe, bool) {
-        self.handle_sh_rpc_sqe_with_priv(sqe, slab, false)
+        let caller_id = self.boot.domain_id;
+        self.handle_sh_rpc_sqe_with_priv(sqe, slab, false, caller_id)
     }
 
     /// Handle one `cairn.sh.v1` RPC SQE with explicit supervisor privilege (`is_admin = true`
@@ -49,6 +50,7 @@ impl InitShellHost {
         sqe: Sqe,
         mut slab: SlabView,
         is_admin: bool,
+        caller_id: u32,
     ) -> (Cqe, bool) {
         use cairn_svc::sh_rpc::{
             SH_EXEC_FLAG_CAPTURE_STDOUT, SH_HTTP_FLAG_TLS, SH_REQ_SLOT_IDX, SH_RESP_SLOT_IDX,
@@ -668,13 +670,20 @@ impl InitShellHost {
                                 }
                             } else if capture {
                                 self.exec_user_only_program(
+                                    caller_id,
                                     name,
                                     &arg_strs,
                                     &env_pairs,
                                     Some(&mut cap_buf),
                                 )
                             } else {
-                                self.exec_user_only_program(name, &arg_strs, &env_pairs, None)
+                                self.exec_user_only_program(
+                                    caller_id,
+                                    name,
+                                    &arg_strs,
+                                    &env_pairs,
+                                    None,
+                                )
                             };
                             match exec_res {
                                 Ok(opt_code) => {
@@ -874,7 +883,12 @@ impl InitShellHost {
                 } else {
                     let domains = self.list_domains();
                     let rec_size = core::mem::size_of::<cairn_svc::proc::ProcDomainRecord>();
-                    let max_resp = (sqe.args[0] as usize).min(slot_size);
+                    let req_max = if sqe.args[0] > 0 {
+                        sqe.args[0] as usize
+                    } else {
+                        sqe.len as usize
+                    };
+                    let max_resp = req_max.min(slot_size);
                     let mut out = Vec::with_capacity(max_resp);
                     for d in domains {
                         if out.len() + rec_size > max_resp {
@@ -924,6 +938,175 @@ impl InitShellHost {
                 } else {
                     self.shutdown(sqe.args[0] as u32)
                 }
+            }
+            sh_op::SAK_INBOX_LIST => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_INBOX_LIST",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let txt = self.sak_inbox.format_inbox_text();
+                    (reply_slab(txt.as_bytes()), false)
+                }
+            }
+            sh_op::SAK_INBOX_DECIDE => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_INBOX_DECIDE",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let req_id = sqe.args[0];
+                    let approve = sqe.args[1] != 0;
+                    let scope = sqe.args[2] as u8;
+                    match self.sak_inbox_decide(req_id, approve, scope) {
+                        Ok(txt) => (reply_slab(txt.as_bytes()), false),
+                        Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                    }
+                }
+            }
+            sh_op::SAK_GRANTS_LIST => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_GRANTS_LIST",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let txt = self.sak_inbox.format_grants_text();
+                    (reply_slab(txt.as_bytes()), false)
+                }
+            }
+            sh_op::SAK_CAP_LIST => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_CAP_LIST",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let txt = self.sak_cap_list_text();
+                    (reply_slab(txt.as_bytes()), false)
+                }
+            }
+            sh_op::SAK_CAP_SET => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_CAP_SET",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let parsed = (|| {
+                        let mut r = WireReader::new(&req_bytes);
+                        let path = String::from(r.read_str16()?);
+                        let caps = String::from(r.read_str16()?);
+                        Some((path, caps))
+                    })();
+                    match parsed {
+                        Some((path, caps)) => match self.sak_cap_set(&path, &caps) {
+                            Ok(txt) => (reply_slab(txt.as_bytes()), false),
+                            Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                        },
+                        None => (Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0), false),
+                    }
+                }
+            }
+            sh_op::SAK_CAP_REVOKE => {
+                if !is_admin {
+                    self.record_audit_event(
+                        cairn_svc::log_svc::AuditKind::CapDenied,
+                        "sh",
+                        "User sh attempted Admin-gated SAK_CAP_REVOKE",
+                    );
+                    (Cqe::simple(sqe.user_data, errno::ERR_PERM, 0), false)
+                } else {
+                    let target = (|| {
+                        let mut r = WireReader::new(&req_bytes);
+                        Some(String::from(r.read_str16()?))
+                    })();
+                    match target {
+                        Some(t) => match self.sak_cap_revoke(&t) {
+                            Ok(txt) => (reply_slab(txt.as_bytes()), false),
+                            Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                        },
+                        None => (Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0), false),
+                    }
+                }
+            }
+            sh_op::VOUCH_REQUEST => {
+                let scope = sqe.args[0] as u8;
+                let parsed = (|| {
+                    let mut r = WireReader::new(&req_bytes);
+                    let prog = String::from(r.read_str16()?);
+                    let argc = r.read_u16()? as usize;
+                    if argc > 64 {
+                        return None;
+                    }
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        args.push(String::from(r.read_str16()?));
+                    }
+                    let extra_caps = String::from(r.read_str16()?);
+                    Some((prog, args, extra_caps))
+                })();
+                match parsed {
+                    Some((prog, args, extra_caps)) => {
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        match self.vouch_request_impl(
+                            caller_id,
+                            &prog,
+                            &arg_refs,
+                            scope,
+                            &extra_caps,
+                        ) {
+                            Ok((req_id, state, caps_str)) => {
+                                let mut out = vec![0u8; 256 + caps_str.len()];
+                                let mut w = WireWriter::new(&mut out);
+                                if w.write_u64(req_id)
+                                    && w.write_u8(state)
+                                    && w.write_str16(&caps_str)
+                                {
+                                    let len = w.finish();
+                                    (reply_slab(&out[..len]), false)
+                                } else {
+                                    (Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0), false)
+                                }
+                            }
+                            Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                        }
+                    }
+                    None => (Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0), false),
+                }
+            }
+            sh_op::VOUCH_POLL => {
+                let req_id = sqe.args[0];
+                match self.vouch_poll_impl(caller_id, req_id) {
+                    Ok((state, granted_scope)) => (
+                        Cqe {
+                            user_data: sqe.user_data,
+                            result: state as i64,
+                            flags: 0,
+                            aux32: granted_scope as u32,
+                            aux64: 0,
+                        },
+                        false,
+                    ),
+                    Err(e) => (Cqe::simple(sqe.user_data, e, 0), false),
+                }
+            }
+            sh_op::VOUCH_CANCEL => {
+                let req_id = sqe.args[0];
+                self.vouch_cancel_impl(caller_id, req_id);
+                (Cqe::simple(sqe.user_data, errno::OK, 0), false)
             }
             sh_op::FS_MOUNT
             | sh_op::FS_UMOUNT

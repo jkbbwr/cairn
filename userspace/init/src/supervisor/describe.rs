@@ -6,7 +6,7 @@ use core::fmt::Write as _;
 
 use cairn_rt::RingProducer;
 use cairn_sh::{ShellHost, domain_state_name, iommu_kind_name, trust_tier_name};
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_svc::{BlkServiceClient, BrokerRecord, TtyServiceClient};
 use cairn_test::{
     CapId, SlabView, SystemRing, TrustTier, domain_state, errno, spawn_role, sqe_inspect_domain,
@@ -54,7 +54,16 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                elf_bytes,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, archive_elf);
+                    Ok(())
+                },
+            )
         };
         let (dom_cap, dom_id) = match spawn_res {
             Ok(v) => v,
@@ -115,9 +124,13 @@ impl InitShellHost {
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let mut buf = alloc::vec![0u8; 4096];
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            if let Ok(n) = svc.get(sys, "boot.tree", &mut buf) {
+            if let Ok(n) = svc.get(sys, "boot.tree", &mut buf)
+                && n > 0
+            {
                 buf.truncate(n);
-                if let Ok(text) = String::from_utf8(buf) {
+                if let Ok(text) = String::from_utf8(buf)
+                    && !text.trim().is_empty()
+                {
                     return Some(text);
                 }
             }
@@ -125,7 +138,9 @@ impl InitShellHost {
             && let Some(store) = self.store.as_mut()
             && let Some(meta) = store.find_by_name("boot.tree")
             && let Ok(bytes) = store.read_all(meta.id)
+            && !bytes.is_empty()
             && let Ok(text) = String::from_utf8(bytes)
+            && !text.trim().is_empty()
         {
             return Some(text);
         }

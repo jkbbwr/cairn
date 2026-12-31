@@ -1,6 +1,6 @@
 #![no_std]
 
-//! Zero-dependency `#![no_std]` + `alloc` read/write Linux `ext4` filesystem
+//! `#![no_std]` + `alloc` read/write Linux `ext4` filesystem
 //! over [`cairn_fs::BlockDevice`].
 //!
 //! Features:

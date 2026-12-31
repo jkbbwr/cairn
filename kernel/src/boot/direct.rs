@@ -283,7 +283,6 @@ fn subtract_reserved(
         }
 
         if res_start <= r_start && res_end >= r_end {
-            // Fully covered: remove region by shifting left.
             for j in i..(*count - 1) {
                 regions[j] = regions[j + 1];
             }
@@ -293,15 +292,13 @@ fn subtract_reserved(
         }
 
         if res_start <= r_start {
-            // Trim head.
             regions[i] = MemRegion::usable(res_end, r_end - res_end);
             i += 1;
         } else if res_end >= r_end {
-            // Trim tail.
             regions[i] = MemRegion::usable(r_start, res_start - r_start);
             i += 1;
         } else {
-            // Split in the middle into [r_start, res_start) and [res_end, r_end).
+            // Split into [r_start, res_start) and [res_end, r_end).
             regions[i] = MemRegion::usable(r_start, res_start - r_start);
             if *count < MAX_MEM_REGIONS {
                 for j in (i + 1..*count).rev() {
@@ -511,7 +508,7 @@ pub fn init_early(
 
                     let blob = unsafe { slice::from_raw_parts(dtb_va, totalsize) };
 
-                    // 1. Parse FDT memory reservation block.
+                    // Parse FDT memory reservation block.
                     let mut rsv_off = off_mem_rsvmap;
                     while rsv_off.saturating_add(16) <= totalsize {
                         let Some(addr) = read_u64_be(blob, rsv_off) else {
@@ -527,7 +524,7 @@ pub fn init_early(
                         rsv_off += 16;
                     }
 
-                    // 2. Walk FDT structure block.
+                    // Walk FDT structure block.
                     let struct_block = &blob[off_dt_struct..off_dt_struct + size_dt_struct];
                     let strings_block = &blob[off_dt_strings..off_dt_strings + size_dt_strings];
 
@@ -803,7 +800,6 @@ pub fn init_early(
         unpack_initrd(state, initrd_va, initrd_len);
     }
 
-    // Publish module pointer table.
     for i in 0..state.module_count {
         state.module_ptrs[i] = &state.modules[i] as *const LimineFile;
     }
@@ -813,7 +809,6 @@ pub fn init_early(
         modules: state.module_ptrs.as_ptr(),
     };
 
-    // Subtract all reserved physical ranges from discovered RAM regions.
     for &(r_start, r_end) in &reserved[..reserved_count] {
         subtract_reserved(&mut state.regions, &mut state.region_count, r_start, r_end);
     }

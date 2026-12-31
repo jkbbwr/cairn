@@ -102,18 +102,33 @@ impl Executor {
         }
     }
 
-    fn reset(&mut self) {
+    /// Resets executor state and returns dropped collections so `BlockOnGuard::drop` can
+    /// drop spawned task futures *after* releasing `EXECUTORS[slot].lock` (preventing
+    /// self-deadlock when a task's `Sleep`/`WaitCap`/`WaitNetRx`/`NextEvent` `Drop` impl
+    /// re-acquires the executor lock).
+    fn reset_take_dropped(
+        &mut self,
+    ) -> (
+        BTreeMap<usize, TaskSlot>,
+        BTreeMap<u64, TimerEntry>,
+        BTreeMap<u64, CapWaitEntry>,
+        Vec<(u64, u32, u64, Waker)>,
+        Vec<(u64, Waker)>,
+        Vec<(u64, bool, Waker)>,
+    ) {
         self.root_queued = false;
         self.ready_queue.clear();
-        self.tasks.clear();
-        self.timers.clear();
-        self.cap_waits.clear();
         self.completed_cap_waits.clear();
-        self.net_rx_waiters.clear();
-        self.net_accept_waiters.clear();
-        self.lifecycle_waiters.clear();
         self.cap_wait_cursor = 0;
         self.sim_now_ns = 0;
+        (
+            core::mem::take(&mut self.tasks),
+            core::mem::take(&mut self.timers),
+            core::mem::take(&mut self.cap_waits),
+            core::mem::take(&mut self.net_rx_waiters),
+            core::mem::take(&mut self.net_accept_waiters),
+            core::mem::take(&mut self.lifecycle_waiters),
+        )
     }
 
     fn enqueue(&mut self, id: TaskId) {
@@ -170,6 +185,27 @@ impl Executor {
 
     fn has_net_waiters(&self) -> bool {
         !self.net_rx_waiters.is_empty() || !self.net_accept_waiters.is_empty()
+    }
+
+    /// Snapshots a lock-free readiness bitmask of all waiting `conn_id`s so `park_until_event`'s
+    /// 512-iteration L1 spin never acquires `EXECUTORS[slot].lock` or allocates until a bit fires.
+    fn net_wait_interest(
+        &self,
+        now_ns: u64,
+    ) -> ([u64; cairn_svc::net::NET_READINESS_WORDS], bool, bool) {
+        let mut mask = [0u64; cairn_svc::net::NET_READINESS_WORDS];
+        let mut any_immediate = false;
+        let max_bits = cairn_svc::net::NET_READINESS_WORDS * 64;
+        for &(_, conn_id, deadline_ns, _) in &self.net_rx_waiters {
+            if deadline_ns <= now_ns || (conn_id as usize) >= max_bits {
+                any_immediate = true;
+            } else {
+                let idx = (conn_id as usize) / 64;
+                let bit = (conn_id as usize) & 63;
+                mask[idx] |= 1u64 << bit;
+            }
+        }
+        (mask, !self.net_accept_waiters.is_empty(), any_immediate)
     }
 
     fn has_lifecycle_waiters(&self) -> bool {
@@ -674,7 +710,11 @@ impl BlockOnGuard {
 
 impl Drop for BlockOnGuard {
     fn drop(&mut self) {
-        with_executor_slot(self.slot, |exec| exec.reset());
+        let dropped = with_executor_slot(self.slot, |exec| exec.reset_take_dropped());
+        // Drop spawned task futures and waiters OUTSIDE `EXECUTORS[slot].lock` so any
+        // future `Drop` impl (`Sleep`, `WaitCap`, `WaitNetRx`, `NextEvent`, etc.) can
+        // safely acquire the executor lock without self-deadlocking.
+        drop(dropped);
         REMOTE_WAKES[self.slot].clear();
         #[cfg(test)]
         {
@@ -695,7 +735,7 @@ fn park_until_event() {
         return;
     }
 
-    // 0. Check lock-free L1-cache `LifecycleMailbox` first (~2 ns, zero syscalls).
+    // 0. Check lock-free `LifecycleMailbox` first.
     if let Some(mb) = lifecycle_mailbox() {
         let ready = with_executor_slot(slot, |exec| exec.take_ready_lifecycle_wakers(mb));
         if !ready.is_empty() {
@@ -706,7 +746,7 @@ fn park_until_event() {
         }
     }
 
-    // 1. Check lock-free L1-cache socket readiness bitmap (~2 ns, zero syscalls).
+    // 1. Check lock-free socket readiness bitmap.
     let now = current_time_ns();
     if let Some(page) = net_readiness() {
         let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
@@ -733,25 +773,37 @@ fn park_until_event() {
         user_cap_count,
         has_more_caps,
         has_net_wait,
+        net_rx_mask,
+        want_net_accept,
+        net_immediate,
         has_lifecycle_wait,
     ) = with_executor_slot(slot, |exec| {
         // Reserve 1 of the 3 `OP_WAIT_ANY` slots for `CapId::SELF_SYSTEM_RING` so cross-VCore
         // `OP_VCORE_WAKE`, `net-svc` doorbells, and `LifecycleMailbox` wakeups are never masked
         // even when 3 or more distinct user capabilities are awaiting concurrently.
         let (caps, count, has_more) = exec.collect_wait_caps_limit(2);
+        let has_net = exec.has_net_waiters();
+        let (rx_mask, want_acc, imm) = if has_net {
+            exec.net_wait_interest(now)
+        } else {
+            ([0u64; cairn_svc::net::NET_READINESS_WORDS], false, false)
+        };
         (
             exec.earliest_deadline(),
             caps,
             count,
             has_more,
-            exec.has_net_waiters(),
+            has_net,
+            rx_mask,
+            want_acc,
+            imm,
             exec.has_lifecycle_waiters(),
         )
     });
 
     if has_live_runtime() {
-        // Short lock-free L1-cache spin on `NetReadinessPage` (~1.5 us) catches cross-core
-        // `net-svc` replies without starving sibling VCores on small SMP core counts.
+        // Short lock-free spin on `NetReadinessPage` catches cross-core
+        // `net-svc` replies without acquiring `EXECUTORS[slot].lock` or allocating until a bit fires.
         let armed_net_page = if has_net_wait { net_readiness() } else { None };
         let active_mb = if has_lifecycle_wait {
             lifecycle_mailbox()
@@ -759,16 +811,28 @@ fn park_until_event() {
             None
         };
         if let Some(page) = armed_net_page {
-            for _ in 0..512u32 {
+            for iter in 0..512u32 {
                 if drain_remote_wakes(slot) {
                     return;
                 }
-                let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
-                if !ready.is_empty() {
-                    for w in ready {
-                        w.wake();
+                let mut net_hit = (iter == 0 && net_immediate)
+                    || (want_net_accept && page.is_accept_ready());
+                if !net_hit {
+                    for (w, &m) in net_rx_mask.iter().enumerate() {
+                        if m != 0 && (page.rx_ready[w].load(Ordering::Acquire) & m) != 0 {
+                            net_hit = true;
+                            break;
+                        }
                     }
-                    return;
+                }
+                if net_hit {
+                    let ready = with_executor_slot(slot, |exec| exec.take_ready_net_wakers(page, now));
+                    if !ready.is_empty() {
+                        for w in ready {
+                            w.wake();
+                        }
+                        return;
+                    }
                 }
                 if let Some(mb) = active_mb
                     && mb.has_pending()
@@ -797,7 +861,7 @@ fn park_until_event() {
 
         // Strict Dekker barrier: pair with the SeqCst fence in `wake_encoded()` so either we
         // observe the remote wake in `REMOTE_WAKES[slot]` below (skipping `OP_WAIT_ANY`) OR the
-        // remote VCore's `OP_VCORE_WAKE` sets our freshly drained ActiveBitmap bit!
+        // remote VCore's `OP_VCORE_WAKE` sets our freshly drained ActiveBitmap bit.
         fence(Ordering::SeqCst);
 
         if drain_remote_wakes(slot)
@@ -1134,36 +1198,41 @@ pub fn block_on<F: Future>(fut: F) -> F::Output {
     loop {
         drain_remote_wakes(slot);
 
-        let next_id = with_executor_slot(slot, |exec| {
-            let id = exec.ready_queue.pop_front()?;
-            if id == TaskId::ROOT {
-                exec.root_queued = false;
-            } else if let Some(slot_entry) = exec.tasks.get_mut(&id.0) {
-                slot_entry.queued = false;
-            }
-            Some(id)
-        });
-
-        let Some(id) = next_id else {
-            park_until_event();
-            continue;
-        };
-
-        if id == TaskId::ROOT {
-            let mut cx = Context::from_waker(&root_waker);
-            if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
-                return output;
-            }
-            continue;
+        enum NextWork {
+            Empty,
+            Root,
+            Task(TaskId, Pin<Box<dyn Future<Output = ()>>>),
         }
 
-        // Take the spawned task future out of the executor before polling so it can freely
-        // call `spawn`, `wake`, `sleep_ns`, or channel operations without re-locking issues.
-        let maybe_task =
-            with_executor_slot(slot, |exec| exec.tasks.get_mut(&id.0).and_then(|s| s.future.take()));
+        let work = with_executor_slot(slot, |exec| loop {
+            let Some(id) = exec.ready_queue.pop_front() else {
+                return NextWork::Empty;
+            };
+            if id == TaskId::ROOT {
+                exec.root_queued = false;
+                return NextWork::Root;
+            }
+            if let Some(slot_entry) = exec.tasks.get_mut(&id.0) {
+                slot_entry.queued = false;
+                if let Some(fut) = slot_entry.future.take() {
+                    return NextWork::Task(id, fut);
+                }
+            }
+        });
 
-        let Some(mut task_fut) = maybe_task else {
-            continue;
+        let (id, mut task_fut) = match work {
+            NextWork::Empty => {
+                park_until_event();
+                continue;
+            }
+            NextWork::Root => {
+                let mut cx = Context::from_waker(&root_waker);
+                if let Poll::Ready(output) = root.as_mut().poll(&mut cx) {
+                    return output;
+                }
+                continue;
+            }
+            NextWork::Task(id, fut) => (id, fut),
         };
 
         let waker = make_waker(slot, id);

@@ -673,54 +673,74 @@ pub struct ResponseOptions<'a> {
     pub omit_content_length: bool,
 }
 
-/// Write a complete HTTP/1.1 response (status line, headers, and optional body) into `out`
-/// as a single contiguous byte buffer so callers transmit headers+body in one coalesced write.
-pub fn write_response_into(out: &mut Vec<u8>, opts: &ResponseOptions<'_>, body: &[u8]) {
-    out.clear();
-    let header_reserve = 256 + if opts.omit_body { 0 } else { body.len() };
-    if out.capacity() < header_reserve {
-        out.reserve(header_reserve - out.capacity());
-    }
+struct VecFmtWriter<'a>(&'a mut Vec<u8>);
 
-    let mut hdr = String::with_capacity(256);
-    let _ = write!(hdr, "HTTP/1.1 {}\r\n", opts.status);
+impl core::fmt::Write for VecFmtWriter<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Formats only the HTTP/1.1 response status line and headers directly into `out`
+/// (zero intermediate `String` heap allocation).
+pub fn write_response_headers_into(
+    out: &mut Vec<u8>,
+    opts: &ResponseOptions<'_>,
+    body_len: usize,
+) {
+    out.clear();
+    if out.capacity() < 256 {
+        out.reserve(256 - out.capacity());
+    }
+    let mut w = VecFmtWriter(out);
+    let _ = write!(w, "HTTP/1.1 {}\r\n", opts.status);
     if let Some(ct) = opts.content_type {
-        let _ = write!(hdr, "Content-Type: {ct}\r\n");
+        let _ = write!(w, "Content-Type: {ct}\r\n");
     }
     if !opts.omit_content_length {
-        let _ = write!(hdr, "Content-Length: {}\r\n", body.len());
+        let _ = write!(w, "Content-Length: {body_len}\r\n");
     }
     if opts.accept_ranges {
-        hdr.push_str("Accept-Ranges: bytes\r\n");
+        let _ = w.write_str("Accept-Ranges: bytes\r\n");
     }
     if let Some((span, total)) = opts.content_range {
         match span {
             Some((start, end)) => {
-                let _ = write!(hdr, "Content-Range: bytes {start}-{end}/{total}\r\n");
+                let _ = write!(w, "Content-Range: bytes {start}-{end}/{total}\r\n");
             }
             None => {
-                let _ = write!(hdr, "Content-Range: bytes */{total}\r\n");
+                let _ = write!(w, "Content-Range: bytes */{total}\r\n");
             }
         }
     }
     if let Some(etag) = opts.etag {
-        let _ = write!(hdr, "ETag: {etag}\r\n");
+        let _ = write!(w, "ETag: {etag}\r\n");
     }
     if !opts.extra_headers.is_empty() {
-        hdr.push_str(opts.extra_headers);
+        let _ = w.write_str(opts.extra_headers);
     }
     if opts.keep_alive {
         let _ = write!(
-            hdr,
+            w,
             "Connection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n",
             KEEPALIVE_TIMEOUT_SECS, MAX_KEEPALIVE_REQUESTS
         );
     } else {
-        hdr.push_str("Connection: close\r\n");
+        let _ = w.write_str("Connection: close\r\n");
     }
-    let _ = write!(hdr, "Server: {SERVER_HEADER}\r\n\r\n");
+    let _ = write!(w, "Server: {SERVER_HEADER}\r\n\r\n");
+}
 
-    out.extend_from_slice(hdr.as_bytes());
+/// Write a complete HTTP/1.1 response (status line, headers, and optional body) into `out`
+/// as a single contiguous byte buffer so callers transmit headers+body in one coalesced write.
+pub fn write_response_into(out: &mut Vec<u8>, opts: &ResponseOptions<'_>, body: &[u8]) {
+    let total_reserve = 256 + if opts.omit_body { 0 } else { body.len() };
+    if out.capacity() < total_reserve {
+        out.reserve(total_reserve - out.capacity());
+    }
+    write_response_headers_into(out, opts, body.len());
     if !opts.omit_body {
         out.extend_from_slice(body);
     }
@@ -751,6 +771,111 @@ pub fn write_simple_response_into(
         body,
     );
     status
+}
+
+/// Writes only the HTTP/1.1 headers for a borrowed entity into `out` and returns
+/// `(status, optional_borrowed_body_slice)` so callers can perform zero-copy vectored
+/// writes (`write_all_pair(&wbuf, body)`) straight into the network `BufferSlab`.
+#[allow(dead_code)]
+pub fn write_entity_response_split<'a>(
+    out: &mut Vec<u8>,
+    req: &ParsedRequest,
+    content_type: &'static str,
+    data: &'a [u8],
+    precomputed_etag: Option<&str>,
+    keep_alive: bool,
+) -> (&'static str, Option<&'a [u8]>) {
+    let omit_body = req.method == HttpMethod::Head;
+    let computed;
+    let etag: &str = match precomputed_etag {
+        Some(tag) => tag,
+        None => {
+            computed = compute_etag(data);
+            &computed
+        }
+    };
+
+    if let Some(ref inm) = req.if_none_match
+        && etag_matches_if_none_match(etag, inm)
+    {
+        write_response_headers_into(
+            out,
+            &ResponseOptions {
+                status: "304 Not Modified",
+                content_type: None,
+                etag: Some(etag),
+                accept_ranges: false,
+                content_range: None,
+                extra_headers: "",
+                keep_alive,
+                omit_body: true,
+                omit_content_length: true,
+            },
+            0,
+        );
+        return ("304 Not Modified", None);
+    }
+
+    if let Some(ref range_hdr) = req.range {
+        match parse_byte_range(range_hdr, data.len()) {
+            RangeResult::Satisfiable(ByteRange { start, end }) => {
+                let slice = &data[start..=end];
+                write_response_headers_into(
+                    out,
+                    &ResponseOptions {
+                        status: "206 Partial Content",
+                        content_type: Some(content_type),
+                        etag: Some(etag),
+                        accept_ranges: true,
+                        content_range: Some((Some((start, end)), data.len())),
+                        extra_headers: "",
+                        keep_alive,
+                        omit_body,
+                        omit_content_length: false,
+                    },
+                    slice.len(),
+                );
+                return ("206 Partial Content", if omit_body { None } else { Some(slice) });
+            }
+            RangeResult::Unsatisfiable => {
+                let msg = b"416 Range Not Satisfiable\n";
+                write_response_into(
+                    out,
+                    &ResponseOptions {
+                        status: "416 Range Not Satisfiable",
+                        content_type: Some("text/plain"),
+                        etag: None,
+                        accept_ranges: false,
+                        content_range: Some((None, data.len())),
+                        extra_headers: "",
+                        keep_alive,
+                        omit_body,
+                        omit_content_length: false,
+                    },
+                    msg,
+                );
+                return ("416 Range Not Satisfiable", None);
+            }
+            RangeResult::Invalid => {}
+        }
+    }
+
+    write_response_headers_into(
+        out,
+        &ResponseOptions {
+            status: "200 OK",
+            content_type: Some(content_type),
+            etag: Some(etag),
+            accept_ranges: true,
+            content_range: None,
+            extra_headers: "",
+            keep_alive,
+            omit_body,
+            omit_content_length: false,
+        },
+        data.len(),
+    );
+    ("200 OK", if omit_body { None } else { Some(data) })
 }
 
 /// Write a `GET`/`HEAD` entity response with full `ETag`/`If-None-Match` (`304`) and `Range` (`206`/`416`)

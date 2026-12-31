@@ -93,7 +93,7 @@ HOST_OUT="$BENCH_DIR/host.log"
 echo "[bench] Running native host baseline..."
 "$BENCH_DIR/bench-host" HOST > "$HOST_OUT"
 
-# 7. Run Cairn L0 + L1 + L2 inside QEMU (HVF native speed on Apple Silicon!)
+# 7. Run Cairn L0 + L1 + L2 inside QEMU (HVF on Apple Silicon, TCG fallback)
 CAIRN_OUT="$BENCH_DIR/cairn.log"
 ACCEL_ARGS=(-accel tcg -cpu cortex-a72)
 ACCEL_LABEL="QEMU TCG (emulated)"

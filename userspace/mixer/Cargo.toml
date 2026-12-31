@@ -12,7 +12,6 @@ path = "src/main.rs"
 cairn.workspace = true
 cairn-abi.workspace = true
 cairn-audio.workspace = true
-cairn-gpu.workspace = true
 cairn-rt.workspace = true
 cairn-svc.workspace = true
 
@@ -20,10 +19,5 @@ cairn-svc.workspace = true
 cairn-build.workspace = true
 
 [package.metadata.cairn]
-caps = "store:r"
-ui = "gui"
-label = "Volume Mixer"
-desc = "Master & stream volume"
-icon = "EQ"
+caps = "none"
 audio = "mixer"
-gui_args = "--gui"

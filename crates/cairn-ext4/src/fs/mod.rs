@@ -48,8 +48,8 @@ pub struct Ext4DirEntry {
     pub is_symlink: bool,
 }
 
-/// Number of 4 KiB blocks held in [`Ext4Volume`]'s write-through LRU block cache.
-pub const BLOCK_CACHE_ENTRIES: usize = 32;
+/// Number of 4 KiB metadata blocks held in [`Ext4Volume`]'s write-through LRU block cache.
+pub const BLOCK_CACHE_ENTRIES: usize = 256;
 
 struct BlockCacheEntry {
     pblk: u64,
@@ -58,32 +58,25 @@ struct BlockCacheEntry {
     data: Vec<u8>,
 }
 
-/// 32-entry write-through LRU block cache accelerating repeated metadata & directory reads.
+/// 256-entry indexed write-through LRU block cache accelerating repeated metadata & directory reads.
 pub(super) struct BlockCache {
     block_size: usize,
     clock: u64,
     hits: u64,
     misses: u64,
     entries: Vec<BlockCacheEntry>,
+    index: ::alloc::collections::BTreeMap<u64, usize>,
 }
 
 impl BlockCache {
     pub(super) fn new(block_size: usize) -> Self {
-        let mut entries = Vec::with_capacity(BLOCK_CACHE_ENTRIES);
-        for _ in 0..BLOCK_CACHE_ENTRIES {
-            entries.push(BlockCacheEntry {
-                pblk: 0,
-                last_used: 0,
-                valid: false,
-                data: vec![0u8; block_size],
-            });
-        }
         Self {
             block_size,
             clock: 0,
             hits: 0,
             misses: 0,
-            entries,
+            entries: Vec::new(),
+            index: ::alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -97,7 +90,7 @@ impl BlockCache {
         if dst.len() != self.block_size {
             return false;
         }
-        if let Some(idx) = self.entries.iter().position(|e| e.valid && e.pblk == pblk) {
+        if let Some(&idx) = self.index.get(&pblk) {
             let ts = self.tick();
             let entry = &mut self.entries[idx];
             entry.last_used = ts;
@@ -115,7 +108,7 @@ impl BlockCache {
             return;
         }
         let ts = self.tick();
-        if let Some(idx) = self.entries.iter().position(|e| e.valid && e.pblk == pblk) {
+        if let Some(&idx) = self.index.get(&pblk) {
             let entry = &mut self.entries[idx];
             entry.last_used = ts;
             entry.data.copy_from_slice(src);
@@ -124,14 +117,28 @@ impl BlockCache {
 
         let slot = if let Some(empty) = self.entries.iter().position(|e| !e.valid) {
             empty
+        } else if self.entries.len() < BLOCK_CACHE_ENTRIES {
+            let idx = self.entries.len();
+            self.entries.push(BlockCacheEntry {
+                pblk,
+                last_used: ts,
+                valid: true,
+                data: src.to_vec(),
+            });
+            self.index.insert(pblk, idx);
+            return;
         } else {
             // Evict least-recently-used slot.
-            self.entries
+            let victim = self
+                .entries
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(i, _)| i)
-                .unwrap_or(0)
+                .unwrap_or(0);
+            let old_pblk = self.entries[victim].pblk;
+            self.index.remove(&old_pblk);
+            victim
         };
 
         let entry = &mut self.entries[slot];
@@ -139,11 +146,12 @@ impl BlockCache {
         entry.last_used = ts;
         entry.valid = true;
         entry.data.copy_from_slice(src);
+        self.index.insert(pblk, slot);
     }
 
     pub(super) fn invalidate_block(&mut self, pblk: u64) {
-        if let Some(entry) = self.entries.iter_mut().find(|e| e.valid && e.pblk == pblk) {
-            entry.valid = false;
+        if let Some(idx) = self.index.remove(&pblk) {
+            self.entries[idx].valid = false;
         }
     }
 
@@ -151,6 +159,7 @@ impl BlockCache {
         for entry in &mut self.entries {
             entry.valid = false;
         }
+        self.index.clear();
     }
 
     pub(super) fn stats(&self) -> (u64, u64) {

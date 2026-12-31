@@ -477,6 +477,236 @@ impl ProcClient {
         }
     }
 
+    /// Spawns a concurrent child domain paired with a direct zero-copy SPSC IPC ring mapped
+    /// into the caller at `parent_ring_va`, returning [`super::ProcSpawnIpcReply`].
+    pub fn proc_spawn_ipc(
+        &mut self,
+        sys: &mut SystemRing,
+        name: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        parent_ring_va: u64,
+    ) -> Result<super::ProcSpawnIpcReply, i64> {
+        let slot_cap = self.rpc.slab().slot_size();
+        if self
+            .rpc
+            .slab()
+            .validate_range(PROC_DATA_SLOT_IDX, 0, super::ProcSpawnIpcReply::WIRE_LEN as u32)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let req_len = {
+            let Some(dst) = self.rpc.slab_mut().slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_cap)
+            else {
+                return Err(errno::ERR_INVAL);
+            };
+            let Some(n) = super::encode_proc_spawn_req(dst, name, args, env) else {
+                return Err(errno::ERR_INVAL);
+            };
+            n as u32
+        };
+
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::PROC_SPAWN_IPC,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            req_len,
+            [parent_ring_va, PROC_DATA_SLOT_IDX as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+        let mut raw = [0u8; super::ProcSpawnIpcReply::WIRE_LEN];
+        if (cqe.result as usize) < raw.len()
+            || !self.rpc.slab().read_into(PROC_DATA_SLOT_IDX, 0, &mut raw)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        super::ProcSpawnIpcReply::decode(&raw).ok_or(errno::ERR_INVAL)
+    }
+
+    /// Waits for (or terminates, when `flags & PROC_WAIT_FLAG_KILL != 0`) an async IPC child
+    /// domain created by [`Self::proc_spawn_ipc`], returning `(exit_code, faulted)`.
+    pub fn proc_wait_ipc(
+        &mut self,
+        sys: &mut SystemRing,
+        child_handle: u32,
+        flags: u64,
+    ) -> Result<(i32, bool), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::PROC_WAIT_IPC,
+                user_data: ud,
+                args: [child_handle as u64, flags, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 && cqe.aux32 == 0 {
+            Err(cqe.result)
+        } else {
+            Ok((cqe.result as i32, (cqe.aux32 & 1) != 0))
+        }
+    }
+
+    /// Submits a capability or binary-attestation request to `init`'s SAK Inbox
+    /// (`proc_op::PERM_REQUEST`), returning `(req_id, initial_state)`.
+    pub fn perm_request(
+        &mut self,
+        sys: &mut SystemRing,
+        cap_kind: u16,
+        scope: u8,
+        target: &str,
+        reason: &str,
+        binary_sha256: &[u8; 32],
+    ) -> Result<(u64, u8), i64> {
+        let slot_size = self.rpc.slab().slot_size() as usize;
+        let encoded_len = {
+            let dst = self
+                .rpc
+                .slab_mut()
+                .slot_slice_mut(PROC_REQ_SLOT_IDX, 0, slot_size as u32)
+                .ok_or(errno::ERR_INVAL)?;
+            crate::perm::encode_perm_req(dst, target, reason, binary_sha256)
+                .ok_or(errno::ERR_INVAL)?
+        };
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::PERM_REQUEST,
+            ud,
+            PROC_REQ_SLOT_IDX,
+            0,
+            encoded_len as u32,
+            [cap_kind as u64, scope as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok((cqe.result as u64, cqe.aux32 as u8))
+        }
+    }
+
+    /// Polls the SAK Inbox decision state for `req_id` (`proc_op::PERM_POLL`),
+    /// returning `(perm_state, granted_scope)`.
+    pub fn perm_poll(&mut self, sys: &mut SystemRing, req_id: u64) -> Result<(u8, u8), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::PERM_POLL,
+                user_data: ud,
+                args: [req_id, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok((cqe.result as u8, cqe.aux32 as u8))
+        }
+    }
+
+    /// Queries pending SAK Inbox requests into `out` (`proc_op::SAK_INBOX_LIST`,
+    /// requires `TrustTier::System` + `SYS_INSPECT`), returning the encoded byte length.
+    ///
+    /// Wire payload in `out[..len]`: `count: u16` followed by `count` records decodable via
+    /// [`super::decode_sak_inbox_entry`].
+    pub fn sak_inbox_list_raw(
+        &mut self,
+        sys: &mut SystemRing,
+        out: &mut [u8],
+    ) -> Result<usize, i64> {
+        if out.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
+        let dst_max = (out.len() as u32).min(self.rpc.slab().slot_size());
+        if self
+            .rpc
+            .slab()
+            .validate_range(PROC_DATA_SLOT_IDX, 0, dst_max)
+            .is_none()
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            proc_op::SAK_INBOX_LIST,
+            ud,
+            PROC_DATA_SLOT_IDX,
+            0,
+            0,
+            [PROC_DATA_SLOT_IDX as u64, dst_max as u64, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, PROC_DATA_SLOT_IDX)?;
+        let count = (cqe.result as usize).min(dst_max as usize);
+        if count > 0
+            && !self
+                .rpc
+                .slab()
+                .read_into(PROC_DATA_SLOT_IDX, 0, &mut out[..count])
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        Ok(count)
+    }
+
+    /// Approves or denies a pending SAK Inbox request (`proc_op::SAK_INBOX_DECIDE`,
+    /// requires `TrustTier::System` + `SYS_INSPECT`).
+    pub fn sak_inbox_decide(
+        &mut self,
+        sys: &mut SystemRing,
+        req_id: u64,
+        approve: bool,
+        scope: u8,
+    ) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::SAK_INBOX_DECIDE,
+                user_data: ud,
+                args: [req_id, u64::from(approve), scope as u64, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Requests a clean OS shutdown with `exit_code` (`proc_op::SHUTDOWN`,
+    /// requires `TrustTier::System` + `SYS_INSPECT`).
+    pub fn shutdown(&mut self, sys: &mut SystemRing, exit_code: u32) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: proc_op::SHUTDOWN,
+                user_data: ud,
+                args: [exit_code as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Notifies the supervisor of clean program termination with `code`.
     pub fn exit(&mut self, sys: &mut SystemRing, code: i64) -> Result<(), i64> {
         let ud = self.rpc.next_user_data();

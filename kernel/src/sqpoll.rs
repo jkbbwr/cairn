@@ -1,8 +1,8 @@
-//! Architecture-independent lock-free kernel `SQPOLL` worker registry (§4).
+//! Architecture-independent lock-free kernel `SQPOLL` worker registry.
 //!
 //! Allows a dedicated secondary core (e.g. Core 1) to continuously drain registered
-//! userspace SPSC rings with zero `ring_enter` traps and zero heap allocations on
-//! the polling hot path, while Core 0 safely registers/unregisters rings concurrently.
+//! userspace SPSC rings without `ring_enter` traps or heap allocations on the
+//! polling path, while Core 0 registers/unregisters rings concurrently.
 
 #![allow(dead_code)]
 
@@ -260,7 +260,7 @@ impl SqpollRegistry {
         }
     }
 
-    /// Polls all active rings once, servicing `OP_NOP` SQEs directly with zero traps.
+    /// Polls all active rings once, servicing `OP_NOP` SQEs directly without trapping.
     ///
     /// Non-`OP_NOP` entries are left queued for trap-based `ring_enter` execution.
     /// Returns the total number of SQEs serviced across all slots in this pass.

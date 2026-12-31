@@ -522,8 +522,9 @@ impl FrameAllocator {
         self.finalize_raw_regions(&mut raw, raw_count);
     }
 
-    /// Allocates a single zeroed 4 KiB physical frame in O(log N) worst-case (O(1) amortized) time.
-    pub fn alloc_frame(&mut self) -> Option<PhysAddr> {
+    /// Allocates a single unzeroed 4 KiB physical frame in O(log N) worst-case (O(1) amortized) time.
+    /// Callers must zero the returned frame before exposing it to userspace or page tables.
+    fn alloc_frame_raw(&mut self) -> Option<PhysAddr> {
         let mut order = 0usize;
         while order <= MAX_ORDER && self.free_lists[order].is_none() {
             order += 1;
@@ -545,26 +546,24 @@ impl FrameAllocator {
 
         self.write_tag(head_idx, TAG_ALLOCATED);
         self.free_frames -= 1;
-        unsafe {
-            ptr::write_bytes(self.frame_ptr(pa), 0, PAGE_SIZE);
-        }
         Some(PhysAddr(pa))
     }
 
-    /// Allocates `pages` physically contiguous, zeroed 4 KiB frames in O(log N) time.
-    ///
-    /// For `pages <= 1024` (4 MiB), allocates from the smallest non-empty buddy order
-    /// `>= ceil(log2(pages))`, splits down, and returns any exact excess trailing pages
-    /// back to the buddy free lists so zero memory is wasted.
-    ///
-    /// For `pages > 1024` (e.g. initial 8 MiB kernel heap), locates a contiguous run of
-    /// `MAX_ORDER` (4 MiB) free blocks and returns any excess trailing pages to the buddy lists.
-    pub fn alloc_contiguous(&mut self, pages: usize) -> Option<PhysAddr> {
+    /// Allocates a single zeroed 4 KiB physical frame in O(log N) worst-case (O(1) amortized) time.
+    pub fn alloc_frame(&mut self) -> Option<PhysAddr> {
+        let pa = self.alloc_frame_raw()?;
+        zero_pages_ptr(self.frame_ptr(pa.0), 1);
+        Some(pa)
+    }
+
+    /// Allocates `pages` physically contiguous, unzeroed 4 KiB frames in O(log N) time.
+    /// Callers must zero the returned frames before exposing them to userspace or page tables.
+    fn alloc_contiguous_raw(&mut self, pages: usize) -> Option<PhysAddr> {
         if pages == 0 {
             return None;
         }
         if pages == 1 {
-            return self.alloc_frame();
+            return self.alloc_frame_raw();
         }
         if self.free_frames < pages {
             return None;
@@ -602,9 +601,6 @@ impl FrameAllocator {
             }
 
             self.free_frames -= pages;
-            unsafe {
-                ptr::write_bytes(self.frame_ptr(pa), 0, pages * PAGE_SIZE);
-            }
             return Some(PhysAddr(pa));
         }
 
@@ -649,9 +645,6 @@ impl FrameAllocator {
                         }
 
                         self.free_frames -= pages;
-                        unsafe {
-                            ptr::write_bytes(self.frame_ptr(cursor), 0, pages * PAGE_SIZE);
-                        }
                         return Some(PhysAddr(cursor));
                     }
                 }
@@ -660,6 +653,20 @@ impl FrameAllocator {
         }
 
         None
+    }
+
+    /// Allocates `pages` physically contiguous, zeroed 4 KiB frames in O(log N) time.
+    ///
+    /// For `pages <= 1024` (4 MiB), allocates from the smallest non-empty buddy order
+    /// `>= ceil(log2(pages))`, splits down, and returns any exact excess trailing pages
+    /// back to the buddy free lists so zero memory is wasted.
+    ///
+    /// For `pages > 1024` (e.g. initial 8 MiB kernel heap), locates a contiguous run of
+    /// `MAX_ORDER` (4 MiB) free blocks and returns any excess trailing pages to the buddy lists.
+    pub fn alloc_contiguous(&mut self, pages: usize) -> Option<PhysAddr> {
+        let pa = self.alloc_contiguous_raw(pages)?;
+        zero_pages_ptr(self.frame_ptr(pa.0), pages);
+        Some(pa)
     }
 
     /// Returns a 4 KiB physical frame to the buddy allocator in O(log N) time,
@@ -800,16 +807,70 @@ pub fn init_regions(hhdm_offset: u64, regions: &[MemRegion]) {
         .init_from_regions(hhdm_offset, regions);
 }
 
+#[cfg(target_arch = "aarch64")]
+static DCZVA_STRIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Fast zeroing of `pages` page-aligned frames at HHDM pointer `ptr`, executed outside
+/// `GLOBAL_ALLOCATOR.lock()` so SMP allocators and IRQs are never blocked by bulk memset.
+/// Uses hardware `dc zva` on AArch64 when `DCZID_EL0.DZP == 0` to avoid write-allocate fills.
+#[inline]
+fn zero_pages_ptr(ptr: *mut u8, pages: usize) {
+    let total_bytes = pages * PAGE_SIZE;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut stride = DCZVA_STRIDE.load(Ordering::Relaxed);
+        if stride == 0 {
+            let dczid: u64;
+            unsafe {
+                core::arch::asm!("mrs {0}, dczid_el0", out(reg) dczid, options(nomem, nostack));
+            }
+            // Bit 4 (DZP) == 1 means `dc zva` is prohibited; bits [3:0] encode log2(words).
+            stride = if (dczid & (1 << 4)) != 0 {
+                1
+            } else {
+                let bs = (dczid & 0xF) as usize;
+                let bytes = 4usize.checked_shl(bs as u32).unwrap_or(0);
+                if bytes >= 16 && bytes <= PAGE_SIZE && bytes.is_power_of_two() {
+                    bytes
+                } else {
+                    1
+                }
+            };
+            DCZVA_STRIDE.store(stride, Ordering::Relaxed);
+        }
+        if stride >= 16 {
+            let mut cur = ptr as usize;
+            let end = cur + total_bytes;
+            while cur < end {
+                unsafe {
+                    core::arch::asm!("dc zva, {0}", in(reg) cur, options(nostack, preserves_flags));
+                }
+                cur += stride;
+            }
+            return;
+        }
+    }
+    unsafe {
+        ptr::write_bytes(ptr, 0, total_bytes);
+    }
+}
+
 /// Allocates a single zeroed 4 KiB physical frame from the global allocator.
+/// Zeroing runs outside `GLOBAL_ALLOCATOR.lock()` so IRQs stay enabled and SMP cores do not stall.
 #[inline]
 pub fn alloc_frame() -> Option<PhysAddr> {
-    GLOBAL_ALLOCATOR.lock().alloc_frame()
+    let pa = GLOBAL_ALLOCATOR.lock().alloc_frame_raw()?;
+    zero_pages_ptr(phys_to_virt(pa), 1);
+    Some(pa)
 }
 
 /// Allocates `pages` physically contiguous, zeroed 4 KiB frames from the global allocator.
+/// Zeroing runs outside `GLOBAL_ALLOCATOR.lock()` so IRQs stay enabled and SMP cores do not stall.
 #[inline]
 pub fn alloc_contiguous(pages: usize) -> Option<PhysAddr> {
-    GLOBAL_ALLOCATOR.lock().alloc_contiguous(pages)
+    let pa = GLOBAL_ALLOCATOR.lock().alloc_contiguous_raw(pages)?;
+    zero_pages_ptr(phys_to_virt(pa), pages);
+    Some(pa)
 }
 
 /// Frees a single 4 KiB physical frame back to the global allocator.

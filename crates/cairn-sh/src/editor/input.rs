@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use crate::highlight::{BOLD_CYAN, RESET};
+use crate::highlight::{BOLD_CYAN, BOLD_RED, BOLD_YELLOW, RESET};
 
 use super::{CompletionContext, EditEvent, EscState, LineEditor, MAX_UNDO, ReverseSearch, SAK_BYTE};
 
@@ -550,14 +550,29 @@ impl LineEditor {
 
     fn enter_reverse_search(&mut self, out: &mut String) {
         self.reset_utf8();
+        self.esc = EscState::Normal;
         let match_idx = self.find_history_match("", self.history.len());
         self.search = Some(ReverseSearch {
             query: String::new(),
             match_idx,
             saved_buf: self.buf.clone(),
             saved_cursor: self.cursor,
+            failed: false,
         });
         self.redraw_search(out);
+    }
+
+    /// Flush a pending bare `Esc` byte while inside reverse search (cancels search and
+    /// restores the pre-search edit buffer).
+    pub fn flush_pending_esc(&mut self, ctx: &CompletionContext, out: &mut String) {
+        if self.search.is_some() && self.esc == EscState::GotEsc {
+            self.esc = EscState::Normal;
+            if let Some(st) = self.search.take() {
+                self.buf = st.saved_buf;
+                self.cursor = st.saved_cursor;
+            }
+            self.redraw(ctx, out, true);
+        }
     }
 
     fn find_history_match(&self, query: &str, before_idx: usize) -> Option<usize> {
@@ -570,25 +585,132 @@ impl LineEditor {
         None
     }
 
+    fn find_history_match_forward(&self, query: &str, after_idx: usize) -> Option<usize> {
+        for i in after_idx..self.history.len() {
+            if query.is_empty() || self.history[i].contains(query) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// Accept the currently matched history entry (if any) into `self.buf`, exiting search
+    /// mode. Preserves `history_pos` at the matched index so Up/Down continues from there.
+    fn accept_search_match(&mut self) {
+        if let Some(st) = self.search.take() {
+            if let Some(idx) = st.match_idx
+                && let Some(cmd) = self.history.get(idx).cloned()
+            {
+                self.push_undo();
+                self.buf = cmd;
+                self.cursor = self.buf.len();
+                self.history_pos = Some(idx);
+            } else {
+                self.buf = st.saved_buf;
+                self.cursor = st.saved_cursor;
+            }
+        }
+    }
+
+    fn update_search_after_query_push(&mut self, out: &mut String) {
+        let (query, anchor) = {
+            let st = self.search.as_ref().unwrap();
+            let anchor = st
+                .match_idx
+                .map(|i| i.saturating_add(1))
+                .unwrap_or(self.history.len());
+            (st.query.clone(), anchor)
+        };
+        let found = self
+            .find_history_match(&query, anchor)
+            .or_else(|| self.find_history_match(&query, self.history.len()));
+        if let Some(st) = self.search.as_mut() {
+            st.match_idx = found;
+            st.failed = !st.query.is_empty() && found.is_none();
+        }
+        self.redraw_search(out);
+    }
+
     fn handle_search_byte(
         &mut self,
         byte: u8,
         ctx: &CompletionContext,
         out: &mut String,
     ) -> EditEvent {
+        // Handle escape sequences (arrow keys, Home/End, Alt-motions) inside reverse search
+        // so navigation keys accept the matched command instead of cancelling & leaking `[A`.
+        match core::mem::replace(&mut self.esc, EscState::Normal) {
+            EscState::Normal => {}
+            EscState::GotEsc => {
+                self.reset_utf8();
+                match byte {
+                    b'[' => {
+                        self.esc = EscState::GotCsi(Vec::new());
+                        return EditEvent::Continue;
+                    }
+                    b'O' => {
+                        self.esc = EscState::GotSs3;
+                        return EditEvent::Continue;
+                    }
+                    0x1b => {
+                        // Second Esc immediately cancels reverse search and restores draft.
+                        if let Some(st) = self.search.take() {
+                            self.buf = st.saved_buf;
+                            self.cursor = st.saved_cursor;
+                        }
+                        self.redraw(ctx, out, true);
+                        return EditEvent::Continue;
+                    }
+                    b'b' | b'B' | b'f' | b'F' | b'd' | b'D' | 0x7f | 0x08 => {
+                        // Alt word-motion/kill: accept match and dispatch normally.
+                        self.accept_search_match();
+                        self.esc = EscState::GotEsc;
+                        return self.handle_byte(byte, ctx, out);
+                    }
+                    _ => {
+                        // Standalone Esc followed by another key: cancel search and restore draft.
+                        if let Some(st) = self.search.take() {
+                            self.buf = st.saved_buf;
+                            self.cursor = st.saved_cursor;
+                        }
+                        self.redraw(ctx, out, true);
+                        return EditEvent::Continue;
+                    }
+                }
+            }
+            EscState::GotSs3 => {
+                self.reset_utf8();
+                self.accept_search_match();
+                match byte {
+                    b'A' => self.history_prev(),
+                    b'B' => self.history_next(),
+                    b'C' => self.move_right_or_accept(),
+                    b'D' => self.move_left(),
+                    b'H' => self.cursor = 0,
+                    b'F' => self.cursor = self.buf.len(),
+                    _ => {}
+                }
+                self.redraw(ctx, out, true);
+                return EditEvent::Continue;
+            }
+            EscState::GotCsi(mut params) => {
+                self.reset_utf8();
+                if (0x40..=0x7e).contains(&byte) {
+                    self.accept_search_match();
+                    self.dispatch_csi(&params, byte, ctx, out);
+                } else if params.len() < 8 {
+                    params.push(byte);
+                    self.esc = EscState::GotCsi(params);
+                }
+                return EditEvent::Continue;
+            }
+        }
+
         // Accept valid UTF-8 multibyte characters in reverse-search queries.
         if byte >= 0x80 {
             if let Some(ch) = self.feed_utf8_byte(byte) {
-                let query = {
-                    let st = self.search.as_mut().unwrap();
-                    st.query.push(ch);
-                    st.query.clone()
-                };
-                let found = self.find_history_match(&query, self.history.len());
-                if let Some(st) = self.search.as_mut() {
-                    st.match_idx = found;
-                }
-                self.redraw_search(out);
+                self.search.as_mut().unwrap().query.push(ch);
+                self.update_search_after_query_push(out);
             }
             return EditEvent::Continue;
         }
@@ -596,8 +718,14 @@ impl LineEditor {
         self.reset_utf8();
 
         match byte {
-            0x1b | 0x07 => {
-                // Esc or Ctrl+G: cancel reverse search and restore previous buffer.
+            0x1b => {
+                // Buffer ESC so CSI/SS3 arrow keys accept the match; standalone Esc cancels
+                // via `flush_pending_esc` timeout or a second Esc.
+                self.esc = EscState::GotEsc;
+                EditEvent::Continue
+            }
+            0x07 => {
+                // Ctrl+G: immediately cancel reverse search and restore previous buffer.
                 if let Some(st) = self.search.take() {
                     self.buf = st.saved_buf;
                     self.cursor = st.saved_cursor;
@@ -651,28 +779,45 @@ impl LineEditor {
             }
             b'\t' => {
                 // Tab: accept matched command into edit buffer without executing.
-                let st = self.search.take().unwrap();
-                if let Some(cmd) = st.match_idx.and_then(|i| self.history.get(i)) {
-                    self.buf = cmd.clone();
-                    self.cursor = self.buf.len();
-                } else {
-                    self.buf = st.saved_buf;
-                    self.cursor = st.saved_cursor;
-                }
+                self.accept_search_match();
                 self.redraw(ctx, out, true);
                 EditEvent::Continue
             }
+            0x01 | 0x02 | 0x05 | 0x06 | 0x0b | 0x15 | 0x17 => {
+                // Readline movement/edit keys accept the matched command and apply immediately.
+                self.accept_search_match();
+                self.handle_byte(byte, ctx, out)
+            }
             0x12 => {
-                // Ctrl+R again: step to the next older matching entry.
+                // Ctrl+R again: step to the next older matching entry, wrapping around to newest.
                 let (query, next_before) = {
                     let st = self.search.as_ref().unwrap();
                     let next_before = st.match_idx.unwrap_or(self.history.len());
                     (st.query.clone(), next_before)
                 };
-                if let Some(next_idx) = self.find_history_match(&query, next_before) {
-                    if let Some(st) = self.search.as_mut() {
-                        st.match_idx = Some(next_idx);
-                    }
+                let next_idx = self
+                    .find_history_match(&query, next_before)
+                    .or_else(|| self.find_history_match(&query, self.history.len()));
+                if let Some(st) = self.search.as_mut() {
+                    st.match_idx = next_idx;
+                    st.failed = !st.query.is_empty() && next_idx.is_none();
+                }
+                self.redraw_search(out);
+                EditEvent::Continue
+            }
+            0x13 => {
+                // Ctrl+S: step forward to the next newer matching entry, wrapping around to oldest.
+                let (query, next_after) = {
+                    let st = self.search.as_ref().unwrap();
+                    let next_after = st.match_idx.map(|i| i + 1).unwrap_or(0);
+                    (st.query.clone(), next_after)
+                };
+                let next_idx = self
+                    .find_history_match_forward(&query, next_after)
+                    .or_else(|| self.find_history_match_forward(&query, 0));
+                if let Some(st) = self.search.as_mut() {
+                    st.match_idx = next_idx;
+                    st.failed = !st.query.is_empty() && next_idx.is_none();
                 }
                 self.redraw_search(out);
                 EditEvent::Continue
@@ -687,21 +832,14 @@ impl LineEditor {
                 let found = self.find_history_match(&query, self.history.len());
                 if let Some(st) = self.search.as_mut() {
                     st.match_idx = found;
+                    st.failed = !st.query.is_empty() && found.is_none();
                 }
                 self.redraw_search(out);
                 EditEvent::Continue
             }
             0x20..=0x7e => {
-                let query = {
-                    let st = self.search.as_mut().unwrap();
-                    st.query.push(byte as char);
-                    st.query.clone()
-                };
-                let found = self.find_history_match(&query, self.history.len());
-                if let Some(st) = self.search.as_mut() {
-                    st.match_idx = found;
-                }
-                self.redraw_search(out);
+                self.search.as_mut().unwrap().query.push(byte as char);
+                self.update_search_after_query_push(out);
                 EditEvent::Continue
             }
             _ => EditEvent::Continue,
@@ -710,24 +848,62 @@ impl LineEditor {
 
     fn redraw_search(&self, out: &mut String) {
         let Some(st) = &self.search else { return };
+        let cols = self.term_cols.max(1);
+        let prev_row = self.last_cursor_row.get();
+        if prev_row > 0 {
+            let _ = write!(out, "\x1b[{prev_row}A");
+        }
+        out.push('\r');
+
+        let label = if st.failed && !st.query.is_empty() {
+            "(failed reverse-i-search)"
+        } else {
+            "(reverse-i-search)"
+        };
         let matched = st
             .match_idx
             .and_then(|i| self.history.get(i))
             .map(String::as_str)
             .unwrap_or("");
+
         if self.no_color {
-            let _ = write!(
-                out,
-                "\r(reverse-i-search)'{}': {}\x1b[K",
-                st.query, matched
-            );
+            let _ = write!(out, "{label}'{}': {matched}", st.query);
         } else {
-            let _ = write!(
-                out,
-                "\r{}(reverse-i-search){}'{}': {}{}\x1b[K",
-                BOLD_CYAN, RESET, st.query, matched, RESET
-            );
+            let label_color = if st.failed && !st.query.is_empty() {
+                BOLD_RED
+            } else {
+                BOLD_CYAN
+            };
+            let _ = write!(out, "{label_color}{label}{RESET}'{}': ", st.query);
+            if !st.query.is_empty()
+                && let Some(pos) = matched.find(&st.query)
+            {
+                let end = pos + st.query.len();
+                out.push_str(&matched[..pos]);
+                out.push_str(BOLD_YELLOW);
+                out.push_str(&matched[pos..end]);
+                out.push_str(RESET);
+                out.push_str(&matched[end..]);
+            } else {
+                out.push_str(matched);
+            }
+            out.push_str(RESET);
         }
+
+        // Clear to end of screen so wrapped tail rows from longer previous matches never linger.
+        out.push_str("\x1b[J");
+
+        let total_w = label.chars().count()
+            + 1
+            + st.query.chars().count()
+            + 3
+            + matched.chars().count();
+        let end_row = if total_w > 0 && total_w % cols == 0 {
+            total_w / cols - 1
+        } else {
+            total_w / cols
+        };
+        self.last_cursor_row.set(end_row);
     }
 }
 

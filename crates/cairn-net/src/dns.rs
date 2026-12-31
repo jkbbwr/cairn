@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` + `alloc` RFC 1035 DNS client codec over UDP port 53.
+//! `#![no_std]` + `alloc` RFC 1035 DNS client codec over UDP port 53.
 //!
 //! Encodes standard recursive `A` (`IN`) queries and parses DNS responses with full
 //! RFC 1035 §4.1.4 name-compression pointer support (`0xC0`) guarded against out-of-bounds
@@ -471,7 +471,7 @@ mod tests {
             0, 1, 0, 1, // A, IN
             0, 0, 0, 60, // TTL
             0, 4, // RDLENGTH = 4
-            10, 0, // truncated!
+            10, 0, // truncated
         ]);
         assert_eq!(parse_dns_response(&trunc, 10), Err(errno::ERR_INVAL));
     }

@@ -229,11 +229,22 @@ impl<const N: usize> SplitVirtqueue<N> {
         };
 
         let dma_va = transport.dma_va();
+        let avail_ptr = unsafe { dma_va.add(avail_off) as *mut VirtqAvail<N> };
+        // Suppress used-buffer interrupts by default so polling-mode VirtIO drivers do not
+        // assert shared legacy PCI INTx lines; interrupt-driven drivers opt in explicitly via
+        // `set_interrupts_enabled(true)`.
+        unsafe {
+            ptr::write_volatile(
+                ptr::addr_of_mut!((*avail_ptr).flags),
+                VIRTQ_AVAIL_F_NO_INTERRUPT,
+            );
+        }
+        dma_wmb();
         Ok(unsafe {
             Self::from_raw(
                 queue_idx,
                 dma_va.add(desc_off) as *mut VirtqDesc,
-                dma_va.add(avail_off) as *mut VirtqAvail<N>,
+                avail_ptr,
                 dma_va.add(used_off) as *const VirtqUsed<N>,
                 notify_addr,
             )

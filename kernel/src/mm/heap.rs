@@ -64,22 +64,34 @@ impl HeapInner {
         while !cur.is_null() {
             let block_start = cur as usize;
             let block_size = unsafe { (*cur).size };
-            let block_end = block_start + block_size;
+            let Some(block_end) = block_start.checked_add(block_size) else {
+                return null_mut();
+            };
 
             // User pointer sits right after a BlockHeader (or aligned further up).
-            let raw_user = block_start + HEADER_SIZE;
-            let user_addr = (raw_user + align - 1) & !(align - 1);
-            let alloc_end = (user_addr + req_size + HEADER_ALIGN - 1) & !(HEADER_ALIGN - 1);
+            // Use checked arithmetic so large layouts in higher-half HHDM can never wrap.
+            let Some(raw_user) = block_start.checked_add(HEADER_SIZE) else {
+                return null_mut();
+            };
+            let Some(aligned_sum) = raw_user.checked_add(align - 1) else {
+                return null_mut();
+            };
+            let user_addr = aligned_sum & !(align - 1);
+            let Some(end_raw) = user_addr
+                .checked_add(req_size)
+                .and_then(|v| v.checked_add(HEADER_ALIGN - 1))
+            else {
+                return null_mut();
+            };
+            let alloc_end = end_raw & !(HEADER_ALIGN - 1);
 
             if alloc_end <= block_end {
                 let next_block = unsafe { (*cur).next };
                 let prefix = user_addr - HEADER_SIZE - block_start;
                 let suffix = block_end - alloc_end;
 
-                // Determine replacement head for this slot.
                 let mut replacement = next_block;
 
-                // Create suffix free block if large enough.
                 if suffix >= HEADER_SIZE + HEADER_ALIGN {
                     let suf_hdr = alloc_end as *mut BlockHeader;
                     unsafe {
@@ -89,7 +101,7 @@ impl HeapInner {
                     replacement = suf_hdr;
                 }
 
-                // Keep ANY non-zero alignment prefix as a free block so zero bytes are leaked.
+                // Keep any non-zero alignment prefix as a free block so no bytes are leaked.
                 // Because `block_start`, `HEADER_SIZE`, and `align` are all multiples of
                 // `HEADER_ALIGN == HEADER_SIZE`, any non-zero `prefix` is `>= HEADER_SIZE` and
                 // holds a valid `BlockHeader` that coalesces back on `dealloc()`.

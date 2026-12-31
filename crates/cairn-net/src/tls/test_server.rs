@@ -537,7 +537,7 @@ impl LoopbackTls13Server {
                     && pt[2] == 0
                     && pt[3] == 1
                 {
-                    // Rotate server's receive keys upon client's KeyUpdate!
+                    // Rotate server's receive keys upon client's KeyUpdate.
                     let next_c = self.client_app_traffic.next_traffic_secret();
                     self.rx_keys = Some(TrafficKeys::from_traffic_secret(self.cipher_suite, &next_c));
                     self.client_app_traffic = next_c;

@@ -68,9 +68,11 @@ static CPU_SHOOTDOWN_ACK_GEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0)
 
 /// Cached TSC frequency in Hz (`0` until detected).
 static TSC_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+/// Precomputed fixed-point `(1_000_000_000 << 32) / TSC_FREQ_HZ` multiplier (`0` = uninitialized).
+static TSC_MULT_SHIFT32: AtomicU64 = AtomicU64::new(0);
 /// `true` iff `TSC_FREQ_HZ` was reported by CPUID leaf `0x15` or `0x16` (calibrated).
 static TSC_CALIBRATED: AtomicBool = AtomicBool::new(false);
-/// High-water mark enforcing cross-core monotonic `monotonic_ns()`.
+/// High-water mark enforcing cross-core monotonic `monotonic_ns()` on uncalibrated TCG guests.
 static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 
 #[repr(C, align(16))]
@@ -197,6 +199,13 @@ fn tsc_freq_hz() -> u64 {
         return cached;
     }
     let (detected, calibrated) = detect_tsc_freq_hz();
+    let m = ((1_000_000_000u128 << 32) + ((detected as u128) >> 1)) / (detected as u128);
+    let mult = if m > 0 && m < (u64::MAX as u128) {
+        m as u64
+    } else {
+        u64::MAX
+    };
+    TSC_MULT_SHIFT32.store(mult, Ordering::Relaxed);
     TSC_CALIBRATED.store(calibrated, Ordering::Release);
     TSC_FREQ_HZ.store(detected, Ordering::Release);
     detected
@@ -271,7 +280,6 @@ extern "C" fn cairn_x86_64_ap_rust_entry(cpu_id: u64) -> ! {
     super::cpu::enable_interrupts();
     cpu_per_cpu(cpu_idx).online.store(1, Ordering::Release);
 
-    // Jump to the registered secondary-CPU entry function.
     let entry_addr = AP_ENTRY_FN.load(Ordering::Acquire);
     if entry_addr != 0 {
         let entry: fn(u32) -> ! = unsafe { core::mem::transmute(entry_addr) };
@@ -400,17 +408,33 @@ pub fn handle_ipi() {
         .fetch_add(1, Ordering::Release);
 }
 
-/// Handles a `TLB_SHOOTDOWN_VECTOR` (`0xF1`) interrupt on the current CPU by capturing the
-/// active shootdown generation, flushing cached PCIDs/TLB, and publishing this CPU's ack generation.
+/// Handles a `TLB_SHOOTDOWN_VECTOR` (`0xF1`) interrupt (or inline poll while spinning
+/// with `IF = 0` on `SHOOTDOWN_LOCK`) by capturing the active shootdown generation,
+/// flushing cached PCIDs/TLB, and publishing this CPU's ack generation.
 #[inline]
 pub fn handle_tlb_shootdown() {
+    let me = super::cpu::current_cpu().cpu_id as usize;
+    let prev_ack = if me < MAX_CPUS {
+        CPU_SHOOTDOWN_ACK_GEN[me].load(Ordering::Acquire)
+    } else {
+        0
+    };
     // Capture generation and target ASID BEFORE flushing CR3 so this flush is only credited to
     // shootdowns whose page-table updates were already visible when the invalidation executed.
+    // Re-read generation afterward: if another shootdown overlapped or multiple generations
+    // elapsed since `prev_ack`, perform a full PCID/TLB flush so no ASID flush is ever missed.
     let shootdown_gen = SHOOTDOWN_GEN.load(Ordering::Acquire);
     let target_asid = SHOOTDOWN_TARGET_ASID.load(Ordering::Acquire);
+    let gen_after = SHOOTDOWN_GEN.load(Ordering::Acquire);
+    let effective_asid = if gen_after != shootdown_gen || shootdown_gen > prev_ack.saturating_add(1)
+    {
+        0
+    } else {
+        target_asid
+    };
     if super::user::is_pcid_enabled() {
-        if target_asid != 0 && super::user::is_invpcid_enabled() {
-            let pcid = super::vspace::pcid_for_asid(target_asid);
+        if effective_asid != 0 && super::user::is_invpcid_enabled() {
+            let pcid = super::vspace::pcid_for_asid(effective_asid);
             unsafe { super::vspace::invpcid_single_context(pcid) };
         } else {
             super::vspace::clear_local_cpu_pcids();
@@ -429,19 +453,23 @@ pub fn handle_tlb_shootdown() {
             write_cr3(cr3);
         }
     }
-    let me = super::cpu::current_cpu().cpu_id as usize;
     if me < MAX_CPUS {
         CPU_SHOOTDOWN_ACK_GEN[me].fetch_max(shootdown_gen, Ordering::Release);
     }
 }
 
-/// Sends `TLB_SHOOTDOWN_VECTOR` (`0xF1`) ONLY to online remote CPUs whose bits are set in
-/// `remote_mask` and waits (bounded) for those exact targets to acknowledge the generation.
+/// Sends `TLB_SHOOTDOWN_VECTOR` (`0xF1`) only to online remote CPUs whose bits are set in
+/// `remote_mask` and waits (bounded) for those targets to acknowledge the generation.
+///
+/// While spinning for `SHOOTDOWN_LOCK` (potentially with `IF = 0` inside an `IrqSpinLock`),
+/// services any pending incoming shootdown inline to guarantee deadlock freedom when two
+/// CPUs initiate cross-core TLB shootdowns simultaneously.
 fn send_targeted_shootdown_ipis(asid: u16, remote_mask: u64) {
     if remote_mask == 0 || online_cpu_count() <= 1 {
         return;
     }
 
+    let me = super::cpu::current_cpu().cpu_id as usize;
     let mut lock_spins = 0u64;
     let mut locked = false;
     while lock_spins < SHOOTDOWN_MAX_SPINS {
@@ -451,6 +479,13 @@ fn send_targeted_shootdown_ipis(asid: u16, remote_mask: u64) {
         {
             locked = true;
             break;
+        }
+        // Service any incoming shootdown targeted at us while `IF` may be disabled.
+        if me < MAX_CPUS
+            && CPU_SHOOTDOWN_ACK_GEN[me].load(Ordering::Acquire)
+                < SHOOTDOWN_GEN.load(Ordering::Acquire)
+        {
+            handle_tlb_shootdown();
         }
         core::hint::spin_loop();
         lock_spins += 1;
@@ -462,7 +497,6 @@ fn send_targeted_shootdown_ipis(asid: u16, remote_mask: u64) {
 
     SHOOTDOWN_TARGET_ASID.store(asid, Ordering::Release);
     let shootdown_gen = SHOOTDOWN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let me = super::cpu::current_cpu().cpu_id as usize;
     let mut sent_mask = 0u32;
 
     for cpu_id in 0..MAX_CPUS {
@@ -533,8 +567,8 @@ pub fn tlb_shootdown_all() {
 
 /// Performs an ASID/PCID-targeted TLB shootdown restricted to the CPUs in `cpu_mask`:
 /// - Always invalidates `asid`'s PCID across all CPUs' clean bitmaps and flushes locally.
-/// - Sends ZERO cross-CPU shootdown IPIs when `cpu_mask` has no remote bits set.
-/// - Otherwise sends `TLB_SHOOTDOWN_VECTOR` IPIs ONLY to CPUs in `cpu_mask` (excluding self).
+/// - Sends no cross-CPU shootdown IPIs when `cpu_mask` has no remote bits set.
+/// - Otherwise sends `TLB_SHOOTDOWN_VECTOR` IPIs only to CPUs in `cpu_mask` (excluding self).
 #[inline]
 pub fn tlb_shootdown_asid_mask(asid: u16, cpu_mask: u64) {
     if asid == 0 {
@@ -580,12 +614,24 @@ pub fn tlb_shootdown_asid(asid: u16) {
 }
 
 /// Returns monotonic elapsed nanoseconds derived from `rdtsc` and CPUID `0x15`/`0x16`
-/// TSC frequency (with 2000 MHz fallback).
+/// TSC frequency using fixed-point `(tsc * mult) >> 32` multiplication (zero `u128` division).
 #[inline]
 pub fn monotonic_ns() -> u64 {
     let tsc = read_tsc();
-    let freq = tsc_freq_hz();
-    let raw_ns = (((tsc as u128) * 1_000_000_000u128) / (freq as u128)) as u64;
+    let mut mult = TSC_MULT_SHIFT32.load(Ordering::Relaxed);
+    if mult == 0 {
+        let _ = tsc_freq_hz();
+        mult = TSC_MULT_SHIFT32.load(Ordering::Relaxed);
+    }
+    let raw_ns = if mult != 0 && mult != u64::MAX {
+        (((tsc as u128) * (mult as u128)) >> 32) as u64
+    } else {
+        let freq = tsc_freq_hz();
+        (((tsc as u128) * 1_000_000_000u128) / (freq as u128)) as u64
+    };
+    if TSC_CALIBRATED.load(Ordering::Relaxed) {
+        return raw_ns;
+    }
     let prev = LAST_MONOTONIC_NS.fetch_max(raw_ns, Ordering::AcqRel);
     if raw_ns >= prev { raw_ns } else { prev }
 }

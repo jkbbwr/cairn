@@ -93,12 +93,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize demand-zero heap before building device tables.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Attach bootstrap SPSC service ring (pre-mapped or via BOOTSTRAP_ENDPOINT).
     let Some(mut server) = attach_bootstrap_or_endpoint(
         &boot,
         &mut sys,
@@ -109,14 +107,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 2);
     };
 
-    // 3. Map Ring-0 read-only ClockVdsoPage for zero-syscall hotplug event timestamps.
     let mut clock = ClockVdso::map(&mut sys, &mut next_ud).with_fallback(1_000_000, 1_000);
 
-    // 4. Initialize engine with default Cairn driver rules & perform initial PCIe scan.
     let mut engine = DevEngine::with_default_rules();
     enumerate_initial_pci_devices(&mut sys, &mut next_ud, &mut clock, &mut engine);
 
-    // 5. Serve `cairn.dev.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     let is_privileged = true;
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});

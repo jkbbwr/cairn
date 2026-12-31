@@ -1,0 +1,27 @@
+[package]
+name = "cairn-gtop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gtop"
+path = "src/main.rs"
+
+[dependencies]
+cairn.workspace = true
+cairn-abi.workspace = true
+cairn-gpu.workspace = true
+cairn-rt.workspace = true
+cairn-svc.workspace = true
+
+[build-dependencies]
+cairn-build.workspace = true
+
+[package.metadata.cairn]
+tier = "system"
+caps = "sys"
+ui = "gui"
+label = "System Monitor"
+desc = "Live CPU, RAM & domains"
+icon = "▤"

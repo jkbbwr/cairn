@@ -11,7 +11,7 @@ use cairn_sh::{
     ShellTapSnapshot,
 };
 use cairn_svc::LifecycleEvent;
-use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_test::{
     CapId, Console, FlightRecord, TestSuite, TrustTier, enter_flags, errno, iommu_kind, ring_enter,
     sqe_cap_revoke, sqe_flags, sqe_sys_info, sqe_system_shutdown, sys_info_query,
@@ -32,7 +32,7 @@ impl InitShellHost {
     /// Gracefully notify and revoke all tracked non-`init`, non-core-service domains (user
     /// domains, `sh`, `term`, background spawned workloads) and their quota caps before tearing
     /// down core `boot.tree` services and hardware devices.
-    fn stop_tracked_user_domains(&mut self) {
+    fn stop_tracked_user_domains(&mut self) -> Vec<CapId> {
         // Post `LifecycleEvent::Shutdown` to background jobs with a mailbox and give them a
         // brief drain window before forced teardown.
         let bg_caps: Vec<CapId> = self.bg_jobs.iter().map(|j| j.dom_cap).collect();
@@ -86,13 +86,21 @@ impl InitShellHost {
         }
         self.tracked = remaining;
 
+        let mut pending_quotas = Vec::new();
         for dom in to_stop {
             let ud_d = self.alloc_ud();
             let _ = self.submit(sqe_cap_revoke(dom.cap_id, sqe_flags::FORCE_CASCADE, ud_d));
             if let Some(qcap) = dom.quota_cap {
-                let ud_q = self.alloc_ud();
-                let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
+                pending_quotas.push(qcap);
             }
+        }
+        pending_quotas
+    }
+
+    fn revoke_pending_quotas(&mut self, quotas: Vec<CapId>) {
+        for qcap in quotas {
+            let ud_q = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(qcap, sqe_flags::FORCE_CASCADE, ud_q));
         }
     }
 }
@@ -286,10 +294,20 @@ impl ShellHost for InitShellHost {
         let elf_bytes = self.load_elf_bytes(elf_name).ok_or(errno::ERR_INVAL)?;
         let quota_slot = self.split_quota_auto(quota_bytes)?;
 
+        let debug_name = alias.unwrap_or(elf_name);
         let cfg = SpawnConfig::standalone(quota_slot, tier);
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                &elf_bytes,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, debug_name);
+                    Ok(())
+                },
+            )
         };
         let (cap_id, domain_id) = match spawn_res {
             Ok(v) => v,
@@ -319,6 +337,8 @@ impl ShellHost for InitShellHost {
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
             is_core_service: false,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
         Ok((assigned_alias, cap_id, domain_id))
     }
@@ -760,6 +780,35 @@ impl ShellHost for InitShellHost {
         self.audio_cmd_impl(args)
     }
 
+    fn sak_inbox_list(&mut self) -> Result<String, i64> {
+        Ok(self.sak_inbox.format_inbox_text())
+    }
+
+    fn sak_inbox_decide(
+        &mut self,
+        req_id: u64,
+        approve: bool,
+        scope: u8,
+    ) -> Result<String, i64> {
+        InitShellHost::sak_inbox_decide(self, req_id, approve, scope)
+    }
+
+    fn sak_grants_list(&mut self) -> Result<String, i64> {
+        Ok(self.sak_inbox.format_grants_text())
+    }
+
+    fn sak_cap_list(&mut self) -> Result<String, i64> {
+        Ok(self.sak_cap_list_text())
+    }
+
+    fn sak_cap_set(&mut self, path: &str, caps_spec: &str) -> Result<String, i64> {
+        InitShellHost::sak_cap_set(self, path, caps_spec)
+    }
+
+    fn sak_cap_revoke(&mut self, target: &str) -> Result<String, i64> {
+        InitShellHost::sak_cap_revoke(self, target)
+    }
+
     fn net_info(&mut self) -> Result<ShellNetInfo, i64> {
         self.net_info_impl()
     }
@@ -882,7 +931,7 @@ impl ShellHost for InitShellHost {
     }
 
     fn run_self_tests(&mut self) -> (u32, u32, u32) {
-        // Release autostarted services and mounted PCI/IOMMU drivers so all 23 tests own
+        // Release autostarted services and mounted PCI/IOMMU drivers so integration tests own
         // IRQs, IPC groups, and PCI devices cleanly.
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
@@ -898,11 +947,12 @@ impl ShellHost for InitShellHost {
     }
 
     fn shutdown(&mut self, exit_code: u32) -> ! {
-        // Stop `fb-svc` FIRST so it unmaps all shared GUI client `MemoryObject` surfaces,
-        // then kill GUI clients while their `FB_RING_VA` pages stay mapped, and finally
-        // revoke `CAP_FB_SVC_QUOTA` and the remaining boot.tree services.
+        // 1. Quiesce and shut down `fb-svc` FIRST (unmapping all client surface MemoryObjects
+        //    while keeping `CAP_FB_SVC_QUOTA` alive so live GUI clients never fault on peer
+        //    ring pages), then stop user domains, then revoke quotas and finish `fb-svc` cleanup.
         let pending_fb = self.shutdown_fb_svc_first();
-        self.stop_tracked_user_domains();
+        let pending_quotas = self.stop_tracked_user_domains();
+        self.revoke_pending_quotas(pending_quotas);
         self.finish_fb_svc_shutdown(pending_fb);
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();
@@ -918,7 +968,8 @@ impl ShellHost for InitShellHost {
 
     fn reboot(&mut self) -> ! {
         let pending_fb = self.shutdown_fb_svc_first();
-        self.stop_tracked_user_domains();
+        let pending_quotas = self.stop_tracked_user_domains();
+        self.revoke_pending_quotas(pending_quotas);
         self.finish_fb_svc_shutdown(pending_fb);
         self.shutdown_boot_tree_services();
         self.shutdown_all_devices();

@@ -379,14 +379,21 @@ pub unsafe fn invpcid_all_context() {
     }
 }
 
-/// Allocates the next non-zero logical ASID (bounded to 12-bit PCIDs `1..=4095` when
-/// `CR4.PCIDE` is active), flushing TLBs on generation rollover.
-pub fn alloc_asid(next_asid: &mut u16) -> u16 {
-    let max_asid = if super::user::is_pcid_enabled() {
+/// Returns the maximum non-zero hardware ASID/PCID supported on this CPU.
+#[inline]
+pub fn max_hw_asid() -> u16 {
+    if super::user::is_pcid_enabled() {
         MAX_PCID
     } else {
         u16::MAX
-    };
+    }
+}
+
+/// Allocates the next non-zero logical ASID (bounded to 12-bit PCIDs `1..=4095` when
+/// `CR4.PCIDE` is active), flushing TLBs on generation rollover.
+#[allow(dead_code)]
+pub fn alloc_asid(next_asid: &mut u16) -> u16 {
+    let max_asid = max_hw_asid();
     if *next_asid == 0 || *next_asid > max_asid {
         super::smp::tlb_shootdown_all();
         *next_asid = 1;
@@ -473,6 +480,72 @@ impl VSpace {
                 unsafe { invpcid_single_context(pcid) };
             }
         }
+    }
+
+    /// False on x86_64 because cross-CPU TLB shootdowns require APIC IPIs via `shootdown_domain_tlb`.
+    pub const UNMAP_RANGE_BROADCASTS_TLB: bool = false;
+
+    /// Returns `true` iff the 2 MiB PD slot covering 2 MiB-aligned `va` is completely unmapped.
+    pub fn is_2m_slot_empty(&self, va: u64) -> bool {
+        if (va & HUGE_PAGE_MASK) != 0 || va >= USER_VA_LIMIT {
+            return false;
+        }
+        let mem = KernelPtMem;
+        let mut table_pa = self.root_phys.0;
+        for level in (2..4).rev() {
+            let entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, level));
+            if !X86UserPtConfig::is_branch(entry, level) {
+                return (entry & PTE_PRESENT) == 0;
+            }
+            table_pa = X86UserPtConfig::entry_addr(entry, level);
+        }
+        let pd_entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, 1));
+        (pd_entry & PTE_PRESENT) == 0
+    }
+
+    /// Maps up to `count` contiguous 4 KiB pages starting at `(base_va, base_pa)` within a
+    /// single PT page table, stopping before any already-present PTE.
+    pub fn map_4k_batch_unmapped(
+        &mut self,
+        base_va: u64,
+        base_pa: PhysAddr,
+        count: usize,
+        flags: MapFlags,
+    ) -> Result<usize, i64> {
+        if count == 0
+            || (base_va & PAGE_OFFSET_MASK) != 0
+            || !base_pa.is_aligned()
+            || base_va.checked_add((count * PAGE_SIZE) as u64).is_none_or(|e| e > USER_VA_LIMIT)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let start_idx = pt_walk::va_level_index(base_va, 0);
+        let max_in_pt = (512 - start_idx).min(count);
+        let va_2m_base = base_va & !HUGE_PAGE_MASK;
+        let mut mem = KernelPtMem;
+        let pt_pa = pt_walk::walk_to_l0_alloc::<X86UserPtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            4,
+            base_va,
+            false,
+            || {
+                invlpg(va_2m_base);
+                self.invalidate_self_pcid();
+            },
+        )?;
+        let leaf_flags = Self::encode_leaf_flags(flags);
+        let mut mapped = 0usize;
+        while mapped < max_in_pt {
+            let idx = start_idx + mapped;
+            if (mem.read_entry(pt_pa, idx) & PTE_PRESENT) != 0 {
+                break;
+            }
+            let pa = base_pa.0 + (mapped * PAGE_SIZE) as u64;
+            mem.write_entry(pt_pa, idx, (pa & PHYS_ADDR_MASK) | leaf_flags);
+            mapped += 1;
+        }
+        Ok(mapped)
     }
 
     /// Maps a single 4 KiB physical frame `pa` at lower-half virtual address `va` with `flags`.
@@ -642,7 +715,50 @@ impl VSpace {
                 },
             )?;
         }
-        pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
+        let mut any_cleared = false;
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if cur_va >= USER_VA_LIMIT {
+                break;
+            }
+            if (pages - i) >= 512 && (cur_va & HUGE_PAGE_MASK) == 0 {
+                if pt_walk::unmap_2m_walk::<X86UserPtConfig, _>(
+                    &mut mem,
+                    self.root_phys.0,
+                    4,
+                    cur_va,
+                )
+                .is_some()
+                {
+                    invlpg(cur_va);
+                    any_cleared = true;
+                    i += 512;
+                    continue;
+                }
+            }
+            let va_2m_base = cur_va & !HUGE_PAGE_MASK;
+            if let Some(Unmap4kOutcome::Cleared4k(_)) =
+                pt_walk::unmap_4k_walk_fallible::<X86UserPtConfig, _>(
+                    &mut mem,
+                    self.root_phys.0,
+                    4,
+                    cur_va,
+                    false,
+                    || {
+                        invlpg(va_2m_base);
+                        self.invalidate_self_pcid();
+                    },
+                )?
+            {
+                invlpg(cur_va);
+                any_cleared = true;
+            }
+            i += 1;
+        }
+        if any_cleared {
+            self.invalidate_self_pcid();
+        }
         Ok(())
     }
 

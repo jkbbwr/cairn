@@ -167,6 +167,25 @@ impl TcpStream {
         })
     }
 
+    /// Write two slices (`head` followed by `tail`) in a single direct `net-svc` slab RPC
+    /// when `head.len() + tail.len() <= slab.slot_size()`, avoiding intermediate concatenation.
+    pub fn write_pair(&mut self, head: &[u8], tail: &[u8]) -> Result<usize> {
+        if self.closed {
+            return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
+        }
+        if let Some(res) =
+            with_net_direct(|net, sys| net.tcp_send_pair(sys, self.conn_id, head, tail))
+        {
+            return Ok(res?);
+        }
+        let sent_head = self.write(head)?;
+        if sent_head < head.len() || tail.is_empty() {
+            return Ok(sent_head);
+        }
+        let sent_tail = self.write(tail)?;
+        Ok(sent_head + sent_tail)
+    }
+
     /// Write the entire buffer to the stream across as many chunks as needed.
     pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
         while !buf.is_empty() {
@@ -327,6 +346,7 @@ pub struct TlsStream {
     stream: TcpStream,
     tls: Tls13Client,
     rx_buf: Vec<u8>,
+    rx_pos: usize,
 }
 
 impl TlsStream {
@@ -365,9 +385,28 @@ impl TlsStream {
         let client_hello = tls.build_client_hello();
         stream.write_all(&client_hello)?;
 
+        const MAX_HANDSHAKE_RETRIES: usize = 16_384;
         let mut wire = [0u8; 4096];
+        let mut empty_retries = 0usize;
         while !tls.is_established() {
-            let n = stream.read(&mut wire)?;
+            let n = match stream.read(&mut wire) {
+                Ok(n) => {
+                    empty_retries = 0;
+                    n
+                }
+                Err(Error::Errno(e))
+                    if e == cairn_abi::errno::ERR_AGAIN
+                        || e == cairn_abi::errno::ERR_TIMEOUT =>
+                {
+                    empty_retries += 1;
+                    if empty_retries >= MAX_HANDSHAKE_RETRIES {
+                        return Err(Error::Errno(cairn_abi::errno::ERR_TIMEOUT));
+                    }
+                    crate::std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 return Err(Error::Errno(cairn_abi::errno::ERR_INVAL));
             }
@@ -380,6 +419,7 @@ impl TlsStream {
             stream,
             tls,
             rx_buf: Vec::new(),
+            rx_pos: 0,
         })
     }
 
@@ -394,19 +434,49 @@ impl TlsStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        if !self.rx_buf.is_empty() {
-            let n = buf.len().min(self.rx_buf.len());
-            buf[..n].copy_from_slice(&self.rx_buf[..n]);
-            self.rx_buf.drain(..n);
+        if self.rx_pos < self.rx_buf.len() {
+            let avail = self.rx_buf.len() - self.rx_pos;
+            let n = buf.len().min(avail);
+            buf[..n].copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + n]);
+            self.rx_pos += n;
+            if self.rx_pos == self.rx_buf.len() {
+                self.rx_buf.clear();
+                self.rx_pos = 0;
+            }
             return Ok(n);
         }
         if self.tls.state() == TlsState::Closed {
             return Ok(0);
         }
 
+        // First drain any application bytes already buffered inside the TLS state machine
+        // (e.g. records coalesced in the same TCP segment as `Finished` or a previous read).
+        let (buffered_app, buffered_closed) = self.tls.process_app_bytes(&[])?;
+        if !buffered_app.is_empty() {
+            let take = buf.len().min(buffered_app.len());
+            buf[..take].copy_from_slice(&buffered_app[..take]);
+            if take < buffered_app.len() {
+                self.rx_buf.extend_from_slice(&buffered_app[take..]);
+            }
+            return Ok(take);
+        }
+        if buffered_closed {
+            return Ok(0);
+        }
+
         let mut wire = [0u8; 4096];
-        for _ in 0..256 {
-            let n = self.stream.read(&mut wire)?;
+        for _ in 0..4096 {
+            let n = match self.stream.read(&mut wire) {
+                Ok(n) => n,
+                Err(Error::Errno(e))
+                    if e == cairn_abi::errno::ERR_AGAIN
+                        || e == cairn_abi::errno::ERR_TIMEOUT =>
+                {
+                    crate::std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 let (app, _closed) = self.tls.process_app_bytes(&[])?;
                 if app.is_empty() {

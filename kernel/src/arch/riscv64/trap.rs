@@ -489,7 +489,7 @@ extern "C" fn cairn_s_trap_handler(tf: &mut TrapFrame) {
         pc: tf.sepc,
         fault_addr_label: "STVAL",
         fault_addr: tf.stval,
-        sp: tf.x[2],
+        sp: tf.x[1],
         flags_label: "SSTATUS",
         flags: tf.sstatus,
     });

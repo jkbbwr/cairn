@@ -1709,7 +1709,7 @@ mod tests {
         ctrl.set_mq_pairs(3).expect("ctrl set_mq_pairs(3)");
         assert_eq!(ctrl.active_queue_pairs(), 3);
 
-        // Verify independent RX/TX on queue pair 2 (disjoint DMA region!).
+        // Verify independent RX/TX on queue pair 2 (disjoint DMA region).
         let qp2_base = 2 * QUEUE_PAIR_DMA_STRIDE;
         let payload = [0x42u8; 24];
         qpairs[2].send_frame(&payload).expect("qp2 send_frame");

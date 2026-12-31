@@ -70,7 +70,7 @@ pub fn init() {
             mmio_write32(gicr + GICR_IPRIORITYR + i * 4, 0x8080_8080);
         }
 
-        // Enable Non-Secure Physical Timer PPI (INTID 30).
+        // Enable EL1 Virtual Timer PPI (INTID 27).
         mmio_write32(gicr + GICR_ISENABLER0, 1u32 << super::timer::TIMER_PPI_INTID);
 
         // Enable ICC system register interface (ICC_SRE_EL1.SRE = 1).

@@ -1,4 +1,4 @@
-//! Read-only per-domain telemetry page and lock-free overwriting flight recorder (§9).
+//! Read-only per-domain telemetry page and lock-free overwriting flight recorder.
 
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -15,7 +15,7 @@ pub mod flight_event {
     pub const CAP_REVOKE: u16 = 8;
 }
 
-/// Kernel-updated, userspace read-only telemetry page (1 page = 4096 bytes, §9).
+/// Kernel-updated, userspace read-only telemetry page (1 page = 4096 bytes).
 #[repr(C, align(4096))]
 pub struct DomainTelemetry {
     pub domain_id: AtomicU32,
@@ -55,7 +55,7 @@ impl DomainTelemetry {
     }
 }
 
-/// Compact 32-byte flight-recorder event tuple (§9).
+/// Compact 32-byte flight-recorder event tuple.
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlightRecord {
@@ -70,7 +70,7 @@ pub struct FlightRecord {
 /// Number of 32-byte records fitting in a single 4 KiB [`FlightRecorderPage`] after the 64B header.
 pub const FLIGHT_RECORDER_SLOTS: usize = 126;
 
-/// Lock-free overwriting per-domain flight-recorder ring occupying exactly one 4 KiB page (§9).
+/// Lock-free overwriting per-domain flight-recorder ring occupying exactly one 4 KiB page.
 ///
 /// Producers overwrite slots monotonically without ever stalling; asynchronous tracers
 /// detect dropped records by comparing their private read cursor against `write_seq`.
@@ -125,6 +125,39 @@ impl FlightRecorderPage {
             slot_ptr.write_volatile(rec);
         }
         self.write_seq.store(seq.wrapping_add(1), Ordering::Release);
+        self.writer_lock.store(0, Ordering::Release);
+    }
+
+    /// Appends a slice of records under a single `writer_lock` acquisition without
+    /// per-record modulo division.
+    #[inline]
+    pub fn record_batch(&self, recs: &[FlightRecord]) {
+        if recs.is_empty() {
+            return;
+        }
+        while self
+            .writer_lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.writer_lock.load(Ordering::Relaxed) != 0 {
+                core::hint::spin_loop();
+            }
+        }
+        let seq = self.write_seq.load(Ordering::Relaxed);
+        let mut idx = (seq as usize) % FLIGHT_RECORDER_SLOTS;
+        let base_ptr = &raw const self.records as *mut FlightRecord;
+        for &rec in recs {
+            unsafe {
+                base_ptr.add(idx).write_volatile(rec);
+            }
+            idx += 1;
+            if idx == FLIGHT_RECORDER_SLOTS {
+                idx = 0;
+            }
+        }
+        self.write_seq
+            .store(seq.wrapping_add(recs.len() as u64), Ordering::Release);
         self.writer_lock.store(0, Ordering::Release);
     }
 

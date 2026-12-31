@@ -202,6 +202,29 @@ impl HardwareState {
     }
 }
 
+/// Enables or disables legacy PCI INTx delivery (`PCI_COMMAND.INTX_DISABLE`) for the
+/// enumerated PCI device at `dev_idx`.
+pub fn set_pci_device_intx(dev_idx: usize, enabled: bool) -> bool {
+    with_hardware_state(|st| {
+        if st.ecam_virt.is_null() {
+            return false;
+        }
+        let Some(dev) = st.devices.get(dev_idx) else {
+            return false;
+        };
+        if dev.bus < st.ecam_start_bus
+            || (dev.bus - st.ecam_start_bus) >= st.ecam_mapped_buses
+        {
+            return false;
+        }
+        // SAFETY: `st.ecam_virt` covers `st.ecam_mapped_buses` starting at `st.ecam_start_bus`.
+        unsafe {
+            crate::hw::pci::set_device_intx(st.ecam_virt, st.ecam_start_bus, dev, enabled);
+        }
+        true
+    })
+}
+
 impl Default for HardwareState {
     fn default() -> Self {
         Self::empty()

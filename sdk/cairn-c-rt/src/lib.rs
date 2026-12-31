@@ -548,21 +548,34 @@ mod bare_metal {
         }
     }
 
-    /// Freestanding `strlen` for C/C++ callers and `core::ffi::CStr`.
+    /// Freestanding word-wise `strlen` for C/C++ callers and `core::ffi::CStr`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
-        let p = s.cast::<u8>();
-        let mut n = 0usize;
+        let start = s.cast::<u8>();
+        let mut p = start;
         unsafe {
-            while core::ptr::read_volatile(p.add(n)) != 0 {
-                n += 1;
+            while ((p as usize) & 7) != 0 {
+                if *p == 0 {
+                    return p.offset_from(start) as usize;
+                }
+                p = p.add(1);
+            }
+            const LO_MASK: u64 = 0x0101_0101_0101_0101;
+            const HI_MASK: u64 = 0x8080_8080_8080_8080;
+            loop {
+                let w = *(p as *const u64);
+                let has_zero = w.wrapping_sub(LO_MASK) & !w & HI_MASK;
+                if has_zero != 0 {
+                    return (p.offset_from(start) as usize)
+                        + (has_zero.trailing_zeros() as usize >> 3);
+                }
+                p = p.add(8);
             }
         }
-        n
     }
 
     /// Freestanding `memcpy` (non-overlapping).
-    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides fast `mem_fast`.
+    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides `mem_fast`.
     #[cfg(not(all(
         target_os = "none",
         any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")
@@ -582,7 +595,7 @@ mod bare_metal {
     }
 
     /// Freestanding `memmove` (overlap-safe).
-    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides fast `mem_fast`.
+    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides `mem_fast`.
     #[cfg(not(all(
         target_os = "none",
         any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")
@@ -614,7 +627,7 @@ mod bare_metal {
     }
 
     /// Freestanding `memset`.
-    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides fast `mem_fast`.
+    /// On bare-metal `aarch64`, `x86_64`, and `riscv64`, `cairn-std` provides `mem_fast`.
     #[cfg(not(all(
         target_os = "none",
         any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")
@@ -633,20 +646,36 @@ mod bare_metal {
         dst
     }
 
-    /// Freestanding `memcmp`.
+    /// Freestanding word-wise `memcmp`.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> c_int {
-        let pa = a.cast::<u8>();
-        let pb = b.cast::<u8>();
-        let mut i = 0usize;
+        let mut pa = a.cast::<u8>();
+        let mut pb = b.cast::<u8>();
+        let mut rem = n;
         unsafe {
-            while i < n {
-                let av = core::ptr::read_volatile(pa.add(i));
-                let bv = core::ptr::read_volatile(pb.add(i));
+            while rem >= 8 {
+                let wa = core::ptr::read_unaligned(pa as *const u64);
+                let wb = core::ptr::read_unaligned(pb as *const u64);
+                if wa != wb {
+                    let diff = wa ^ wb;
+                    let byte_idx = (diff.trailing_zeros() >> 3) as usize;
+                    let av = *pa.add(byte_idx);
+                    let bv = *pb.add(byte_idx);
+                    return (av as c_int) - (bv as c_int);
+                }
+                pa = pa.add(8);
+                pb = pb.add(8);
+                rem -= 8;
+            }
+            while rem > 0 {
+                let av = *pa;
+                let bv = *pb;
                 if av != bv {
                     return (av as c_int) - (bv as c_int);
                 }
-                i += 1;
+                pa = pa.add(1);
+                pb = pb.add(1);
+                rem -= 1;
             }
         }
         0

@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Pure `#![no_std]` RFC-compliant SSH-2 protocol server library (`cairn-ssh`).
+//! `#![no_std]` SSH-2 protocol server library (`cairn-ssh`).
 //!
 //! Zero `std` dependency; built exclusively on `core`, `alloc`, and `cairn-crypto`:
 //! - **Wire codec (`wire`)**: RFC 4251 §5 big-endian primitives, `mpint`, `name-list`,
@@ -170,6 +170,7 @@ pub struct SshServer {
     rx_buf: Vec<u8>,
     rx_pos: usize,
     tx_buf: Vec<u8>,
+    deferred_tx: Vec<Vec<u8>>,
     events: VecDeque<SshEvent>,
 }
 
@@ -242,6 +243,7 @@ impl SshServer {
             rx_buf: Vec::with_capacity(4096),
             rx_pos: 0,
             tx_buf,
+            deferred_tx: Vec::new(),
             events: VecDeque::new(),
         }
     }
@@ -438,9 +440,31 @@ impl SshServer {
     }
 
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        let msg_type = payload.first().copied().unwrap_or(0);
+        // RFC 4253 §7.1: after sending SSH_MSG_KEXINIT for a rekey and before sending
+        // SSH_MSG_NEWKEYS, only transport-control (1..=4) and KEX (20..=49) packets may
+        // be transmitted on the wire; defer connection/userauth packets until NEWKEYS.
+        let in_tx_rekey = self.initial_kex_complete
+            && (self.pending_rekey_kexinit.is_some()
+                || matches!(self.kex_phase, KexPhase::AwaitEcdhInit { .. }));
+        if in_tx_rekey && !matches!(msg_type, 1..=4 | 20..=49) {
+            self.deferred_tx.push(payload.to_vec());
+            return Ok(());
+        }
         if let Err(e) = self.codec.encode_packet(payload, &mut self.tx_buf) {
             self.closed = true;
             return Err(e);
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_tx(&mut self) -> Result<(), SshError> {
+        if self.deferred_tx.is_empty() {
+            return Ok(());
+        }
+        let queued = core::mem::take(&mut self.deferred_tx);
+        for pkt in queued {
+            self.send_packet(&pkt)?;
         }
         Ok(())
     }
@@ -750,6 +774,9 @@ impl SshServer {
             pending_rx_cipher: c2s_cipher,
             negotiated,
         };
+        // TX rekey is now complete (NEWKEYS sent + new cipher installed): flush any
+        // connection-layer packets deferred during rekeying per RFC 4253 §7.1.
+        self.flush_deferred_tx()?;
         Ok(())
     }
 
@@ -1194,7 +1221,7 @@ mod tests {
         client.send(&mut server, bad_signed.as_slice());
         assert_eq!(client.recv(&mut server)[0], msg::USERAUTH_FAILURE);
 
-        // 6. Valid signed publickey -> USERAUTH_SUCCESS!
+        // 6. Valid signed publickey -> USERAUTH_SUCCESS.
         let good_sig = ed25519_sign(&client_seed, &sign_payload);
         let mut good_signed = SshWriter::new();
         good_signed.write_u8(msg::USERAUTH_REQUEST);

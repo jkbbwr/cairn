@@ -824,12 +824,12 @@ mod tests {
         assert!(rsa_verify_pss_sha256(&pk, TEST_MSG, &sig_pss256, 32));
         assert!(rsa_verify_pss_sha384(&pk, TEST_MSG, &sig_pss384, 48));
 
-        // Wrong salt length rejected!
+        // Wrong salt length rejected.
         assert!(!rsa_verify_pss_sha256(&pk, TEST_MSG, &sig_pss256, 20));
         assert!(!rsa_verify_pss_sha256(&pk, TEST_MSG, &sig_pss256, 31));
         assert!(!rsa_verify_pss_sha384(&pk, TEST_MSG, &sig_pss384, 32));
 
-        // Cross-algorithm (PKCS#1 sig passed to PSS verifier, and vice versa) rejected!
+        // Cross-algorithm (PKCS#1 sig passed to PSS verifier, and vice versa) rejected.
         assert!(!rsa_verify_pss_sha256(
             &pk,
             TEST_MSG,
@@ -838,7 +838,7 @@ mod tests {
         ));
         assert!(!rsa_verify_pkcs1v15_sha256(&pk, TEST_MSG, &sig_pss256));
 
-        // 1-bit tampered PSS signatures rejected!
+        // 1-bit tampered PSS signatures rejected.
         let mut bad256 = sig_pss256.clone();
         bad256[255] ^= 0x01;
         assert!(!rsa_verify_pss_sha256(&pk, TEST_MSG, &bad256, 32));
@@ -847,11 +847,11 @@ mod tests {
         bad384[42] ^= 0x10;
         assert!(!rsa_verify_pss_sha384(&pk, TEST_MSG, &bad384, 48));
 
-        // Malformed padding (zero/all-0xFF) rejected!
+        // Malformed padding (zero/all-0xFF) rejected.
         assert!(!rsa_verify_pss_sha256(&pk, TEST_MSG, &vec![0u8; 256], 32));
         assert!(!rsa_verify_pss_sha256(&pk, TEST_MSG, &vec![0xFFu8; 256], 32));
 
-        // Real 4096-bit RSA-PSS SHA-256 signature exercises full 64-limb Montgomery capacity!
+        // Real 4096-bit RSA-PSS SHA-256 signature exercises full 64-limb Montgomery capacity.
         let pk4096 = rsa_parse_spki_pubkey(&hex(RSA4096_PUB_HEX)).expect("parse RSA-4096");
         assert_eq!(pk4096.mod_bits, 4096);
         assert_eq!(pk4096.modulus_bytes(), 512);

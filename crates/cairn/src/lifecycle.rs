@@ -1,7 +1,7 @@
 //! Capability-native supervisor-to-application lifecycle events (`cairn::lifecycle`).
 //!
 //! Backed by the cache-line-aligned [`LifecycleMailbox`] at the tail of `BufferSlab` slot 15
-//! and woken instantaneously via the process's existing `Doorbell` + `OP_WAIT_ANY` reactor.
+//! and woken via the process's existing `Doorbell` + `OP_WAIT_ANY` reactor.
 //!
 //! Applications never need to poll stdin or timers to detect `Ctrl+C`, graceful `stop`,
 //! live `reload`, hot-swap `upgrade`, `memory_pressure`, or host `shutdown`:

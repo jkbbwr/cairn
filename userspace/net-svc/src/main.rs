@@ -6,7 +6,7 @@
 //!
 //! Features:
 //! - Isolated `VSpace` and native hardware `IommuDomain`.
-//! - Multi-VCore VirtIO-Net Multiqueue (`VIRTIO_NET_F_MQ`) with zero-overhead single-queue
+//! - Multi-VCore VirtIO-Net Multiqueue (`VIRTIO_NET_F_MQ`) with single-queue
 //!   fallback when the NIC advertises 1 queue pair.
 //! - Per-client monotonically attenuated network capabilities ([`NetPolicy`]) enforced on
 //!   every client request (`ERR_PERM` on violation).
@@ -18,7 +18,7 @@ extern crate alloc;
 mod dns_bridge;
 mod mq;
 
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::panic::PanicInfo;
@@ -62,7 +62,26 @@ const NET_IRQ_WATCH_IDX: u64 = 2;
 const DESCRIBE_MAX_LEN: u32 = 1024;
 
 const DEFAULT_NET_POLLS: usize = 4096;
+/// Maximum poll iterations an untrusted direct client may request in a single RPC
+/// (prevents a malicious client from passing `u64::MAX` and stalling `net-svc` for all other domains).
+const MAX_DIRECT_CLIENT_POLLS: usize = DEFAULT_NET_POLLS;
+/// Upper bound for trusted supervisor polls (supports slow-TCG ping/connect tests).
+const MAX_SUPERVISOR_POLLS: usize = 500_000;
 const SYS_UD_DOORBELL_BASE: u64 = 0x9E00_0000_0000_0000;
+
+#[inline]
+fn clamp_net_polls(caller: ClientKey, requested: u64, default_if_zero: bool) -> usize {
+    let raw = if requested == 0 && default_if_zero {
+        DEFAULT_NET_POLLS as u64
+    } else {
+        requested
+    };
+    let cap = match caller {
+        ClientKey::Supervisor => MAX_SUPERVISOR_POLLS as u64,
+        ClientKey::Direct(_) => MAX_DIRECT_CLIENT_POLLS as u64,
+    };
+    raw.min(cap) as usize
+}
 const FAIL_MARKER_BASE: u64 = 0xDEAD_BEEF_0000_0A00;
 
 fn iommu_name(kind: u32) -> &'static str {
@@ -144,7 +163,7 @@ fn write_describe(
 }
 
 /// Parses `"http[s]://host[:port][/path]"` (including bracketed IPv6 literals such as
-/// `http://[::1]:8080/path`) or legacy bare `"host[:port][/path]"` into
+/// `http://[::1]:8080/path`) or bare `"host[:port][/path]"` into
 /// `(is_tls, host, literal_ip, port, path)`.
 fn parse_http_target<'a>(
     url: &'a str,
@@ -414,6 +433,7 @@ fn sync_single_client_readiness(
     global_rx: &[u64; NET_READINESS_WORDS],
     sys: &mut SystemRing,
     allow_wake: bool,
+    queued_rings: &mut usize,
 ) {
     if let Some(page) = client_readiness(client)
         && st.router.sync_client_readiness(
@@ -424,12 +444,21 @@ fn sync_single_client_readiness(
         )
         && client.db_cap != CapId::INVALID
     {
-        let _ = sys.submit_sync(Sqe {
+        let sqe = Sqe {
             opcode: opcode::OP_DOORBELL_RING,
             cap_or_grant: client.db_cap.raw(),
             user_data: bump_ud(&mut st.next_ud),
             ..Sqe::default()
-        });
+        };
+        if sys.push_sqe(sqe).is_ok() {
+            *queued_rings += 1;
+        } else {
+            let _ = sys.submit();
+            let _ = sys.drain_cq(|_| {});
+            if sys.push_sqe(sqe).is_ok() {
+                *queued_rings += 1;
+            }
+        }
     }
 }
 
@@ -453,11 +482,24 @@ fn sync_readiness_pages(
         .as_ref()
         .map_or([0u64; NET_READINESS_WORDS], |net| *net.tcp_rx_ready_words());
 
+    let mut queued_rings = 0usize;
     if let Some((active_idx, active)) = active_client {
-        sync_single_client_readiness(st, active_idx, active, &global_rx, sys, false);
+        sync_single_client_readiness(
+            st,
+            active_idx,
+            active,
+            &global_rx,
+            sys,
+            false,
+            &mut queued_rings,
+        );
     }
     for (idx, client) in clients.iter_enumerated() {
-        sync_single_client_readiness(st, idx, client, &global_rx, sys, true);
+        sync_single_client_readiness(st, idx, client, &global_rx, sys, true, &mut queued_rings);
+    }
+    if queued_rings > 0 {
+        let _ = sys.submit();
+        let _ = sys.drain_cq(|_| {});
     }
 }
 
@@ -478,9 +520,25 @@ struct NetState {
     requests_served: u64,
     supervisor_http: (u64, Vec<u8>),
     client_http: [(u64, Vec<u8>); MAX_NET_CLIENTS],
+    /// Tracks exclusive UDP local-port ownership so an untrusted direct client cannot
+    /// sniff or spoof another client's UDP datagrams.
+    udp_port_owners: BTreeMap<u16, ClientKey>,
 }
 
 impl NetState {
+    fn claim_udp_port(&mut self, port: u16, caller: ClientKey) -> bool {
+        if port == 0 {
+            return true;
+        }
+        if let Some(&owner) = self.udp_port_owners.get(&port) {
+            if owner == caller || caller == ClientKey::Supervisor {
+                return true;
+            }
+            return false;
+        }
+        self.udp_port_owners.insert(port, caller);
+        true
+    }
     #[inline]
     fn http_cache(&self, caller: ClientKey) -> Option<&(u64, Vec<u8>)> {
         match caller {
@@ -720,6 +778,7 @@ fn detach_direct_client(
     st.client_policies[slot_idx] = NetPolicy::full();
     st.client_http[slot_idx] = (0, Vec::new());
     let client_key = ClientKey::Direct(slot_idx);
+    st.udp_port_owners.retain(|_, owner| *owner != client_key);
     let conn_cap = st.stack.as_ref().map_or(0, NetStack::tcp_conn_capacity);
     let owned_before: Vec<usize> = (0..conn_cap)
         .filter(|&cid| st.router.conn_owner(cid) == Some(client_key))
@@ -809,8 +868,8 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
-    // Map the kernel's read-only Clock vDSO page so TCP RTT/RTO/TIME_WAIT timers and PING6
-    // RTT measurements run on real monotonic clocks (~2 ns read, zero syscall overhead).
+    // Map the kernel's read-only Clock vDSO page for monotonic TCP RTT/RTO/TIME_WAIT
+    // and PING6 timers without per-read syscalls.
     let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     // 3. Probe and initialize VirtIO-PCI modern NIC with multiqueue (`VIRTIO_NET_F_MQ`)
@@ -866,6 +925,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }) && claim.result >= 0
             {
                 let cap = CapId(claim.result as u32);
+                let _ = net.device().ack_isr();
                 if let Ok(watch) = sys.submit_sync(Sqe {
                     opcode: opcode::OP_WATCH_ADD,
                     cap_or_grant: cap.raw(),
@@ -907,6 +967,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         requests_served: 0,
         supervisor_http: (0, Vec::new()),
         client_http: core::array::from_fn(|_| (0, Vec::new())),
+        udp_port_owners: BTreeMap::new(),
     };
     let mut clients = NetClientTable::new(CLIENT_SLOT_CONFIG);
 
@@ -1109,11 +1170,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else {
                     let seq = sqe.args[1] as u16;
-                    let polls = if sqe.args[2] == 0 {
-                        DEFAULT_NET_POLLS
-                    } else {
-                        sqe.args[2] as usize
-                    };
+                    let polls = clamp_net_polls(caller, sqe.args[2], true);
                     let res = match st.stack.as_mut() {
                         Some(net) => match net.ping(dst_ip, seq, polls, yield_vcore) {
                             Ok(echoed) => echoed as i64,
@@ -1132,11 +1189,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 } else {
                     let dst_ip = Ipv6Addr::from_bytes(dst_bytes);
                     let seq = sqe.args[2] as u16;
-                    let polls = if sqe.args[3] == 0 {
-                        DEFAULT_NET_POLLS
-                    } else {
-                        sqe.args[3] as usize
-                    };
+                    let polls = clamp_net_polls(caller, sqe.args[3], true);
                     let start_ns = st.clock.mono_ns_or_sys_info(sys, &mut st.next_ud).unwrap_or(0);
                     let ping_res = match st.stack.as_mut() {
                         Some(net) => net.ping6(dst_ip, seq, polls, yield_vcore),
@@ -1706,7 +1759,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
             net_op::TCP_ACCEPT => {
                 let port = sqe.args[0] as u16;
-                let max_polls = sqe.args[1] as usize;
+                let max_polls = clamp_net_polls(caller, sqe.args[1], false);
                 if !policy.allows_bind_v4(port) {
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else if st.stack.is_none() {
@@ -1770,7 +1823,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     )
                 } else {
                     let port = sqe.args[0] as u16;
-                    let max_polls = sqe.args[1] as usize;
+                    let max_polls = clamp_net_polls(caller, sqe.args[1], false);
                     let (res, peer_port_aux) = if !policy.allows_bind_v6(port) {
                         (errno::ERR_PERM, 0u32)
                     } else if st.stack.is_none() {
@@ -1857,11 +1910,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 {
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else {
-                    let polls = if sqe.args[2] == 0 {
-                        DEFAULT_NET_POLLS
-                    } else {
-                        sqe.args[2] as usize
-                    };
+                    let polls = clamp_net_polls(caller, sqe.args[2], true);
                     let res = match st.stack.as_mut() {
                         Some(net) => match net.tcp_connect(dst_ip, dst_port, polls, yield_vcore) {
                             Ok(cid) => {
@@ -1886,11 +1935,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
                 } else {
                     let dst_ip = Ipv6Addr::from_bytes(dst_bytes);
-                    let polls = if sqe.args[3] == 0 {
-                        DEFAULT_NET_POLLS
-                    } else {
-                        sqe.args[3] as usize
-                    };
+                    let polls = clamp_net_polls(caller, sqe.args[3], true);
                     let res = match st.stack.as_mut() {
                         Some(net) => match net.tcp_connect_v6(dst_ip, dst_port, polls, yield_vcore)
                         {
@@ -1959,7 +2004,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     )
                 } else {
                     let conn_id = sqe.args[0] as usize;
-                    let max_polls = sqe.args[1] as usize;
+                    let max_polls = clamp_net_polls(caller, sqe.args[1], false);
                     let res = if !st.caller_owns_conn(caller, conn_id) {
                         errno::ERR_PERM
                     } else {
@@ -2032,7 +2077,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     let dst_ip = Ipv4Addr::from_u32(sqe.args[0] as u32);
                     let src_port = (sqe.args[1] >> 16) as u16;
                     let dst_port = (sqe.args[1] & 0xFFFF) as u16;
-                    let res = if !policy.allows_udp_v4(dst_ip.octets(), dst_port) {
+                    let res = if !policy.allows_udp_v4(dst_ip.octets(), dst_port)
+                        || !st.claim_udp_port(src_port, caller)
+                    {
                         errno::ERR_PERM
                     } else {
                         match (
@@ -2087,49 +2134,53 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     )
                 } else {
                     let local_port = sqe.args[0] as u16;
-                    let max_polls = sqe.args[1] as usize;
-                    let res = match st.stack.as_mut() {
-                        Some(net) => {
-                            let mut found = None;
-                            for attempt in 0..=max_polls {
-                                let _ = net.poll_once();
-                                if let Some(dgram) = net.udp_recv(local_port) {
-                                    found = Some(dgram);
-                                    break;
-                                }
-                                if attempt < max_polls {
-                                    yield_vcore();
-                                }
-                            }
-                            match found {
-                                Some((src_ip, src_port, payload)) => {
-                                    let max_payload = (sqe.len as usize) - UDP_RECV_HEADER_SIZE;
-                                    let copy_len = payload.len().min(max_payload);
-                                    let hdr = UdpRecvHeader {
-                                        src_ip: src_ip.octets(),
-                                        src_port,
-                                        payload_len: copy_len as u16,
-                                    };
-                                    let total = UDP_RECV_HEADER_SIZE + copy_len;
-                                    match srv.slab_mut().slot_slice_mut(
-                                        sqe.slot_idx,
-                                        sqe.slab_offset,
-                                        total as u32,
-                                    ) {
-                                        Some(dst) => {
-                                            dst[..UDP_RECV_HEADER_SIZE]
-                                                .copy_from_slice(&hdr.to_bytes());
-                                            dst[UDP_RECV_HEADER_SIZE..total]
-                                                .copy_from_slice(&payload[..copy_len]);
-                                            total as i64
-                                        }
-                                        None => errno::ERR_INVAL,
+                    let max_polls = clamp_net_polls(caller, sqe.args[1], false);
+                    let res = if !st.claim_udp_port(local_port, caller) {
+                        errno::ERR_PERM
+                    } else {
+                        match st.stack.as_mut() {
+                            Some(net) => {
+                                let mut found = None;
+                                for attempt in 0..=max_polls {
+                                    let _ = net.poll_once();
+                                    if let Some(dgram) = net.udp_recv(local_port) {
+                                        found = Some(dgram);
+                                        break;
+                                    }
+                                    if attempt < max_polls {
+                                        yield_vcore();
                                     }
                                 }
-                                None => errno::ERR_AGAIN,
+                                match found {
+                                    Some((src_ip, src_port, payload)) => {
+                                        let max_payload = (sqe.len as usize) - UDP_RECV_HEADER_SIZE;
+                                        let copy_len = payload.len().min(max_payload);
+                                        let hdr = UdpRecvHeader {
+                                            src_ip: src_ip.octets(),
+                                            src_port,
+                                            payload_len: copy_len as u16,
+                                        };
+                                        let total = UDP_RECV_HEADER_SIZE + copy_len;
+                                        match srv.slab_mut().slot_slice_mut(
+                                            sqe.slot_idx,
+                                            sqe.slab_offset,
+                                            total as u32,
+                                        ) {
+                                            Some(dst) => {
+                                                dst[..UDP_RECV_HEADER_SIZE]
+                                                    .copy_from_slice(&hdr.to_bytes());
+                                                dst[UDP_RECV_HEADER_SIZE..total]
+                                                    .copy_from_slice(&payload[..copy_len]);
+                                                total as i64
+                                            }
+                                            None => errno::ERR_INVAL,
+                                        }
+                                    }
+                                    None => errno::ERR_AGAIN,
+                                }
                             }
+                            None => errno::ERR_INVAL,
                         }
-                        None => errno::ERR_INVAL,
                     };
                     let _ = srv.release_slot(sqe.slot_idx);
                     Cqe::slab(
@@ -2159,7 +2210,9 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     let dst_bytes = ipv6_from_u64_pair(sqe.args[0], sqe.args[1]);
                     let src_port = (sqe.args[2] >> 16) as u16;
                     let dst_port = (sqe.args[2] & 0xFFFF) as u16;
-                    let res = if !policy.allows_udp_v6(dst_bytes, dst_port) {
+                    let res = if !policy.allows_udp_v6(dst_bytes, dst_port)
+                        || !st.claim_udp_port(src_port, caller)
+                    {
                         errno::ERR_PERM
                     } else {
                         let dst_ip = Ipv6Addr::from_bytes(dst_bytes);
@@ -2215,50 +2268,54 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                     )
                 } else {
                     let local_port = sqe.args[0] as u16;
-                    let max_polls = sqe.args[1] as usize;
-                    let res = match st.stack.as_mut() {
-                        Some(net) => {
-                            let mut found = None;
-                            for attempt in 0..=max_polls {
-                                let _ = net.poll_once();
-                                if let Some(dgram) = net.udp6_recv(local_port) {
-                                    found = Some(dgram);
-                                    break;
-                                }
-                                if attempt < max_polls {
-                                    yield_vcore();
-                                }
-                            }
-                            match found {
-                                Some((src_ip, src_port, payload)) => {
-                                    let max_payload =
-                                        (sqe.len as usize) - UDP_RECV_V6_HEADER_SIZE;
-                                    let copy_len = payload.len().min(max_payload);
-                                    let hdr = UdpRecvHeaderV6 {
-                                        src_ip: src_ip.octets(),
-                                        src_port,
-                                        payload_len: copy_len as u16,
-                                    };
-                                    let total = UDP_RECV_V6_HEADER_SIZE + copy_len;
-                                    match srv.slab_mut().slot_slice_mut(
-                                        sqe.slot_idx,
-                                        sqe.slab_offset,
-                                        total as u32,
-                                    ) {
-                                        Some(dst) => {
-                                            dst[..UDP_RECV_V6_HEADER_SIZE]
-                                                .copy_from_slice(&hdr.to_bytes());
-                                            dst[UDP_RECV_V6_HEADER_SIZE..total]
-                                                .copy_from_slice(&payload[..copy_len]);
-                                            total as i64
-                                        }
-                                        None => errno::ERR_INVAL,
+                    let max_polls = clamp_net_polls(caller, sqe.args[1], false);
+                    let res = if !st.claim_udp_port(local_port, caller) {
+                        errno::ERR_PERM
+                    } else {
+                        match st.stack.as_mut() {
+                            Some(net) => {
+                                let mut found = None;
+                                for attempt in 0..=max_polls {
+                                    let _ = net.poll_once();
+                                    if let Some(dgram) = net.udp6_recv(local_port) {
+                                        found = Some(dgram);
+                                        break;
+                                    }
+                                    if attempt < max_polls {
+                                        yield_vcore();
                                     }
                                 }
-                                None => errno::ERR_AGAIN,
+                                match found {
+                                    Some((src_ip, src_port, payload)) => {
+                                        let max_payload =
+                                            (sqe.len as usize) - UDP_RECV_V6_HEADER_SIZE;
+                                        let copy_len = payload.len().min(max_payload);
+                                        let hdr = UdpRecvHeaderV6 {
+                                            src_ip: src_ip.octets(),
+                                            src_port,
+                                            payload_len: copy_len as u16,
+                                        };
+                                        let total = UDP_RECV_V6_HEADER_SIZE + copy_len;
+                                        match srv.slab_mut().slot_slice_mut(
+                                            sqe.slot_idx,
+                                            sqe.slab_offset,
+                                            total as u32,
+                                        ) {
+                                            Some(dst) => {
+                                                dst[..UDP_RECV_V6_HEADER_SIZE]
+                                                    .copy_from_slice(&hdr.to_bytes());
+                                                dst[UDP_RECV_V6_HEADER_SIZE..total]
+                                                    .copy_from_slice(&payload[..copy_len]);
+                                                total as i64
+                                            }
+                                            None => errno::ERR_INVAL,
+                                        }
+                                    }
+                                    None => errno::ERR_AGAIN,
+                                }
                             }
+                            None => errno::ERR_INVAL,
                         }
-                        None => errno::ERR_INVAL,
                     };
                     let _ = srv.release_slot(sqe.slot_idx);
                     Cqe::slab(
@@ -2461,7 +2518,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             }
         }
 
-        // 2. Service direct client rings (`httpd`, `sshd`, L0 apps).
+        // 2. Service direct client rings.
         for idx in 0..MAX_NET_CLIENTS {
             let Some(mut client) = clients.take(idx) else {
                 continue;

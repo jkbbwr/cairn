@@ -2,34 +2,21 @@
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
-//! Cairn OS native graphical & CLI Clock / Stopwatch Widget (`clock`).
+//! Cairn OS CLI Clock utility (`clock`).
 //!
-//! - **GUI mode** (`clock --gui`, or auto-entered whenever `FB_PROD_VA` / `FB_ENDPOINT_CAP`
-//!   is present in `LaunchBlock`): renders a responsive analog + scaled digital clock and
-//!   centisecond stopwatch into a zero-copy `MemoryObject` pixel surface over `cairn.fb.v1`.
-//! - **CLI mode** (`clock` in serial shell without framebuffer): prints the current UTC
-//!   Gregorian date, wall-clock time, and system uptime and exits 0.
+//! Prints the current UTC Gregorian date, wall-clock time, and monotonic system uptime.
+//! For the graphical analog/digital clock & stopwatch widget, launch `gclock`.
 
 extern crate alloc;
-
-mod gui;
 
 use cairn::prelude::*;
 use cairn::std::{env, time};
 
 const USAGE: &str = "\
-usage: clock [--gui | --cli | --help]
+usage: clock [--help]
 
-Cairn OS native Analog/Digital Clock & Stopwatch widget.
-Auto-enters GUI mode when launched under fb-svc (FB_PROD_VA / FB_ENDPOINT_CAP).
-
-GUI Keybindings & Clickable Controls:
-  m        Toggle Clock <-> Stopwatch mode
-  Space    Start / Pause Stopwatch
-  r        Reset Stopwatch
-  h        Toggle 24h / 12h clock format
-  s        Toggle smooth 10 Hz sweep vs crisp 1 Hz second tick
-  q / Esc  Quit";
+Print current UTC Gregorian date, wall-clock time, and system uptime.
+For the graphical analog/digital clock & stopwatch widget, run `gclock`.";
 
 /// Decoded UTC Gregorian calendar date and wall-clock time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +76,7 @@ impl UtcDateTime {
     }
 
     /// Formats date as `"Sun 2026-12-27 UTC"`.
+    #[cfg(test)]
     pub(crate) fn format_date(&self) -> String {
         format!(
             "{} {:04}-{:02}-{:02} UTC",
@@ -138,23 +126,14 @@ pub(crate) fn format_uptime(uptime_ns: u64) -> String {
 #[cfg(not(test))]
 #[cairn::main]
 fn main() -> Result<()> {
-    let mut force_gui = false;
-    let mut force_cli = false;
-
     for arg in env::args() {
         match arg.as_str() {
-            "--gui" => force_gui = true,
-            "--cli" | "--once" => force_cli = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
             }
             _ => {}
         }
-    }
-
-    if force_gui || (!force_cli && cairn::gui::GuiWindow::has_fb_env()) {
-        return gui::run_gui();
     }
 
     let wall_secs = time::wall_clock_unix_secs();

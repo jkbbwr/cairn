@@ -454,14 +454,14 @@ mod tests {
         assert!(!pool.is_inflight(0));
         assert_eq!(pool.inflight_count(), 0);
 
-        // A forged or premature reclaim on an active local lease MUST fail!
+        // A forged or premature reclaim on an active local lease must fail.
         assert!(!pool.reclaim_slot(0));
         assert!(!pool.is_available(0));
         assert_eq!(pool.available_count(), 1);
         assert!(lease_a.write_bytes(0, b"owned"));
 
         // Hand off slot 0 in-flight, then reclaim once; second reclaim after re-acquiring
-        // a new local lease on slot 0 MUST fail!
+        // a new local lease on slot 0 must fail.
         let idx = lease_a.into_inflight_slot();
         assert_eq!(idx, 0);
         assert!(pool.is_inflight(0));

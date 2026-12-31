@@ -10,18 +10,19 @@
 //!   devices (`0x1AF4:0x1052`, keyboard & mouse/tablet) behind isolated `IommuDomain`s.
 //! - Maps Ring-0's read-only `SystemTelemetryPage` (`OP_SYS_TELEMETRY_MAP(0)`) and
 //!   `ClockVdsoPage` (`OP_CLOCK_VDSO_MAP(0)`) at startup for zero-syscall live CPU/RAM/clock
-//!   status bar meters and the toggleable `260px` right-hand Dashboard Drawer.
+//!   status bar meters and the toggleable `280px` right-hand Dashboard Drawer.
 //! - Enforces unspoofable `TrustTier` chrome (clamping unprivileged `SURFACE_CREATE` to
 //!   `>= TrustTier::User`), isolates all client rendering to zero-copy read-only `Surface`
 //!   capabilities (`SURFACE_CREATE` + `SURFACE_ATTACH_MEM` + `SURFACE_PRESENT`), provides
 //!   focus-gated 4 KiB clipboard (`CLIPBOARD_SET`/`CLIPBOARD_GET`), emits `INPUT_EVENT_RESIZE`
 //!   on `retile()`, and suspends non-admin input when `Ctrl+]` `[SAK ADMIN]` is active.
-//! - Uses periodic 50 ms `OP_WAIT_ANY` wakeups so VirtIO-Input events, mouse cursor movement,
-//!   and live status bar telemetry/clock widgets update smoothly even with no client RPCs.
+//! - Uses periodic `OP_WAIT_ANY` wakeups (33 ms idle / 8 ms active input) so VirtIO-Input
+//!   events, cursor movement, and status bar telemetry/clock widgets update without client RPCs.
 
 extern crate alloc;
 
 mod compositor;
+mod png;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -56,7 +57,7 @@ use cairn_svc::fb::{
 };
 use cairn_svc::{
     ClientSlotConfig, ClientSlotTable, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer,
-    SVC_OP_DESCRIBE, ServerAction, TextWriter,
+    SVC_OP_DESCRIBE, ServerAction, TextWriter, WireReader, lifecycle_mailbox_from_slab,
 };
 
 use crate::compositor::{Compositor, LiveTelemetry, MAX_SURFACES};
@@ -91,7 +92,14 @@ const FB_CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
     default_slot_size: 0,
 };
 
-type FbClientTable = ClientSlotTable<TrustTier, MAX_FB_CLIENTS>;
+struct FbClientMeta {
+    max_trust_tier: TrustTier,
+    pending_cqe: Option<Cqe>,
+    backpressured: bool,
+    backpressured_since_ns: u64,
+}
+
+type FbClientTable = ClientSlotTable<FbClientMeta, MAX_FB_CLIENTS>;
 
 
 const SYS_UD_DOORBELL_BASE: u64 = 0xFB10_0000_0000_0000;
@@ -480,6 +488,7 @@ struct FbState {
     closed_client_mask: u32,
     active_client_mask: u32,
     published_domains: Vec<u8>,
+    pending_screenshot: Option<Vec<u8>>,
     toppled: bool,
     frame_dirty: bool,
     last_input_mono_ns: u64,
@@ -526,7 +535,9 @@ impl FbState {
             || app_kind == fb_spawn_app::MONITOR
             || app_kind == fb_spawn_app::CLOCK
             || app_kind == fb_spawn_app::TRACKER
-            || (allow_sak && app_kind == fb_spawn_app::SAK_ADMIN);
+            || (allow_sak
+                && (app_kind == fb_spawn_app::SAK_ADMIN
+                    || app_kind == fb_spawn_app::SCREENSHOT));
         if !allowed {
             return Err(errno::ERR_INVAL);
         }
@@ -535,10 +546,6 @@ impl FbState {
         }
         self.pending_spawns.push_back((app_kind, None));
         Ok(())
-    }
-
-    fn queue_spawn_app(&mut self, app_kind: u32) -> Result<(), i64> {
-        self.queue_spawn_app_internal(app_kind, false)
     }
 
     fn queue_spawn_named(&mut self, name: String) -> Result<(), i64> {
@@ -565,6 +572,7 @@ impl FbState {
         let mut redraw_all = false;
         let mut redraw_chrome = false;
         let mut cursor_moved = false;
+        let mut screenshot_requested = false;
         let mut close_ids: Vec<u32> = Vec::new();
         let mut spawn_reqs: Vec<(u32, Option<String>)> = Vec::new();
 
@@ -575,6 +583,7 @@ impl FbState {
             redraw_all |= outcome.redraw_all;
             redraw_chrome |= outcome.redraw_chrome;
             cursor_moved |= outcome.cursor_moved;
+            screenshot_requested |= outcome.screenshot_requested;
             if let Some(cid) = outcome.close_surface_id {
                 close_ids.push(cid);
             }
@@ -639,6 +648,27 @@ impl FbState {
                 self.mark_frame_dirty();
             }
         }
+
+        if screenshot_requested {
+            if let Some(be) = self.backend.as_mut() {
+                let png_bytes = {
+                    let mut canvas = be.canvas_mut();
+                    self.compositor.begin_canvas_update(&mut canvas);
+                    let encoded = png::encode_bgrx_to_png(
+                        canvas.pixels(),
+                        canvas.width(),
+                        canvas.height(),
+                        canvas.stride(),
+                    );
+                    self.compositor.finish_canvas_update(&mut canvas);
+                    encoded
+                };
+                if !png_bytes.is_empty() {
+                    self.pending_screenshot = Some(png_bytes);
+                    let _ = self.queue_spawn_app_internal(fb_spawn_app::SCREENSHOT, true);
+                }
+            }
+        }
     }
 
     fn poll_hardware_inputs(&mut self, sys: &mut SystemRing) {
@@ -654,15 +684,30 @@ impl FbState {
         self.apply_input_events(sys, &events);
     }
 
-    fn tick_live_widgets(&mut self) {
+    fn tick_live_widgets(&mut self, backpressured_since: &[u64; MAX_FB_CLIENTS]) {
         if self.toppled {
             return;
         }
-        let Some(snapshot) = self.telemetry.maybe_sample(false) else {
-            return;
-        };
-        self.compositor.set_telemetry(snapshot);
-        if let Some(be) = self.backend.as_mut() {
+        let now_ns = self.telemetry.read_mono_ns();
+        let anr_changed = self.compositor.update_anr_states(now_ns, backpressured_since);
+        let toast_expired = self.compositor.expire_toasts(now_ns);
+        let mut had_snap = false;
+        if let Some(snapshot) = self.telemetry.maybe_sample(false) {
+            self.compositor.set_telemetry(snapshot);
+            had_snap = true;
+        }
+        if anr_changed || toast_expired {
+            if let Some(be) = self.backend.as_mut() {
+                let label = be.label();
+                {
+                    let mut canvas = be.canvas_mut();
+                    self.compositor.redraw_all(&mut canvas, label);
+                }
+                self.mark_frame_dirty();
+            }
+        } else if had_snap
+            && let Some(be) = self.backend.as_mut()
+        {
             {
                 let mut canvas = be.canvas_mut();
                 self.compositor.redraw_live_widgets(&mut canvas);
@@ -689,7 +734,14 @@ fn attach_client_slot(
         grant_id,
         escrow_seq_token,
         0,
-        |_, _, _| Ok(max_trust_tier),
+        |_, _, _| {
+            Ok(FbClientMeta {
+                max_trust_tier,
+                pending_cqe: None,
+                backpressured: false,
+                backpressured_since_ns: 0,
+            })
+        },
     )?;
     st.active_client_mask |= 1u32 << slot;
     st.closed_client_mask &= !(1u32 << slot);
@@ -741,13 +793,15 @@ fn prepare_fb_sqe(sqe: &Sqe, slab: &SlabView, inflight: &mut InflightSlotSet) ->
         fb_op::SURFACE_CREATE
         | fb_op::POLL_INPUT
         | fb_op::CLIPBOARD_GET
-        | fb_op::QUERY_DOMAINS => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
+        | fb_op::QUERY_DOMAINS
+        | fb_op::READ_SCREENSHOT => RpcServer::acquire_slab_range(slab, inflight, sqe, true),
         fb_op::CLIPBOARD_SET
         | fb_op::PUBLISH_DOMAINS
         | fb_op::INJECT_INPUT
         | fb_op::PUBLISH_LAUNCHER
         | fb_op::SHOW_TOPPLE
-        | fb_op::SURFACE_SET_TITLE => {
+        | fb_op::SURFACE_SET_TITLE
+        | fb_op::POST_TOAST => {
             RpcServer::acquire_slab_range(slab, inflight, sqe, false)
         }
         fb_op::SPAWN_APP => {
@@ -783,7 +837,7 @@ fn write_describe(
     w.write_str("protocol : ");
     w.write_str(FB_SVC_PROTOCOL);
     w.write_str(
-        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) SHOW_TOPPLE(25) SURFACE_SET_TITLE(26) DESCRIBE(65535)\n",
+        "\nops      : INFO(1) FLUSH(5) SHUTDOWN(6) SURFACE_CREATE(7) SURFACE_ATTACH_MEM(8) SURFACE_PRESENT(9) SURFACE_DESTROY(10) POLL_INPUT(11) SET_FOCUS(12) CLIPBOARD_SET(13) CLIPBOARD_GET(14) SURFACE_RESIZE_INFO(15) TOGGLE_DASHBOARD(16) ATTACH_CLIENT(17) DETACH_CLIENT(18) POLL_SPAWN_REQ(19) SPAWN_APP(20) PUBLISH_DOMAINS(21) QUERY_DOMAINS(22) INJECT_INPUT(23) PUBLISH_LAUNCHER(24) SHOW_TOPPLE(25) SURFACE_SET_TITLE(26) PUBLISH_SAK_INBOX_COUNT(27) POST_TOAST(28) READ_SCREENSHOT(29) DESCRIBE(65535)\n",
     );
     w.write_str("backend  : ");
     w.write_str(backend_label);
@@ -1058,6 +1112,11 @@ fn dispatch_sqe(
                         };
                         match blit_res {
                             Ok(()) => {
+                                if st.compositor.mark_surface_responsive(owner, surface_id) {
+                                    let label = be.label();
+                                    let mut canvas = be.canvas_mut();
+                                    st.compositor.redraw_all(&mut canvas, label);
+                                }
                                 st.mark_frame_dirty();
                                 errno::OK
                             }
@@ -1178,7 +1237,19 @@ fn dispatch_sqe(
                     sqe.len,
                 ) {
                     Some(dst) => match st.compositor.drain_client_input(owner, surface_id, dst) {
-                        Ok(n) => n as i64,
+                        Ok(n) => {
+                            if st.compositor.mark_surface_responsive(owner, surface_id)
+                                && let Some(be) = st.backend.as_mut()
+                            {
+                                let label = be.label();
+                                {
+                                    let mut canvas = be.canvas_mut();
+                                    st.compositor.redraw_all(&mut canvas, label);
+                                }
+                                st.mark_frame_dirty();
+                            }
+                            n as i64
+                        }
                         Err(e) => e,
                     },
                     None => errno::ERR_INVAL,
@@ -1256,7 +1327,18 @@ fn dispatch_sqe(
                     match srv.slab().slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len) {
                         Some(src) => {
                             match st.compositor.clipboard_set_for_client(owner, surface_id, src) {
-                                Ok(()) => errno::OK,
+                                Ok(()) => {
+                                    if !st.toppled
+                                        && let Some(be) = st.backend.as_mut()
+                                    {
+                                        {
+                                            let mut canvas = be.canvas_mut();
+                                            st.compositor.redraw_live_widgets(&mut canvas);
+                                        }
+                                        st.mark_frame_dirty();
+                                    }
+                                    errno::OK
+                                }
                                 Err(e) => e,
                             }
                         }
@@ -1329,22 +1411,26 @@ fn dispatch_sqe(
 
         fb_op::TOGGLE_DASHBOARD => {
             let mode = sqe.args[0];
-            let res = match st.backend.as_mut() {
-                Some(be) => {
-                    let info = be.info();
-                    let open = st
-                        .compositor
-                        .set_dashboard_mode(mode, info.width, info.height);
-                    st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
-                    let label = be.label();
-                    {
-                        let mut canvas = be.canvas_mut();
-                        st.compositor.redraw_all(&mut canvas, label);
+            let res = if !origin.is_supervisor() {
+                errno::ERR_PERM
+            } else {
+                match st.backend.as_mut() {
+                    Some(be) => {
+                        let info = be.info();
+                        let open = st
+                            .compositor
+                            .set_dashboard_mode(mode, info.width, info.height);
+                        st.compositor.validate_surfaces_mem(sys, &mut st.next_ud);
+                        let label = be.label();
+                        {
+                            let mut canvas = be.canvas_mut();
+                            st.compositor.redraw_all(&mut canvas, label);
+                        }
+                        st.mark_frame_dirty();
+                        if open { 1 } else { 0 }
                     }
-                    st.mark_frame_dirty();
-                    if open { 1 } else { 0 }
+                    None => errno::ERR_INVAL,
                 }
-                None => errno::ERR_INVAL,
             };
             Cqe::simple(sqe.user_data, res, 0)
         }
@@ -1415,7 +1501,11 @@ fn dispatch_sqe(
         fb_op::SPAWN_APP => {
             let app_kind = sqe.args[0] as u32;
             let is_by_name = app_kind == fb_spawn_app::BY_NAME;
-            let res = if !origin.is_supervisor() || st.compositor.sak_active() {
+            let allow_sys_sak_shell =
+                app_kind == fb_spawn_app::SAK_ADMIN && origin.can_query_domains();
+            // Root supervisor may enqueue any spawn; TrustTier::System clients (such as `sak-ui`)
+            // may additionally request `SAK_ADMIN` (`term --sak`). Unprivileged clients are denied.
+            let res = if !origin.is_supervisor() && !allow_sys_sak_shell {
                 errno::ERR_PERM
             } else if is_by_name {
                 if err != errno::OK {
@@ -1442,7 +1532,7 @@ fn dispatch_sqe(
                     }
                 }
             } else {
-                match st.queue_spawn_app(app_kind) {
+                match st.queue_spawn_app_internal(app_kind, allow_sys_sak_shell) {
                     Ok(()) => errno::OK,
                     Err(e) => e,
                 }
@@ -1750,19 +1840,139 @@ fn dispatch_sqe(
             })
         }
 
+        fb_op::PUBLISH_SAK_INBOX_COUNT => {
+            if !origin.is_supervisor() {
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                let count = sqe.args[0].min(u32::MAX as u64) as u32;
+                if st.compositor.set_sak_inbox_count(count)
+                    && !st.toppled
+                    && let Some(be) = st.backend.as_mut()
+                {
+                    {
+                        let mut canvas = be.canvas_mut();
+                        st.compositor.redraw_live_widgets(&mut canvas);
+                    }
+                    st.mark_frame_dirty();
+                }
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+        }
+
+        fb_op::POST_TOAST => {
+            if err != errno::OK {
+                Cqe::slab(
+                    sqe.user_data,
+                    err,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                let res = if !origin.is_supervisor() {
+                    errno::ERR_PERM
+                } else if let Some(src) =
+                    srv.slab().slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                {
+                    let mut r = WireReader::new(src);
+                    match (r.read_str16(), r.read_str16()) {
+                        (Some(title), Some(body)) => {
+                            let accent = sqe.args[0] as u32;
+                            st.compositor.push_toast(title, body, accent);
+                            if !st.toppled
+                                && let Some(be) = st.backend.as_mut()
+                            {
+                                {
+                                    let mut canvas = be.canvas_mut();
+                                    st.compositor.redraw_live_widgets(&mut canvas);
+                                }
+                                st.mark_frame_dirty();
+                            }
+                            errno::OK
+                        }
+                        _ => errno::ERR_INVAL,
+                    }
+                } else {
+                    errno::ERR_INVAL
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                Cqe::slab(
+                    sqe.user_data,
+                    res,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            }
+        }
+
+        fb_op::READ_SCREENSHOT => {
+            if err != errno::OK {
+                Cqe::slab(
+                    sqe.user_data,
+                    err,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    0,
+                )
+            } else {
+                let offset = sqe.args[0] as usize;
+                let (res, total_len) = if !origin.is_supervisor() {
+                    (errno::ERR_PERM, 0u64)
+                } else if let Some(buf) = st.pending_screenshot.as_ref() {
+                    let total = buf.len();
+                    if offset > total {
+                        (errno::ERR_INVAL, total as u64)
+                    } else if let Some(dst) = srv.slab_mut().slot_slice_mut(
+                        sqe.slot_idx,
+                        sqe.slab_offset,
+                        sqe.len,
+                    ) {
+                        let avail = total - offset;
+                        let n = avail.min(dst.len());
+                        dst[..n].copy_from_slice(&buf[offset..offset + n]);
+                        let done = offset + n >= total;
+                        if done {
+                            st.pending_screenshot = None;
+                        }
+                        (n as i64, total as u64)
+                    } else {
+                        (errno::ERR_INVAL, total as u64)
+                    }
+                } else {
+                    (errno::ERR_AGAIN, 0u64)
+                };
+                let _ = srv.release_slot(sqe.slot_idx);
+                Cqe::slab(
+                    sqe.user_data,
+                    res,
+                    0,
+                    sqe.slab_slot,
+                    sqe.slab_gen,
+                    sqe.slot_idx,
+                    total_len as u32,
+                )
+            }
+        }
+
         fb_op::SHUTDOWN => {
             if !origin.is_supervisor() {
                 Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
             } else {
                 is_shutdown = true;
-                if let Some(table) = clients.as_deref_mut() {
-                    for slot in 0..MAX_FB_CLIENTS {
-                        if table.get(slot).is_some() {
-                            let _ = detach_client_slot(st, table, sys, slot);
-                        }
-                    }
-                }
+                // Unmap all client surfaces without triggering any redraws, and keep client
+                // peer rings mapped until the supervisor stops all GUI clients (otherwise a
+                // still-running client like `term` faults reading its detached ring page).
                 st.compositor.destroy_all(sys, &mut st.next_ud);
+                st.frame_dirty = false;
+                st.active_client_mask = 0;
+                st.closed_client_mask = 0;
                 for drv in st.inputs.drain(..) {
                     let _ = drv.shutdown_and_unmap(sys, &mut st.next_ud);
                 }
@@ -1863,6 +2073,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         closed_client_mask: 0,
         active_client_mask: 0,
         published_domains: Vec::new(),
+        pending_screenshot: None,
         toppled: false,
         frame_dirty: false,
         last_input_mono_ns: 0,
@@ -1874,12 +2085,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut clients = FbClientTable::new(FB_CLIENT_SLOT_CONFIG);
 
     // 6. Multi-client event loop: polls supervisor control ring + all active client rings (0..8)
-    //    + VirtIO-Input + 50 ms OP_WAIT_ANY timer with race-free Dekker idle arming.
+    //    + VirtIO-Input + 33 ms OP_WAIT_ANY timer with race-free Dekker idle arming,
+    //    bounded direct-client CQ backpressure, ANR detection, and supervisor heartbeat.
     loop {
+        let loop_now_ns = state.telemetry.read_mono_ns();
+        state.compositor.set_clock_ns(loop_now_ns);
+        if let Some(mb) = lifecycle_mailbox_from_slab(server.slab()) {
+            mb.beat(loop_now_ns);
+        }
+
         server.drain_wakeups(&mut sys, active_bitmap, |_idx| {});
         clients.clear_all_notify_on_empty();
         state.poll_hardware_inputs(&mut sys);
-        state.tick_live_widgets();
 
         let mut any_work = false;
         let mut should_shutdown = false;
@@ -1914,39 +2131,103 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // 6b. Poll all active independent GUI client rings (0..MAX_FB_CLIENTS).
+        //     Never call unbounded `push_cqe_retry` on direct clients: bound popped SQEs to
+        //     available CQ space and stash any undeliverable reply so a frozen or malicious
+        //     GUI app cannot wedge the compositor, cursor, or `Ctrl+]` SAK.
+        let mut any_backpressured = false;
+        let mut backpressured_since = [0u64; MAX_FB_CLIENTS];
         for slot in 0..MAX_FB_CLIENTS {
             let Some(mut client) = clients.take(slot) else {
                 continue;
             };
+            client.meta.backpressured = false;
+            let mut client_did_work = false;
+
+            if let Some(pending) = client.meta.pending_cqe {
+                if client.server.peer_mut().push_cqe(pending).is_ok() {
+                    client.meta.pending_cqe = None;
+                    client_did_work = true;
+                } else {
+                    client.server.peer_mut().flush_cq();
+                    client.meta.backpressured = true;
+                    if client.meta.backpressured_since_ns == 0 && loop_now_ns > 0 {
+                        client.meta.backpressured_since_ns = loop_now_ns;
+                    }
+                    backpressured_since[slot] = client.meta.backpressured_since_ns;
+                    any_backpressured = true;
+                    clients.restore(slot, client);
+                    continue;
+                }
+            }
+
+            let cq_free = client.server.peer_mut().cq_free_slots() as usize;
+            if cq_free == 0 {
+                if client_did_work {
+                    any_work = true;
+                    client.server.commit_and_notify(&mut sys);
+                }
+                if client.server.peer_mut().has_pending_sq() {
+                    client.meta.backpressured = true;
+                    if client.meta.backpressured_since_ns == 0 && loop_now_ns > 0 {
+                        client.meta.backpressured_since_ns = loop_now_ns;
+                    }
+                    backpressured_since[slot] = client.meta.backpressured_since_ns;
+                    any_backpressured = true;
+                } else {
+                    client.meta.backpressured_since_ns = 0;
+                }
+                clients.restore(slot, client);
+                continue;
+            }
+
             let origin = ClientOrigin::Client {
                 slot,
                 endpoint_cap: client.endpoint_cap,
-                max_trust_tier: client.meta,
+                max_trust_tier: client.meta.max_trust_tier,
             };
-            let (batch, batch_len) =
-                client
+            let max_pop = cq_free.min(DEFAULT_MAX_BATCH);
+            for _ in 0..max_pop {
+                let (batch, batch_len) = client
                     .server
-                    .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, prepare_fb_sqe);
-            if batch_len > 0 {
-                any_work = true;
-                for &(sqe, err) in &batch[..batch_len] {
-                    let reply = match dispatch_sqe(
-                        &mut state,
-                        None,
-                        &mut client.server,
-                        origin,
-                        &mut sys,
-                        sqe,
-                        err,
-                    ) {
-                        ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
-                    };
-                    client.server.push_cqe_retry(reply);
+                    .poll_batch::<1>(|_| false, prepare_fb_sqe);
+                if batch_len == 0 {
+                    break;
                 }
+                client_did_work = true;
+                let (sqe, err) = batch[0];
+                let reply = match dispatch_sqe(
+                    &mut state,
+                    None,
+                    &mut client.server,
+                    origin,
+                    &mut sys,
+                    sqe,
+                    err,
+                ) {
+                    ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
+                };
+                if client.server.peer_mut().push_cqe(reply).is_err() {
+                    client.meta.pending_cqe = Some(reply);
+                    client.meta.backpressured = true;
+                    if client.meta.backpressured_since_ns == 0 && loop_now_ns > 0 {
+                        client.meta.backpressured_since_ns = loop_now_ns;
+                    }
+                    backpressured_since[slot] = client.meta.backpressured_since_ns;
+                    any_backpressured = true;
+                    break;
+                }
+            }
+            if !client.meta.backpressured {
+                client.meta.backpressured_since_ns = 0;
+            }
+            if client_did_work {
+                any_work = true;
                 client.server.commit_and_notify(&mut sys);
             }
             clients.restore(slot, client);
         }
+
+        state.tick_live_widgets(&backpressured_since);
 
         // 6b-flush. Present all dirty blits/chrome/cursor/widget updates accumulated in this
         //           event-loop turn via ONE coalesced pipelined VirtIO-GPU flush.
@@ -1957,14 +2238,19 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // 6c. Race-free multi-ring Dekker idle park: arm SQ_NOTIFY_ON_EMPTY on supervisor AND
-        //     every active client ring before checking active_bitmap and parking in OP_WAIT_ANY.
-        let wait_timeout = state.current_wait_timeout_ns();
-        clients.park_with_wait_any(
+        //     every non-backpressured active client ring before checking active_bitmap.
+        let wait_timeout = if any_backpressured {
+            state.current_wait_timeout_ns().min(ACTIVE_INPUT_TIMEOUT_NS)
+        } else {
+            state.current_wait_timeout_ns()
+        };
+        clients.park_with_wait_any_filtered(
             &mut server,
             &mut sys,
             active_bitmap,
             &mut state.next_ud,
             wait_timeout,
+            |m| m.backpressured,
         );
     }
 
@@ -2061,6 +2347,7 @@ mod tests {
             closed_client_mask: 0,
             active_client_mask: 0,
             published_domains: Vec::new(),
+            pending_screenshot: None,
             toppled: false,
             frame_dirty: false,
             last_input_mono_ns: 0,
@@ -2094,7 +2381,7 @@ mod tests {
             max_trust_tier: TrustTier::System,
         };
 
-        // Removed legacy raw-FB draw opcodes (2=CLEAR, 3=FILL_RECT, 4=DRAW_TEXT) return ERR_NOSYS.
+        // Unimplemented raw-FB draw opcodes (2, 3, 4) return ERR_NOSYS.
         for legacy_op in [2u16, 3, 4] {
             let act = dispatch_sqe(
                 &mut st,
@@ -2236,7 +2523,7 @@ mod tests {
             })
         );
 
-        // Supervisor publishes domain telemetry -> User client denied (ERR_PERM), System client succeeds!
+        // Supervisor publishes domain telemetry -> User client denied (ERR_PERM), System client succeeds.
         let rec = FbDomainRecord::new(
             4,
             TrustTier::System,
@@ -2306,7 +2593,7 @@ mod tests {
         );
         assert!(matches!(q_user, ServerAction::Reply(c) if c.result == errno::ERR_PERM));
 
-        // System-tier client (`top --gui`) calling QUERY_DOMAINS receives the published record!
+        // System-tier client calling QUERY_DOMAINS receives the published record.
         assert_eq!(
             prepare_fb_sqe(&q_sqe, &slab_copy, srv.inflight_mut()),
             errno::OK
@@ -2326,7 +2613,7 @@ mod tests {
         assert_eq!(decode_fb_domain_records(src, &mut decoded), 1);
         assert_eq!(decoded[0], rec);
 
-        // PUBLISH_LAUNCHER: User client denied (ERR_PERM); supervisor replaces Start Menu dynamically!
+        // PUBLISH_LAUNCHER: User client denied (ERR_PERM); supervisor updates Start Menu dynamically.
         let launcher_entries = alloc::vec![
             cairn_svc::fb::FbLauncherEntry {
                 action: cairn_svc::fb::fb_launcher_action::SPAWN_NAME,
@@ -2405,7 +2692,7 @@ mod tests {
         assert!(matches!(ok_launch, ServerAction::Reply(c) if c.result == 2));
         assert_eq!(st.compositor.launcher_item_count(), 2);
 
-        // Open Start Menu and click item 0 ("synthlab") -> queues BY_NAME("synthlab")!
+        // Open Start Menu and click item 0 ("synthlab") -> queues BY_NAME("synthlab").
         let fb_info = st.backend.as_ref().unwrap().info();
         let to_abs = |px: u32, max_dim: u32| -> i32 {
             ((px as u64 * cairn_input::VIRTIO_INPUT_ABS_MAX as u64) / (max_dim.saturating_sub(1).max(1) as u64)) as i32
@@ -2457,7 +2744,7 @@ mod tests {
             _ => panic!("expected Reply for POLL_SPAWN_REQ"),
         }
 
-        // INJECT_INPUT: User-tier client denied (ERR_PERM); System-tier client feeds compositor!
+        // INJECT_INPUT: User-tier client denied (ERR_PERM); System-tier client feeds compositor.
         use cairn_svc::fb::encode_fb_input_events;
         let injected = [
             FbInputEvent::pointer_move(100, 50, false),
@@ -2509,5 +2796,194 @@ mod tests {
         );
         assert!(matches!(inj_sys, ServerAction::Reply(c) if c.result == 2));
         assert!(st.compositor.sak_active());
+
+        // Supervisor-initiated SPAWN_APP (e.g. launching `gtop` from SAK) is allowed while
+        // SAK is active, whereas unprivileged clients remain strictly blocked.
+        let sup_sak = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: 30,
+                args: [fb_spawn_app::MONITOR as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(sup_sak, ServerAction::Reply(Cqe::simple(30, errno::OK, 0)));
+
+        // System-tier clients (e.g. `sak-ui`) may request SAK_ADMIN (`term --sak`), while User
+        // clients remain strictly denied.
+        let user_sak_shell = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            user_client,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: 31,
+                args: [fb_spawn_app::SAK_ADMIN as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(
+            user_sak_shell,
+            ServerAction::Reply(Cqe::simple(31, errno::ERR_PERM, 0))
+        );
+        let sys_sak_shell = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            sys_client,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::SPAWN_APP,
+                user_data: 32,
+                args: [fb_spawn_app::SAK_ADMIN as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert_eq!(
+            sys_sak_shell,
+            ServerAction::Reply(Cqe::simple(32, errno::OK, 0))
+        );
+
+        // POST_TOAST: denied for User client, accepted for Supervisor.
+        let toast_len = {
+            let dst = srv.slab_mut().slot_slice_mut(0, 0, 4096).unwrap();
+            let mut w = cairn_svc::WireWriter::new(dst);
+            assert!(w.write_str16("Screenshot Saved"));
+            assert!(w.write_str16("screenshot-42.png"));
+            w.finish()
+        };
+        let toast_sqe = Sqe {
+            opcode: fb_op::POST_TOAST,
+            user_data: 33,
+            slab_slot: 1,
+            slab_gen: 1,
+            slot_idx: 0,
+            slab_offset: 0,
+            len: toast_len as u32,
+            args: [0x0022_C55E, 0, 0, 0],
+            ..Sqe::default()
+        };
+        assert_eq!(
+            prepare_fb_sqe(&toast_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let toast_denied = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            user_client,
+            &mut sys,
+            toast_sqe,
+            errno::OK,
+        );
+        assert!(matches!(toast_denied, ServerAction::Reply(c) if c.result == errno::ERR_PERM));
+
+        assert_eq!(
+            prepare_fb_sqe(&toast_sqe, &slab_copy, srv.inflight_mut()),
+            errno::OK
+        );
+        let toast_ok = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            toast_sqe,
+            errno::OK,
+        );
+        assert!(matches!(toast_ok, ServerAction::Reply(c) if c.result == errno::OK));
+        assert!(st.compositor.toast_count() >= 1);
+
+        // Super+Shift+S captures a valid PNG and queues fb_spawn_app::SCREENSHOT; READ_SCREENSHOT
+        // drains it in chunks and clears pending_screenshot once complete.
+        st.pending_spawns.clear();
+        let shot_keys = [
+            cairn_input::InputEvent::Key {
+                code: cairn_input::KEY_LEFTMETA,
+                ascii: None,
+                pressed: true,
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+            cairn_input::InputEvent::Key {
+                code: cairn_input::KEY_S,
+                ascii: Some(b'S'),
+                pressed: true,
+                ctrl: false,
+                shift: true,
+                alt: false,
+            },
+        ];
+        st.apply_input_events(&mut sys, &shot_keys);
+        assert!(st.pending_screenshot.is_some());
+        let poll_shot = dispatch_sqe(
+            &mut st,
+            None,
+            &mut srv,
+            ClientOrigin::Supervisor,
+            &mut sys,
+            Sqe {
+                opcode: fb_op::POLL_SPAWN_REQ,
+                user_data: 34,
+                ..Sqe::default()
+            },
+            errno::OK,
+        );
+        assert!(matches!(
+            poll_shot,
+            ServerAction::Reply(c) if c.result == fb_spawn_app::SCREENSHOT as i64
+        ));
+
+        let mut png_out = Vec::new();
+        let mut total_expected = usize::MAX;
+        while png_out.len() < total_expected {
+            let read_sqe = Sqe {
+                opcode: fb_op::READ_SCREENSHOT,
+                user_data: 35,
+                slab_slot: 1,
+                slab_gen: 1,
+                slot_idx: 0,
+                slab_offset: 0,
+                len: 4096,
+                args: [png_out.len() as u64, 0, 0, 0],
+                ..Sqe::default()
+            };
+            assert_eq!(
+                prepare_fb_sqe(&read_sqe, &slab_copy, srv.inflight_mut()),
+                errno::OK
+            );
+            let cqe = match dispatch_sqe(
+                &mut st,
+                None,
+                &mut srv,
+                ClientOrigin::Supervisor,
+                &mut sys,
+                read_sqe,
+                errno::OK,
+            ) {
+                ServerAction::Reply(c) => c,
+                _ => panic!("expected Reply for READ_SCREENSHOT"),
+            };
+            assert!(cqe.result > 0);
+            total_expected = cqe.slab_extra() as usize;
+            let chunk = srv
+                .slab()
+                .slot_slice(0, 0, cqe.result as u32)
+                .expect("screenshot chunk");
+            png_out.extend_from_slice(chunk);
+        }
+        assert!(png_out.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        assert!(st.pending_screenshot.is_none());
     }
 }

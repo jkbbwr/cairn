@@ -109,7 +109,7 @@ pub struct NvmeProbeConfig {
     /// Optional page-aligned user virtual address for DMA pages mapped via `OP_MEM_MAP`.
     /// Passing `0` requests kernel auto-VA allocation.
     pub dma_user_va: u64,
-    /// Page-aligned IOVA programmed into the hardware IOMMU for the 24 KiB DMA region.
+    /// Page-aligned IOVA programmed into the hardware IOMMU for the 84 KiB DMA region.
     pub dma_iova: u64,
     /// When `true`, requires a native hardware IOMMU backend (`ARM_SMMUV3..=RISCV_IOMMU`).
     /// When `false`, also permits `IDENTITY_FALLBACK` (`0`).
@@ -344,7 +344,7 @@ pub struct NvmeDriver {
 
 impl NvmeDriver {
     /// Discovers the first PCIe NVMe controller (ordinal `0`), maps BAR0, attaches a hardware
-    /// `IommuDomain`, allocates and maps 24 KiB of DMA memory via `OP_MEM_ALLOC` + `OP_MEM_MAP`
+    /// `IommuDomain`, allocates and maps 84 KiB of DMA memory via `OP_MEM_ALLOC` + `OP_MEM_MAP`
     /// + `OP_IOMMU_MAP`, brings up Admin + I/O queue 1, and identifies Controller + Namespace 1.
     pub fn probe_and_init(
         sys: &mut SystemRing,
@@ -394,19 +394,15 @@ impl NvmeDriver {
             return Err(errno::ERR_INVAL);
         }
 
-        // Step 1: Discover NVMe PCIe controller (class 0x01, subclass 0x08, prog_if 0x02).
         let dev_idx = find_nvme_device(sys, next_ud, cfg.ordinal)?;
 
-        // Step 2: Map BAR0 MMIO register space via OP_PCI_BAR_MAP.
         let bar0 = map_pci_bar(sys, next_ud, dev_idx, 0, cfg.bar0_map_va)?;
         if bar0.len() < 0x1010 {
             return Err(errno::ERR_INVAL);
         }
 
-        // Step 3: Create & attach hardware IOMMU domain via OP_IOMMU_DOMAIN_CREATE.
         let (iommu_cap, kind) = create_iommu_domain(sys, next_ud, dev_idx, cfg.require_hw_iommu)?;
 
-        // Step 4-6: Allocate, user-map, and IOMMU-map DMA pages in 64 KiB chunks.
         let dma = match DmaBuffer::alloc_and_map(
             sys,
             next_ud,
@@ -422,7 +418,6 @@ impl NvmeDriver {
             }
         };
 
-        // Step 7: Bring up NVMe 1.4 controller over mapped BAR0 & DMA pages.
         match unsafe {
             Self::init_from_raw(
                 dev_idx as u32,
@@ -459,7 +454,7 @@ impl NvmeDriver {
     ///
     /// # Safety
     /// - `bar0` must point to a valid mapped NVMe BAR0 region of at least `bar_size` bytes.
-    /// - `dma_va` must point to at least `DMA_LEN` (24 KiB) page-aligned writable DMA memory
+    /// - `dma_va` must point to at least `DMA_LEN` (84 KiB) page-aligned writable DMA memory
     ///   mapped at `dma_iova` in the controller's DMA address space.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn init_from_raw(
@@ -763,7 +758,7 @@ impl NvmeDriver {
     /// Reads one or more native logical blocks starting at `native_lba` into `buf`.
     ///
     /// `buf.len()` must be a non-zero multiple of [`Self::native_lba_size`]. Automatically chunks
-    /// transfers up to `DATA_BUF_LEN` (8 KiB, utilizing PRP1 + PRP2 for 2-page transfers).
+    /// transfers up to `DATA_BUF_LEN` (64 KiB, using PRP1 + PRP2 or a multi-page PRP list).
     pub fn read_blocks(&mut self, native_lba: u64, buf: &mut [u8]) -> Result<(), i64> {
         let lba_size = self.namespace.lba_size as usize;
         if buf.is_empty() || (buf.len() % lba_size) != 0 {
@@ -809,7 +804,7 @@ impl NvmeDriver {
     /// Writes one or more native logical blocks starting at `native_lba` from `buf`.
     ///
     /// `buf.len()` must be a non-zero multiple of [`Self::native_lba_size`]. Automatically chunks
-    /// transfers up to `DATA_BUF_LEN` (8 KiB, utilizing PRP1 + PRP2 for 2-page transfers).
+    /// transfers up to `DATA_BUF_LEN` (64 KiB, using PRP1 + PRP2 or a multi-page PRP list).
     pub fn write_blocks(&mut self, native_lba: u64, buf: &[u8]) -> Result<(), i64> {
         let lba_size = self.namespace.lba_size as usize;
         if buf.is_empty() || (buf.len() % lba_size) != 0 {

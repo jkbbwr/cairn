@@ -536,12 +536,13 @@ pub fn detect_hwcap() -> u64 {
     cap
 }
 
-/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, SVE probe, and EL1 vectors.
+/// Initializes Device-nGnRnE MMIO, early PL011 serial, per-CPU `TPIDR_EL1`, FP/SIMD, SVE probe, user TCR, and EL1 vectors.
 pub fn early_init(hhdm_offset: u64, kernel_phys_base: u64, kernel_virt_base: u64) {
     enable_fpu();
     probe_sve();
     smp::init_bsp_cpu();
     mm::init_early_mmio(hhdm_offset, kernel_phys_base, kernel_virt_base);
+    vspace::init_user_tcr();
     uart::init();
     vectors::install();
 }

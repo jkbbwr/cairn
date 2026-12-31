@@ -160,7 +160,7 @@ pub mod session_op {
     pub const SET_ACTIVE_SPACE: u16 = 9;
 
     /// Monotonically narrow `granted_caps` on an unlocked session (`granted_caps &= mask`).
-    /// Never widens capabilities!
+    /// Never widens capabilities.
     /// - Request: `args[0] = session_id`, `args[1] = session_token`, `args[2] = cap_mask`
     /// - Response: `Cqe { result: OK, aux32: new_granted_caps, .. }`
     pub const ATTENUATE_SESSION: u16 = 10;
@@ -229,7 +229,7 @@ pub const fn trust_tier_from_u8(v: u8) -> Option<TrustTier> {
     }
 }
 
-/// Capability-based identity principal (ZERO Unix `uid`/`gid`!).
+/// Capability-based identity principal (no Unix `uid`/`gid`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrincipalRecord {
     pub principal_id: u32,
@@ -2147,7 +2147,7 @@ mod tests {
             .unwrap();
         assert_eq!(narrowed, proc_cap::FS_READ | proc_cap::STORE_READ);
 
-        // Attempt to widen back to ALL_SYSTEM MUST NOT add any bits!
+        // Attempt to widen back to ALL_SYSTEM must not add any bits.
         let after_widen = engine
             .attenuate_session(sid, tok, proc_cap::ALL_SYSTEM, 1_200)
             .unwrap();
@@ -2221,7 +2221,7 @@ mod tests {
         engine.touch_activity(sid, tok, 14_000).expect("touch");
         assert!(engine.verify_session(sid, tok, 23_999).is_ok());
 
-        // At t=24_000 (elapsed 10_000 >= idle_timeout_ns), session auto-locks!
+        // At t=24_000 (elapsed 10_000 >= idle_timeout_ns), session auto-locks.
         assert_eq!(engine.verify_session(sid, tok, 24_000), Err(errno::ERR_PERM));
         assert_eq!(engine.touch_activity(sid, tok, 24_001), Err(errno::ERR_PERM));
         assert_eq!(
@@ -2255,7 +2255,7 @@ mod tests {
             Err(errno::ERR_PERM)
         );
 
-        // Valid Ed25519 challenge signature unlocks the session!
+        // Valid Ed25519 challenge signature unlocks the session.
         engine
             .unlock_session(
                 false,

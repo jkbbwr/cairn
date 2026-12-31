@@ -260,7 +260,7 @@ impl DnsCacheBridge {
     }
 
     /// Checks `dns-svc` (if attached) and the embedded [`DnsEngine`] hosts/mDNS/TTL cache
-    /// for an IPv4 `A` record. Returns `Some(ip)` on hit (zero network packets!) or `None`
+    /// for an IPv4 `A` record. Returns `Some(ip)` on hit (without network I/O) or `None`
     /// on miss.
     pub fn lookup_a(
         &mut self,
@@ -306,7 +306,7 @@ impl DnsCacheBridge {
     }
 
     /// Checks `dns-svc` (if attached) and the embedded [`DnsEngine`] hosts/mDNS/TTL cache
-    /// for an IPv6 `AAAA` record. Returns `Some(ip)` on hit (zero network packets!) or `None`
+    /// for an IPv6 `AAAA` record. Returns `Some(ip)` on hit (without network I/O) or `None`
     /// on miss.
     pub fn lookup_aaaa(
         &mut self,

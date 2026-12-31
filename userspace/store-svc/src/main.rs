@@ -674,12 +674,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap for CairnStore catalogs, extents, and sealed cache.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Register a 2-page (8 KiB) DMA region and touch every page before OP_IOMMU_MAP.
+    // Register a 2-page (8 KiB) DMA region and touch every page before OP_IOMMU_MAP.
     match sys.submit_sync(Sqe {
         opcode: opcode::OP_ANON_RANGE_ADD,
         cap_or_grant: CapId::SELF_DOMAIN.raw(),
@@ -698,10 +697,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
-    // 3. Map the kernel read-only ClockVdsoPage for zero-syscall monotonic timestamps.
     let clock = ClockVdso::map(&mut sys, &mut next_ud);
-
-    // 4. Open VirtIO-Blk disk 2 or fall back cleanly to an in-memory CairnStore volume.
     let backend = open_store_backend(&mut sys, &mut next_ud);
 
     // Bootstrap SPSC peer is the system supervisor (`init`, Admin tier).

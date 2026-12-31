@@ -11,7 +11,7 @@ pub mod pt_walk;
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
-/// Maximum physical CPU cores supported in v1.
+/// Maximum supported physical CPU cores.
 pub const MAX_CPUS: usize = 16;
 
 /// Cache-line-aligned per-CPU local state (SMP-ready across all 3 architectures).

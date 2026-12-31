@@ -5,8 +5,8 @@
 //!
 //! Resolution precedence in [`DnsEngine`]:
 //! 1. **Local Hosts overrides** (`hosts` config object: `(owner:"dns", kind:"config",
-//!    name:"hosts", schema:"cairn.hosts.v1")`) — ALWAYS consulted before cache, mDNS,
-//!    and upstream!
+//!    name:"hosts", schema:"cairn.hosts.v1")`) — consulted before cache, mDNS,
+//!    and upstream.
 //! 2. **Local mDNS advertisements** (for `.local` names registered via `REGISTER_MDNS`).
 //! 3. **Bounded LRU TTL cache** (256 entries, TTL clamped to `[5s, 86400s]`, negative
 //!    NXDOMAIN cache `30s`).
@@ -46,7 +46,7 @@ const SYS_DOORBELL_UD_TAG: u64 = 0xD450_0000_0000_0000;
 pub const HOSTS_STORE_OWNER: &str = "dns";
 /// Pathless `cairn-store` kind for local hosts overrides.
 pub const HOSTS_STORE_KIND: &str = "config";
-/// Pathless `cairn-store` object name for local hosts overrides (no dotted path!).
+/// Pathless `cairn-store` object name for local hosts overrides.
 pub const HOSTS_STORE_NAME: &str = "hosts";
 /// Pathless `cairn-store` schema for local hosts overrides.
 pub const HOSTS_STORE_SCHEMA: &str = "cairn.hosts.v1";
@@ -55,7 +55,7 @@ pub const HOSTS_STORE_SCHEMA: &str = "cairn.hosts.v1";
 pub const DNS_CONFIG_STORE_OWNER: &str = "dns";
 /// Pathless `cairn-store` kind for resolver configuration.
 pub const DNS_CONFIG_STORE_KIND: &str = "config";
-/// Pathless `cairn-store` object name for resolver configuration (no dotted path!).
+/// Pathless `cairn-store` object name for resolver configuration.
 pub const DNS_CONFIG_STORE_NAME: &str = "config";
 /// Pathless `cairn-store` schema for resolver configuration.
 pub const DNS_CONFIG_STORE_SCHEMA: &str = "cairn.dns.v1";
@@ -1417,7 +1417,7 @@ impl DnsEngine {
         }
         let norm = normalize_hostname(hostname)?;
 
-        // 1. Local hosts overrides ALWAYS take precedence over cache, mDNS, and upstream!
+        // 1. Local hosts overrides take precedence over cache, mDNS, and upstream.
         let host_matches: Vec<DnsAnswer> = self
             .hosts
             .iter()
@@ -2540,7 +2540,7 @@ mod tests {
         assert_eq!(ans.ip, [10, 20, 30, 40]);
         assert_eq!(ans.source, DnsSource::Hosts);
 
-        // Removing the override falls back to cache!
+        // Removing the override falls back to cache.
         assert_eq!(engine.remove_host("api.internal", Some(4)).unwrap(), 1);
         let cached = engine
             .resolve_a("api.internal", 2_000, &mut |_, _, _, _| {

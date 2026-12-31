@@ -6,7 +6,7 @@
 //!
 //! Built directly on `#[cairn::main] async fn main()`, `cairn::task::io::{AsyncTcpListener,
 //! AsyncTcpStream, AsyncBufReader}`, `cairn::std::{fs, store, thread}`, and RFC 9112
-//! `httparse` with zero `unsafe`, zero PCI/IOMMU authority, and zero manual polling hacks.
+//! `httparse` with zero `unsafe` and no raw PCI/IOMMU authority.
 //!
 //! Usage:
 //!   `httpd [port] [--once|-1] [--quiet|-q] [--workers N] [--root <dir>] [--allow-upload]`
@@ -32,7 +32,7 @@ use crate::http::{
     KEEPALIVE_TIMEOUT_SECS, MAX_KEEPALIVE_REQUESTS, MAX_UPLOAD_BYTES, ParseOutcome, ParsedRequest,
     build_bench_16k_payload, compute_etag, format_human_size, html_escape, is_safe_path,
     join_root_path, mime_type_for_path, parse_http_request, write_entity_response_into,
-    write_simple_response_into,
+    write_entity_response_split, write_simple_response_into,
 };
 use crate::tls::{
     AsyncHttpStream, AsyncTlsServerStream, DEFAULT_TLS_KEY_OBJ, HttpBufReader, TlsServerConfig,
@@ -58,13 +58,40 @@ pub(crate) struct ServerState {
 impl ServerState {
     pub(crate) fn is_protected_store_obj(&self, obj_name: &str) -> bool {
         let trimmed = obj_name.trim_start_matches('/');
-        if trimmed == DEFAULT_TLS_KEY_OBJ {
+        // Reject raw `#<id>` object-ID lookups so clients cannot bypass name-based ACLs
+        // to read or overwrite private keys, secrets, or system-owned objects.
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.contains('\0')
+            || trimmed == DEFAULT_TLS_KEY_OBJ
+            || trimmed == "host-ed25519"
+        {
             return true;
         }
         if let Some(ref key_name) = self.tls_key_obj
             && trimmed == key_name.trim_start_matches('/')
         {
             return true;
+        }
+        false
+    }
+
+    pub(crate) fn is_secret_store_obj(&self, obj_name: &str) -> bool {
+        if self.is_protected_store_obj(obj_name) {
+            return true;
+        }
+        let filter = format!("name={obj_name}");
+        if let Ok(objs) = store::query(Some(&filter)) {
+            for obj in objs {
+                if obj.name == obj_name
+                    && obj.tags.iter().any(|(k, v)| {
+                        (k == "kind" && (v == "secret" || v == "key"))
+                            || (k == "role" && (v == "tls-key" || v == "host-key"))
+                    })
+                {
+                    return true;
+                }
+            }
         }
         false
     }
@@ -219,11 +246,11 @@ fn serve_store_object(
     out: &mut Vec<u8>,
 ) -> &'static str {
     let omit_body = req.method == HttpMethod::Head;
-    if state.is_protected_store_obj(obj_name) {
+    if state.is_secret_store_obj(obj_name) {
         return write_text_error(
             out,
             "403 Forbidden",
-            "403 Forbidden: access to TLS private key object is denied\n",
+            "403 Forbidden: access to protected store object is denied\n",
             keep_alive,
             omit_body,
         );
@@ -362,12 +389,12 @@ async fn handle_put(
                 false,
             );
         }
-        if state.is_protected_store_obj(obj) {
+        if state.is_secret_store_obj(obj) {
             return (
                 write_text_error(
                     out,
                     "403 Forbidden",
-                    "403 Forbidden: overwriting TLS private key object is denied\n",
+                    "403 Forbidden: overwriting protected store object is denied\n",
                     false,
                     false,
                 ),
@@ -492,14 +519,14 @@ async fn handle_put(
     (status, keep_alive)
 }
 
-fn route_get_or_head(
+fn route_get_or_head<'a>(
     req: &ParsedRequest,
-    state: &ServerState,
+    state: &'a ServerState,
     keep_alive: bool,
     wbuf: &mut Vec<u8>,
-) -> &'static str {
+) -> (&'static str, Option<&'a [u8]>) {
     if req.path == "/health" {
-        write_entity_response_into(
+        write_entity_response_split(
             wbuf,
             req,
             "text/plain; charset=utf-8",
@@ -508,7 +535,7 @@ fn route_get_or_head(
             keep_alive,
         )
     } else if req.path == "/bench/16k" {
-        write_entity_response_into(
+        write_entity_response_split(
             wbuf,
             req,
             "text/plain; charset=utf-8",
@@ -517,9 +544,9 @@ fn route_get_or_head(
             keep_alive,
         )
     } else if req.path == "/ext4" || req.path.starts_with("/ext4/") {
-        serve_fs_path(req, &req.path, keep_alive, wbuf)
+        (serve_fs_path(req, &req.path, keep_alive, wbuf), None)
     } else if req.path == "/store" || req.path == "/store/" {
-        match store::list() {
+        let status = match store::list() {
             Ok(objs) => {
                 let body = render_store_listing(&objs, state);
                 write_entity_response_into(
@@ -538,14 +565,15 @@ fn route_get_or_head(
                 keep_alive,
                 req.method == HttpMethod::Head,
             ),
-        }
+        };
+        (status, None)
     } else if let Some(obj_name) = req.path.strip_prefix("/store/") {
-        serve_store_object(req, obj_name, state, keep_alive, wbuf)
+        (serve_store_object(req, obj_name, state, keep_alive, wbuf), None)
     } else if let Some(ref root) = state.root {
         let fs_path = join_root_path(root, &req.path);
-        serve_fs_path(req, &fs_path, keep_alive, wbuf)
+        (serve_fs_path(req, &fs_path, keep_alive, wbuf), None)
     } else if req.path == "/" {
-        write_entity_response_into(
+        write_entity_response_split(
             wbuf,
             req,
             "text/plain; charset=utf-8",
@@ -554,7 +582,10 @@ fn route_get_or_head(
             keep_alive,
         )
     } else {
-        serve_store_object(req, req.path.trim_start_matches('/'), state, keep_alive, wbuf)
+        (
+            serve_store_object(req, req.path.trim_start_matches('/'), state, keep_alive, wbuf),
+            None,
+        )
     }
 }
 
@@ -639,13 +670,20 @@ pub(crate) async fn handle_client(
             keep_alive = false;
         }
 
-        let (status, keep_open) = if req.method == HttpMethod::Put {
-            handle_put(&mut stream, &mut reader, &req, &state, keep_alive, &mut wbuf).await
+        let (status, tail_body, keep_open) = if req.method == HttpMethod::Put {
+            let (st, ko) =
+                handle_put(&mut stream, &mut reader, &req, &state, keep_alive, &mut wbuf).await;
+            (st, None, ko)
         } else {
-            (route_get_or_head(&req, &state, keep_alive, &mut wbuf), keep_alive)
+            let (st, tail) = route_get_or_head(&req, &state, keep_alive, &mut wbuf);
+            (st, tail, keep_alive)
         };
 
-        if stream.write_all(&wbuf).await.is_err() {
+        let write_res = match tail_body {
+            Some(body) => stream.write_all_pair(&wbuf, body).await,
+            None => stream.write_all(&wbuf).await,
+        };
+        if write_res.is_err() {
             let _ = stream.close().await;
             return;
         }

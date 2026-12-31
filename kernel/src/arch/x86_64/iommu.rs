@@ -414,17 +414,17 @@ impl IntelVtd {
             vtd.write32(REG_FSTS, fsts);
         }
 
-        // 1. Program RTADDR (legacy mode TTM=0b00) and latch with SRTP.
+        // Program RTADDR (legacy mode TTM=0b00) and latch with SRTP.
         vtd.write64(REG_RTADDR, root_table_phys.0 & PHYS_ADDR_MASK);
         if !vtd.issue_gcmd(GCMD_SRTP, GSTS_RTPS) {
             return None;
         }
 
-        // 2. Global Context-Cache and IOTLB invalidation prior to enabling translation.
+        // Global Context-Cache and IOTLB invalidation prior to enabling translation.
         vtd.invalidate_context_global().ok()?;
         vtd.invalidate_iotlb_global().ok()?;
 
-        // 3. Enable DMA translation (GCMD.TE -> GSTS.TES).
+        // Enable DMA translation (GCMD.TE -> GSTS.TES).
         if !vtd.issue_gcmd(GCMD_TE, GSTS_TES) {
             return None;
         }
@@ -524,8 +524,11 @@ impl IntelVtd {
                 );
             }
         } else {
+            // Keep slot quarantined so `create_domain` never hands out this DID while
+            // stale hardware IOTLB entries may still reference its SLPT.
+            self.domains[slot] = Some(dom);
             crate::kbootln!(
-                "[vtd ] invalidation timeout during free_domain(dom={}); retaining SLPT frames",
+                "[vtd ] invalidation timeout during free_domain(dom={}); quarantining DID & SLPT",
                 domain_id
             );
         }

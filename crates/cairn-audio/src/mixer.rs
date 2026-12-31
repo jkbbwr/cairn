@@ -1,7 +1,7 @@
 //! Multi-stream software audio mixer & resampler for `audio-svc`.
 //!
 //! Accepts arbitrary client PCM formats (`U8`, `S16LE`, `F32LE`; mono or stereo; 8 kHz..96 kHz,
-//! including Doom's 11.025 kHz U8 mono and standard 44.1 kHz / 48 kHz streams), resamples them
+//! including 11.025 kHz U8 mono and 44.1 kHz / 48 kHz streams), resamples them
 //! to native 48 kHz stereo `S16LE`, applies per-stream & master volume/mute, soft-clips into
 //! the hardware output buffer, and fans out captured microphone PCM to capture streams.
 
@@ -46,7 +46,7 @@ impl AudioStreamDir {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleFormat {
-    /// Unsigned 8-bit PCM (`0..=255`, silence = `128`; classic SoundBlaster / Doom SFX).
+    /// Unsigned 8-bit PCM (`0..=255`, silence = `128`).
     U8 = 1,
     /// Signed 16-bit little-endian PCM (`-32768..=32767`).
     S16Le = 2,
@@ -726,8 +726,7 @@ fn apply_stream_control(
     if let Some(p) = paused {
         s.paused = p;
         if p {
-            // Immediately flush stale queued audio on pause so pause/resume stays crisp and
-            // in sync with interactive UIs (tracker, games).
+            // Flush queued audio on pause so resume does not replay stale samples.
             s.ring.clear();
         }
     }

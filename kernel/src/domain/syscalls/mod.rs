@@ -230,6 +230,7 @@ impl KernelRuntime {
             opcode::OP_VCORE_STOP => self.op_vcore_stop(domain_idx, sqe),
             opcode::OP_VCORE_SET_TLS => self.op_vcore_set_tls(domain_idx, vcore_idx, sqe),
             opcode::OP_VCORE_WAKE => self.op_vcore_wake(domain_idx, vcore_idx, sqe),
+            opcode::OP_DOMAIN_SET_NAME => self.op_domain_set_name(domain_idx, sqe),
             opcode::OP_INSPECT => self.op_inspect(domain_idx, sqe),
             opcode::OP_CAP_INSPECT => self.op_cap_inspect(domain_idx, sqe),
             opcode::OP_SQPOLL_ENABLE => self.op_sqpoll_enable(domain_idx, sqe),
@@ -263,7 +264,7 @@ impl KernelRuntime {
         let me = crate::arch::current_cpu().cpu_id;
         let expected_aps = crate::arch::online_cpu_count().saturating_sub(1);
 
-        // 1. Signal all other online CPUs to park cleanly in an interrupt-masked halt loop.
+        // Signal all other online CPUs to park in an interrupt-masked halt loop.
         SYSTEM_SHUTTING_DOWN.store(true, Ordering::SeqCst);
         for cpu in 0..(MAX_CPUS as u32) {
             if cpu != me {
@@ -277,7 +278,7 @@ impl KernelRuntime {
             }
         }
 
-        // 2. Bounded ~1 ms wait for secondary CPUs to observe shutdown and park.
+        // Bounded ~1 ms wait for secondary CPUs to observe shutdown and park.
         if expected_aps > 0 {
             let start_ns = crate::arch::monotonic_ns();
             let mut spins = 0u32;
@@ -292,13 +293,14 @@ impl KernelRuntime {
             }
         }
 
-        // 3. Drain any pending IOMMU DMA revocations before power-off or reboot.
+        // Drain any pending IOMMU DMA revocations before power-off or reboot.
         if !self.dma_drain.is_empty() {
             let pending = self.dma_drain.poll_expired(u64::MAX);
             for entry in pending {
                 self.finish_dma_drain_unmap(entry, true);
             }
             self.earliest_dma_drain_deadline_ns = u64::MAX;
+            crate::domain::state::sync_dma_drain_deadline(u64::MAX);
         }
 
         if do_reboot {

@@ -48,7 +48,8 @@ impl<B: BlockDevice> Ext4Volume<B> {
     }
 
     /// Reads up to `dst.len()` bytes from inode `ino` starting at byte `offset`.
-    /// Sparse holes return zero bytes.
+    /// Sparse holes return zero bytes. Full-block contiguous mapped runs issue direct
+    /// multi-block `read_sectors` DMA (up to 64 KiB) bypassing the metadata `BlockCache`.
     pub fn read_at(&mut self, ino: u32, offset: u64, dst: &mut [u8]) -> Result<usize, i64> {
         let inode = self.read_inode(ino)?;
         let size = inode.size();
@@ -60,7 +61,9 @@ impl<B: BlockDevice> Ext4Volume<B> {
             .len()
             .min(usize::try_from(size - offset).unwrap_or(usize::MAX));
         let block_size = self.block_size();
-        let mut blk_buf = vec![0u8; block_size];
+        let sectors_per_block = (block_size / SECTOR_SIZE) as u64;
+        let max_direct_blocks = (64 * 1024 / block_size).max(1);
+        let mut blk_buf: Vec<u8> = Vec::new();
         let mut copied = 0usize;
 
         while copied < to_read {
@@ -68,19 +71,49 @@ impl<B: BlockDevice> Ext4Volume<B> {
             let lblk = u32::try_from(file_pos / (block_size as u64))
                 .map_err(|_| errno::ERR_OVERFLOW)?;
             let in_blk = (file_pos % (block_size as u64)) as usize;
-            let chunk = (block_size - in_blk).min(to_read - copied);
+            let rem = to_read - copied;
 
-            match self.map_logical_block(&inode, lblk)? {
-                Some(pblk) => {
+            let (mapping, run_blocks) = self.map_logical_block_run(&inode, lblk)?;
+            match mapping {
+                BlockMapping::Mapped(pblk) => {
+                    // Direct multi-block read fast path when block-aligned with >= 1 full block.
+                    if in_blk == 0 && rem >= block_size {
+                        let full_blks = (rem / block_size)
+                            .min(run_blocks as usize)
+                            .min(max_direct_blocks);
+                        if pblk
+                            .checked_add(full_blks as u64)
+                            .is_none_or(|e| e > self.sb.blocks_count)
+                        {
+                            return Err(errno::ERR_INVAL);
+                        }
+                        let bytes = full_blks * block_size;
+                        let base_lba = pblk
+                            .checked_mul(sectors_per_block)
+                            .ok_or(errno::ERR_OVERFLOW)?;
+                        self.blk
+                            .read_sectors(base_lba, &mut dst[copied..copied + bytes])?;
+                        copied += bytes;
+                        continue;
+                    }
+                    let chunk = (block_size - in_blk).min(rem);
+                    if blk_buf.len() != block_size {
+                        blk_buf.resize(block_size, 0);
+                    }
                     self.read_block(pblk, &mut blk_buf)?;
                     dst[copied..copied + chunk].copy_from_slice(&blk_buf[in_blk..in_blk + chunk]);
+                    copied += chunk;
                 }
-                None => {
+                BlockMapping::Hole | BlockMapping::Unwritten(_) => {
+                    let max_zero = (run_blocks as usize)
+                        .saturating_mul(block_size)
+                        .saturating_sub(in_blk)
+                        .min(rem);
+                    let chunk = max_zero.max((block_size - in_blk).min(rem));
                     dst[copied..copied + chunk].fill(0);
+                    copied += chunk;
                 }
             }
-
-            copied += chunk;
         }
 
         Ok(copied)
@@ -102,8 +135,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
             ..Inode::default()
         };
         inode.init_empty_extent_tree();
-        self.write_inode(ino, &inode)?;
-        self.dir_add_entry(parent_ino, name, ino, EXT4_FT_REG_FILE)?;
+        if let Err(e) = self.write_inode(ino, &inode) {
+            let _ = self.free_inode(ino, false);
+            return Err(e);
+        }
+        if let Err(e) = self.dir_add_entry(parent_ino, name, ino, EXT4_FT_REG_FILE) {
+            let _ = self.free_inode(ino, false);
+            return Err(e);
+        }
         self.blk.flush()?;
         Ok(ino)
     }
@@ -158,8 +197,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
                     ..Inode::default()
                 };
                 inode.init_empty_extent_tree();
-                self.write_inode(new_ino, &inode)?;
-                self.dir_add_entry(parent_ino, name, new_ino, EXT4_FT_REG_FILE)?;
+                if let Err(e) = self.write_inode(new_ino, &inode) {
+                    let _ = self.free_inode(new_ino, false);
+                    return Err(e);
+                }
+                if let Err(e) = self.dir_add_entry(parent_ino, name, new_ino, EXT4_FT_REG_FILE) {
+                    let _ = self.free_inode(new_ino, false);
+                    return Err(e);
+                }
                 new_ino
             }
         };
@@ -345,9 +390,10 @@ impl<B: BlockDevice> Ext4Volume<B> {
             if inode.has_extents() {
                 self.truncate_extents(&mut inode, keep_blocks)?;
             } else if new_size == 0 {
-                // Allow resetting a non-extent file to 0 if needed.
+                // Reclaim all direct/indirect blocks before converting to an empty extent tree.
+                self.free_classic_blocks(&mut inode)?;
+                inode.flags |= EXT4_EXTENTS_FL;
                 inode.init_empty_extent_tree();
-                inode.blocks_lo = 0;
             } else {
                 return Err(errno::ERR_NOSYS);
             }

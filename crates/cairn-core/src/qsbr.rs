@@ -1,4 +1,4 @@
-//! Unified kernel QSBR (Quiescent-State-Based Reclamation) engine (§6).
+//! Unified kernel QSBR (Quiescent-State-Based Reclamation) engine.
 //!
 //! A single epoch-reclamation engine safely frees retired L2 CSpace slabs,
 //! tombstoned CDT nodes, and quarantined physical frames after every online
@@ -258,13 +258,12 @@ mod tests {
         let node_c = RetiredItem::CdtNode(7);
         assert_eq!(qsbr.retire(node_c), 2);
 
-        // Advance to epoch 3, but CPUs first report quiescent states at epoch 2?
-        // Simulate CPUs quiescing at epoch 2 before advancing to 3:
+        // Quiesce CPUs at epoch 2 before advancing to epoch 3.
         qsbr.quiescent_state(0);
         qsbr.quiescent_state(1);
         assert_eq!(qsbr.safe_epoch(), 2);
 
-        // Only epoch-1 items (< 2) should reclaim; epoch-2 item must stay quarantined!
+        // Only epoch-1 items (< 2) should reclaim; epoch-2 item must stay quarantined.
         let mut batch1 = Vec::new();
         assert_eq!(qsbr.drain_reclaimable(|item| batch1.push(item)), 2);
         assert_eq!(batch1, vec![frame_a, slab_b]);

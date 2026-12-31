@@ -16,11 +16,13 @@ extern crate alloc;
 
 mod guest_mem;
 mod linux_elf;
+mod net;
 mod syscall_table;
 
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
@@ -36,7 +38,10 @@ use cairn_rt::{sqe_futex_wait, sqe_futex_wake, sqe_syscall_reply, sqe_syscall_tr
 
 use crate::guest_mem::{EFAULT, GUEST_STACK_MIN, GuestMem, submit_sys_sqe};
 use crate::linux_elf::load_linux_elf_with_interp;
-use crate::syscall_table::{EAGAIN, EINTR, ETIMEDOUT, LinuxEmuState, SyscallAction};
+use crate::syscall_table::{
+    CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_PARENT_SETTID, EAGAIN, ECHILD, EINTR, ENOENT,
+    ETIMEDOUT, LinuxEmuState, StdinPollResult, SyscallAction, WNOHANG,
+};
 
 /// Self-describing Cairn ABI compatibility tag (`compat-l2`) inspected by `programs`.
 #[cfg(all(not(test), target_os = "none"))]
@@ -78,7 +83,7 @@ fn main() -> Result<ExitCode> {
         "LANG=C.UTF-8",
     ];
 
-    match run_guest(&elf_bytes, &guest_argv, &guest_envp) {
+    match run_guest(Arc::new(elf_bytes), &guest_argv, &guest_envp) {
         Ok(code) => Ok(ExitCode(code as i64)),
         Err(msg) => {
             println!("linux-emu: {msg}");
@@ -183,21 +188,65 @@ fn sqe_syscall_reply_for_vcore(
     sqe
 }
 
-/// Thread-safe per-guest state protected by `cairn::std::sync::Mutex`.
-/// Released before blocking in Ring-0 `OP_FUTEX(WAIT)`.
-struct SharedGuestState {
-    mem: GuestMem,
-    emu: LinuxEmuState,
+/// Per-process supervisor scheduling state.
+enum ProcState {
+    Running,
+    BlockedWait4 {
+        target_pid: i32,
+        wstatus_va: u64,
+        rusage_va: u64,
+        vcore_id: u32,
+    },
+    BlockedVfork {
+        child_pid: u32,
+        vcore_id: u32,
+    },
+    BlockedPipeRead {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    BlockedPipeWrite {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    BlockedStdinRead {
+        fd: i32,
+        buf_va: u64,
+        count: usize,
+        vcore_id: u32,
+    },
+    Zombie {
+        exit_code: i32,
+        term_sig: u32,
+    },
 }
 
-fn run_guest(
-    elf_bytes: &[u8],
-    guest_argv: &[&str],
-    guest_envp: &[&str],
-) -> core::result::Result<i32, &'static str> {
-    let mut pending: VecDeque<Cqe> = VecDeque::new();
+/// One sandboxed Linux guest process supervised by `linux-emu`.
+struct GuestProcess {
+    pid: u32,
+    ppid: u32,
+    child_cap: CapId,
+    child_dom_id: u32,
+    trap_frame_va: u64,
+    mem: GuestMem,
+    emu: LinuxEmuState,
+    exe_bytes: Arc<Vec<u8>>,
+    state: ProcState,
+}
 
-    // 1. Spawn strictly sandboxed standalone `TrustTier::Untrusted` child domain.
+impl GuestProcess {
+    fn is_zombie(&self) -> bool {
+        matches!(self.state, ProcState::Zombie { .. })
+    }
+}
+
+fn spawn_untrusted_domain(
+    pending: &mut VecDeque<Cqe>,
+) -> core::result::Result<(CapId, u32, u64), &'static str> {
     let create_cqe = submit_sys_sqe(
         Sqe {
             opcode: opcode::OP_DOMAIN_CREATE,
@@ -210,7 +259,7 @@ fn run_guest(
             ],
             ..Sqe::default()
         },
-        &mut pending,
+        pending,
     )
     .map_err(|_| "OP_DOMAIN_CREATE failed")?;
     if create_cqe.result < 0 {
@@ -219,19 +268,22 @@ fn run_guest(
     let child_cap = CapId(create_cqe.result as u32);
     let child_dom_id = create_cqe.aux32;
 
-    let mut guest_mem = GuestMem::new(child_cap, CapId::SELF_QUOTA);
-
-    // 2. Register as foreign-syscall supervisor (auto-VMA maps shared SyscallTrapFrame RW).
-    let reg_cqe = submit_sys_sqe(sqe_syscall_trap_register(child_cap, 0, 0), &mut pending);
+    let reg_cqe = submit_sys_sqe(sqe_syscall_trap_register(child_cap, 0, 0), pending);
     let trap_frame_va = match reg_cqe {
         Ok(cqe) if cqe.result >= 0 && cqe.aux64 != 0 => cqe.aux64,
         _ => {
-            cleanup_child(child_cap, &mut guest_mem, &mut pending);
+            let _ = submit_sys_sqe(
+                Sqe {
+                    opcode: opcode::OP_CAP_REVOKE,
+                    cap_or_grant: child_cap.raw(),
+                    ..Sqe::default()
+                },
+                pending,
+            );
             return Err("OP_SYSCALL_TRAP_REGISTER failed");
         }
     };
 
-    // 3. Register as pager so stack growth faults and guest crashes are handled cleanly.
     let pager_cqe = submit_sys_sqe(
         Sqe {
             opcode: opcode::OP_PAGER_REGISTER,
@@ -239,17 +291,450 @@ fn run_guest(
             args: [0, 0, 0, 0],
             ..Sqe::default()
         },
-        &mut pending,
+        pending,
     );
     if !matches!(pager_cqe, Ok(cqe) if cqe.result >= 0) {
-        cleanup_child(child_cap, &mut guest_mem, &mut pending);
+        let _ = submit_sys_sqe(
+            Sqe {
+                opcode: opcode::OP_CAP_REVOKE,
+                cap_or_grant: child_cap.raw(),
+                ..Sqe::default()
+            },
+            pending,
+        );
         return Err("OP_PAGER_REGISTER failed");
     }
 
-    // 4. Load static or dynamic (`PT_INTERP`) Linux ELF64 & construct System V initial stack.
+    Ok((child_cap, child_dom_id, trap_frame_va))
+}
+
+fn load_exec_binary(
+    path: &str,
+    current_exe_path: &str,
+    current_exe_bytes: &Arc<Vec<u8>>,
+) -> Option<Arc<Vec<u8>>> {
+    if path == "/proc/self/exe" || path == current_exe_path {
+        return Some(Arc::clone(current_exe_bytes));
+    }
+    if let Ok(bytes) = load_guest_binary(path) {
+        return Some(Arc::new(bytes));
+    }
+    if path.starts_with('/') {
+        let ext4_path = format!("/ext4{path}");
+        if let Ok(bytes) = fs::read(&ext4_path) {
+            return Some(Arc::new(bytes));
+        }
+        if path.starts_with("/bin/")
+            || path.starts_with("/usr/bin/")
+            || path.starts_with("/sbin/")
+            || path.starts_with("/usr/sbin/")
+        {
+            if let Some(base) = path.rsplit('/').next().filter(|s| !s.is_empty()) {
+                if let Ok(bytes) = store::get(base) {
+                    return Some(Arc::new(bytes));
+                }
+            }
+        }
+    }
+    None
+}
+
+enum Wait4Poll {
+    Reaped(u32),
+    NoChildren,
+    Pending,
+}
+
+fn try_reap_child(
+    procs: &mut Vec<GuestProcess>,
+    parent_idx: usize,
+    target_pid: i32,
+    wstatus_va: u64,
+    rusage_va: u64,
+) -> Wait4Poll {
+    let parent_pid = procs[parent_idx].pid;
+    let matches_target = |p: &GuestProcess| -> bool {
+        if p.ppid != parent_pid {
+            return false;
+        }
+        if target_pid == -1 || target_pid == 0 {
+            true
+        } else if target_pid > 0 {
+            p.pid == target_pid as u32
+        } else {
+            p.emu.pgid == (-target_pid) as u32
+        }
+    };
+
+    let zombie_pos = procs
+        .iter()
+        .position(|p| matches_target(p) && p.is_zombie());
+    if let Some(zidx) = zombie_pos {
+        let (zpid, exit_code, term_sig) = match procs[zidx].state {
+            ProcState::Zombie {
+                exit_code,
+                term_sig,
+            } => (procs[zidx].pid, exit_code, term_sig),
+            _ => unreachable!(),
+        };
+        let wstatus: u32 = if term_sig != 0 {
+            term_sig & 0x7f
+        } else {
+            ((exit_code & 0xff) as u32) << 8
+        };
+        if wstatus_va != 0 {
+            let _ = procs[parent_idx].mem.write_guest_u32(wstatus_va, wstatus);
+        }
+        if rusage_va != 0 {
+            let zeros = [0u8; 144];
+            let _ = procs[parent_idx].mem.write_guest(rusage_va, &zeros);
+        }
+        procs.remove(zidx);
+        return Wait4Poll::Reaped(zpid);
+    }
+
+    if procs.iter().any(matches_target) {
+        Wait4Poll::Pending
+    } else {
+        Wait4Poll::NoChildren
+    }
+}
+
+fn wake_vfork_parent(procs: &mut [GuestProcess], child_pid: u32, pending: &mut VecDeque<Cqe>) {
+    for p in procs.iter_mut() {
+        if let ProcState::BlockedVfork {
+            child_pid: cpid,
+            vcore_id,
+        } = p.state
+        {
+            if cpid == child_pid {
+                p.state = ProcState::Running;
+                let _ = submit_sys_sqe(
+                    sqe_syscall_reply_for_vcore(
+                        p.child_cap,
+                        syscall_reply::RESUME,
+                        child_pid as i64,
+                        0,
+                        vcore_id,
+                    ),
+                    pending,
+                );
+            }
+        }
+    }
+}
+
+fn wake_blocked_processes(
+    procs: &mut Vec<GuestProcess>,
+    root_pid: u32,
+    pending: &mut VecDeque<Cqe>,
+) -> Option<i32> {
+    loop {
+        let mut progressed = false;
+
+        // 1. Retry blocked pipe reads/writes and interactive stdin reads.
+        for i in 0..procs.len() {
+            match procs[i].state {
+                ProcState::BlockedPipeRead {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    let p = &mut procs[i];
+                    if let Some(rc) = p.emu.try_pipe_read(&mut p.mem, fd, buf_va, count) {
+                        p.state = ProcState::Running;
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p.child_cap,
+                                syscall_reply::RESUME,
+                                rc,
+                                0,
+                                vcore_id,
+                            ),
+                            pending,
+                        );
+                        progressed = true;
+                    }
+                }
+                ProcState::BlockedPipeWrite {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    let p = &mut procs[i];
+                    if let Some(rc) = p.emu.try_pipe_write(&mut p.mem, fd, buf_va, count) {
+                        p.state = ProcState::Running;
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p.child_cap,
+                                syscall_reply::RESUME,
+                                rc,
+                                0,
+                                vcore_id,
+                            ),
+                            pending,
+                        );
+                        progressed = true;
+                    }
+                }
+                ProcState::BlockedStdinRead {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    let poll = {
+                        let p = &mut procs[i];
+                        p.emu.try_stdin_read(&mut p.mem, fd, buf_va, count)
+                    };
+                    match poll {
+                        StdinPollResult::Ready(rc) => {
+                            let p = &mut procs[i];
+                            p.state = ProcState::Running;
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p.child_cap,
+                                    syscall_reply::RESUME,
+                                    rc,
+                                    0,
+                                    vcore_id,
+                                ),
+                                pending,
+                            );
+                            progressed = true;
+                        }
+                        StdinPollResult::Interrupt => {
+                            if let Some(root_rc) = finish_child_process(
+                                procs,
+                                i,
+                                root_pid,
+                                130,
+                                2,
+                                Some(vcore_id),
+                                pending,
+                            ) {
+                                return Some(root_rc);
+                            }
+                            progressed = true;
+                            break;
+                        }
+                        StdinPollResult::WouldBlock => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Retry blocked `wait4` parents.
+        let mut idx = 0;
+        while idx < procs.len() {
+            if let ProcState::BlockedWait4 {
+                target_pid,
+                wstatus_va,
+                rusage_va,
+                vcore_id,
+            } = procs[idx].state
+            {
+                let parent_pid = procs[idx].pid;
+                match try_reap_child(procs, idx, target_pid, wstatus_va, rusage_va) {
+                    Wait4Poll::Reaped(zpid) => {
+                        if let Some(p) = procs.iter_mut().find(|p| p.pid == parent_pid) {
+                            p.state = ProcState::Running;
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p.child_cap,
+                                    syscall_reply::RESUME,
+                                    zpid as i64,
+                                    0,
+                                    vcore_id,
+                                ),
+                                pending,
+                            );
+                        }
+                        progressed = true;
+                        break;
+                    }
+                    Wait4Poll::NoChildren => {
+                        let p = &mut procs[idx];
+                        p.state = ProcState::Running;
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p.child_cap,
+                                syscall_reply::RESUME,
+                                ECHILD,
+                                0,
+                                vcore_id,
+                            ),
+                            pending,
+                        );
+                        progressed = true;
+                    }
+                    Wait4Poll::Pending => {}
+                }
+            }
+            idx += 1;
+        }
+
+        if !progressed {
+            // Avoid deadlocking if all live processes are blocked on pipes with no runnable peer.
+            let any_running_or_stdin = procs.iter().any(|p| {
+                matches!(
+                    p.state,
+                    ProcState::Running | ProcState::BlockedStdinRead { .. }
+                )
+            });
+            if !any_running_or_stdin {
+                let mut broke_deadlock = false;
+                for p in procs.iter_mut() {
+                    match p.state {
+                        ProcState::BlockedPipeRead { vcore_id, .. }
+                        | ProcState::BlockedPipeWrite { vcore_id, .. } => {
+                            p.state = ProcState::Running;
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p.child_cap,
+                                    syscall_reply::RESUME,
+                                    EAGAIN,
+                                    0,
+                                    vcore_id,
+                                ),
+                                pending,
+                            );
+                            broke_deadlock = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if broke_deadlock {
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn cleanup_all_procs(procs: &mut Vec<GuestProcess>, pending: &mut VecDeque<Cqe>) {
+    for p in procs.iter_mut() {
+        if !p.is_zombie() {
+            p.emu.close_all_fds();
+            p.emu.stop_secondary_vcores(pending);
+            cleanup_child(p.child_cap, &mut p.mem, pending);
+        }
+    }
+    procs.clear();
+}
+
+fn finish_child_process(
+    procs: &mut Vec<GuestProcess>,
+    proc_idx: usize,
+    root_pid: u32,
+    exit_code: i32,
+    term_sig: u32,
+    terminate_vcore: Option<u32>,
+    pending: &mut VecDeque<Cqe>,
+) -> Option<i32> {
+    let pid = procs[proc_idx].pid;
+    if let Some(vcore_id) = terminate_vcore {
+        let cap = procs[proc_idx].child_cap;
+        let _ = submit_sys_sqe(
+            sqe_syscall_reply_for_vcore(
+                cap,
+                syscall_reply::TERMINATE,
+                exit_code as i64,
+                0,
+                vcore_id,
+            ),
+            pending,
+        );
+    }
+    procs[proc_idx].emu.close_all_fds();
+    procs[proc_idx].emu.stop_secondary_vcores(pending);
+    let cap = procs[proc_idx].child_cap;
+    cleanup_child(cap, &mut procs[proc_idx].mem, pending);
+    procs[proc_idx].child_cap = CapId::INVALID;
+    procs[proc_idx].child_dom_id = 0;
+    procs[proc_idx].state = ProcState::Zombie {
+        exit_code,
+        term_sig,
+    };
+
+    if pid == root_pid {
+        io::flush();
+        cleanup_all_procs(procs, pending);
+        return Some(if term_sig != 0 {
+            128 + term_sig as i32
+        } else {
+            exit_code
+        });
+    }
+
+    // Reparent any orphaned children to the root guest process.
+    for other in procs.iter_mut() {
+        if other.ppid == pid {
+            other.ppid = root_pid;
+            other.emu.ppid = root_pid;
+        }
+    }
+
+    wake_vfork_parent(procs, pid, pending);
+    wake_blocked_processes(procs, root_pid, pending)
+}
+
+/// Async `SYSCALL_TRAP` / `FAULT` CQEs captured by the `SystemRing` hook while
+/// `linux-emu` performs unrelated IPC waits (e.g. `store::get` / `fs::read`).
+static STASHED_TRAP_CQES: Mutex<VecDeque<Cqe>> = Mutex::new(VecDeque::new());
+
+fn stash_trap_cqe_hook(cqe: Cqe) {
+    STASHED_TRAP_CQES.lock().push_back(cqe);
+}
+
+fn drain_stashed_traps(pending: &mut VecDeque<Cqe>) {
+    let mut q = STASHED_TRAP_CQES.lock();
+    while let Some(cqe) = q.pop_front() {
+        pending.push_back(cqe);
+    }
+}
+
+struct TrapHookGuard;
+
+impl TrapHookGuard {
+    fn install() -> Self {
+        let _ = cairn::__rt::with_runtime(|rt| {
+            rt.sys.set_trap_cqe_hook(Some(stash_trap_cqe_hook));
+        });
+        Self
+    }
+}
+
+impl Drop for TrapHookGuard {
+    fn drop(&mut self) {
+        let _ = cairn::__rt::with_runtime(|rt| {
+            rt.sys.set_trap_cqe_hook(None);
+        });
+        STASHED_TRAP_CQES.lock().clear();
+    }
+}
+
+fn run_guest(
+    elf_bytes: Arc<Vec<u8>>,
+    guest_argv: &[&str],
+    guest_envp: &[&str],
+) -> core::result::Result<i32, &'static str> {
+    let _trap_hook = TrapHookGuard::install();
+    let mut pending: VecDeque<Cqe> = VecDeque::new();
+
+    // 1. Spawn strictly sandboxed standalone `TrustTier::Untrusted` root child domain.
+    let (child_cap, child_dom_id, trap_frame_va) = spawn_untrusted_domain(&mut pending)?;
+    let mut guest_mem = GuestMem::new(child_cap, CapId::SELF_QUOTA);
+
+    // 2. Load static or dynamic (`PT_INTERP`) Linux ELF64 & construct System V initial stack.
     let loaded = match load_linux_elf_with_interp(
         &mut guest_mem,
-        elf_bytes,
+        &elf_bytes,
         guest_argv,
         guest_envp,
         &mut pending,
@@ -262,16 +747,26 @@ fn run_guest(
         }
     };
 
-    // 5. Initialize thread-safe emulator state BEFORE starting the child VCore so any early
-    //    `SYSCALL_TRAP` CQE can never race with runtime initialization.
+    // 3. Initialize root process table entry BEFORE starting VCore 0.
+    let root_pid = child_dom_id.max(2);
+    let mut next_pid = root_pid.saturating_add(1);
     let exe_path = guest_argv.first().copied().unwrap_or("/guest");
-    let emu = LinuxEmuState::new(child_dom_id.max(2), exe_path);
-    let shared = Mutex::new(SharedGuestState {
+    let emu = LinuxEmuState::new(root_pid, exe_path);
+
+    let mut procs: Vec<GuestProcess> = Vec::with_capacity(8);
+    procs.push(GuestProcess {
+        pid: root_pid,
+        ppid: 1,
+        child_cap,
+        child_dom_id,
+        trap_frame_va,
         mem: guest_mem,
         emu,
+        exe_bytes: elf_bytes,
+        state: ProcState::Running,
     });
 
-    // 6. Launch child primary VCore at `loaded.entry_va` (`interp_entry` if dynamic, else `main_entry`).
+    // 4. Launch root child primary VCore at `loaded.entry_va`.
     let start_cqe = submit_sys_sqe(
         Sqe {
             opcode: opcode::OP_VCORE_START,
@@ -282,49 +777,59 @@ fn run_guest(
         &mut pending,
     );
     if !matches!(start_cqe, Ok(cqe) if cqe.result >= 0) {
-        let mut g = shared.lock();
-        g.emu.stop_secondary_vcores(&mut pending);
-        cleanup_child(child_cap, &mut g.mem, &mut pending);
+        cleanup_all_procs(&mut procs, &mut pending);
         return Err("OP_VCORE_START failed");
     }
 
-    // 7. Trap-and-emulate supervisor event loop.
+    // 5. Multi-process trap-and-emulate supervisor event loop.
     let exit_code = loop {
-        let cqe = match next_child_event(&mut pending) {
-            Some(ev) => ev,
-            None => {
-                let mut g = shared.lock();
-                g.emu.stop_secondary_vcores(&mut pending);
-                cleanup_child(child_cap, &mut g.mem, &mut pending);
+        let has_stdin_waiter = procs
+            .iter()
+            .any(|p| matches!(p.state, ProcState::BlockedStdinRead { .. }));
+        let cqe = match next_child_event(&mut pending, has_stdin_waiter) {
+            NextEvent::Cqe(ev) => ev,
+            NextEvent::PollStdin => {
+                if let Some(root_rc) = wake_blocked_processes(&mut procs, root_pid, &mut pending) {
+                    break root_rc;
+                }
+                continue;
+            }
+            NextEvent::Error => {
+                cleanup_all_procs(&mut procs, &mut pending);
                 return Err("failed waiting for child trap event");
             }
         };
 
         if (cqe.flags & cqe_flags::SYSCALL_TRAP) != 0 {
             fence(Ordering::Acquire);
-            let frame =
-                unsafe { core::ptr::read_volatile(trap_frame_va as *const SyscallTrapFrame) };
+            let dom_id = cqe.aux32;
+            let Some(proc_idx) = procs
+                .iter()
+                .position(|p| !p.is_zombie() && p.child_dom_id == dom_id)
+            else {
+                continue;
+            };
+            let p_cap = procs[proc_idx].child_cap;
+            let p_trap_va = procs[proc_idx].trap_frame_va;
 
-            // Detect when a concurrent sibling VCore overwrote the shared single-slot
-            // `SyscallTrapFrame` before we popped this earlier CQE: reply specifically to
-            // the overwritten VCore (`args[3] = cand_vcore_id + 1`) without resuming the
-            // overwriting VCore (`frame.child_vcore_id`) whose frame is still intact.
+            let slot_idx = (cqe.user_data as usize) % cairn_abi::SYSCALL_TRAP_FRAME_SLOTS;
+            let slot_va =
+                p_trap_va + (slot_idx * cairn_abi::SYSCALL_TRAP_FRAME_STRIDE) as u64;
+            let frame = unsafe { core::ptr::read_volatile(slot_va as *const SyscallTrapFrame) };
+
             let cqe_nr = cqe.result as u64;
             let cqe_pc = cqe.aux64;
             if frame.nr != cqe_nr || frame.pc != cqe_pc {
-                let candidates = {
-                    let g = shared.lock();
-                    g.emu.overwritten_trap_candidates(
-                        frame.arch_id,
-                        cqe_nr,
-                        frame.child_vcore_id,
-                    )
-                };
+                let candidates = procs[proc_idx].emu.overwritten_trap_candidates(
+                    frame.arch_id,
+                    cqe_nr,
+                    frame.child_vcore_id,
+                );
                 for (cand_vcore_id, fallback_ret) in candidates {
                     if matches!(
                         submit_sys_sqe(
                             sqe_syscall_reply_for_vcore(
-                                child_cap,
+                                p_cap,
                                 syscall_reply::RESUME,
                                 fallback_ret,
                                 0,
@@ -341,16 +846,15 @@ fn run_guest(
             }
 
             let action = {
-                let mut g = shared.lock();
-                let SharedGuestState { mem, emu } = &mut *g;
-                emu.dispatch(mem, &frame, &mut pending)
+                let p = &mut procs[proc_idx];
+                p.emu.dispatch(&mut p.mem, &frame, &mut pending)
             };
 
             match action {
                 SyscallAction::Resume(ret) => {
                     let _ = submit_sys_sqe(
                         sqe_syscall_reply_for_vcore(
-                            child_cap,
+                            p_cap,
                             syscall_reply::RESUME,
                             ret,
                             0,
@@ -358,11 +862,16 @@ fn run_guest(
                         ),
                         &mut pending,
                     );
+                    if let Some(root_rc) =
+                        wake_blocked_processes(&mut procs, root_pid, &mut pending)
+                    {
+                        break root_rc;
+                    }
                 }
                 SyscallAction::ResumeSetTls { ret, tls_base } => {
                     let _ = submit_sys_sqe(
                         sqe_syscall_reply_for_vcore(
-                            child_cap,
+                            p_cap,
                             syscall_reply::RESUME_SET_TLS,
                             ret,
                             tls_base,
@@ -370,6 +879,373 @@ fn run_guest(
                         ),
                         &mut pending,
                     );
+                }
+                SyscallAction::Fork {
+                    is_vfork,
+                    child_sp,
+                    ptid,
+                    ctid,
+                    flags,
+                    vcore_id,
+                } => {
+                    let (new_cap, new_dom_id, new_trap_va) = match spawn_untrusted_domain(&mut pending) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p_cap,
+                                    syscall_reply::RESUME,
+                                    EAGAIN,
+                                    0,
+                                    vcore_id,
+                                ),
+                                &mut pending,
+                            );
+                            continue;
+                        }
+                    };
+                    let mut child_mem = match procs[proc_idx].mem.clone_for_fork(new_cap, &mut pending) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let _ = submit_sys_sqe(
+                                Sqe {
+                                    opcode: opcode::OP_CAP_REVOKE,
+                                    cap_or_grant: new_cap.raw(),
+                                    ..Sqe::default()
+                                },
+                                &mut pending,
+                            );
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p_cap,
+                                    syscall_reply::RESUME,
+                                    e,
+                                    0,
+                                    vcore_id,
+                                ),
+                                &mut pending,
+                            );
+                            continue;
+                        }
+                    };
+
+                    let child_pid = next_pid;
+                    next_pid = next_pid.saturating_add(1);
+                    if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+                        let _ = procs[proc_idx].mem.write_guest_u32(ptid, child_pid);
+                    }
+                    if (flags & CLONE_CHILD_SETTID) != 0 && ctid != 0 {
+                        let _ = child_mem.write_guest_u32(ctid, child_pid);
+                    }
+                    let mut child_emu = procs[proc_idx].emu.fork_for_child(child_pid);
+                    if (flags & CLONE_CHILD_CLEARTID) != 0 {
+                        child_emu.set_child_clear_tid(ctid);
+                    }
+
+                    // Clone full parent VCore register context into child VCore 0 with return = 0.
+                    let clone_cqe = submit_sys_sqe(
+                        sqe_syscall_reply_for_vcore(
+                            p_cap,
+                            syscall_reply::CLONE_CONTEXT,
+                            new_cap.raw() as i64,
+                            child_sp,
+                            vcore_id,
+                        ),
+                        &mut pending,
+                    );
+                    if !matches!(clone_cqe, Ok(cqe) if cqe.result >= 0) {
+                        cleanup_child(new_cap, &mut child_mem, &mut pending);
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                EAGAIN,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                        continue;
+                    }
+
+                    let parent_pid = procs[proc_idx].pid;
+                    let exe_bytes_clone = Arc::clone(&procs[proc_idx].exe_bytes);
+                    procs.push(GuestProcess {
+                        pid: child_pid,
+                        ppid: parent_pid,
+                        child_cap: new_cap,
+                        child_dom_id: new_dom_id,
+                        trap_frame_va: new_trap_va,
+                        mem: child_mem,
+                        emu: child_emu,
+                        exe_bytes: exe_bytes_clone,
+                        state: ProcState::Running,
+                    });
+
+                    if is_vfork {
+                        procs[proc_idx].state = ProcState::BlockedVfork {
+                            child_pid,
+                            vcore_id,
+                        };
+                    } else {
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                child_pid as i64,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                    }
+                }
+                SyscallAction::Execve {
+                    path,
+                    argv,
+                    envp,
+                    vcore_id,
+                } => {
+                    let Some(new_elf) = load_exec_binary(
+                        &path,
+                        procs[proc_idx].emu.exe_path(),
+                        &procs[proc_idx].exe_bytes,
+                    ) else {
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                ENOENT,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                        continue;
+                    };
+
+                    let (new_cap, new_dom_id, new_trap_va) = match spawn_untrusted_domain(&mut pending) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p_cap,
+                                    syscall_reply::RESUME,
+                                    EAGAIN,
+                                    0,
+                                    vcore_id,
+                                ),
+                                &mut pending,
+                            );
+                            continue;
+                        }
+                    };
+                    let mut new_mem = GuestMem::new(new_cap, CapId::SELF_QUOTA);
+                    let argv_refs: Vec<&str> = if argv.is_empty() {
+                        alloc::vec![path.as_str()]
+                    } else {
+                        argv.iter().map(String::as_str).collect()
+                    };
+                    let envp_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
+
+                    let loaded = match load_linux_elf_with_interp(
+                        &mut new_mem,
+                        &new_elf,
+                        &argv_refs,
+                        &envp_refs,
+                        &mut pending,
+                        resolve_interpreter,
+                    ) {
+                        Ok(info) => info,
+                        Err(_) => {
+                            cleanup_child(new_cap, &mut new_mem, &mut pending);
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p_cap,
+                                    syscall_reply::RESUME,
+                                    ENOENT,
+                                    0,
+                                    vcore_id,
+                                ),
+                                &mut pending,
+                            );
+                            continue;
+                        }
+                    };
+
+                    let start_cqe = submit_sys_sqe(
+                        Sqe {
+                            opcode: opcode::OP_VCORE_START,
+                            cap_or_grant: new_cap.raw(),
+                            args: [loaded.entry_va, loaded.initial_sp, 0, 0],
+                            ..Sqe::default()
+                        },
+                        &mut pending,
+                    );
+                    if !matches!(start_cqe, Ok(cqe) if cqe.result >= 0) {
+                        cleanup_child(new_cap, &mut new_mem, &mut pending);
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                EAGAIN,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                        continue;
+                    }
+
+                    // Tear down the old domain cleanly and swap in the new image under the same PID.
+                    let _ = submit_sys_sqe(
+                        sqe_syscall_reply_for_vcore(
+                            p_cap,
+                            syscall_reply::TERMINATE,
+                            0,
+                            0,
+                            vcore_id,
+                        ),
+                        &mut pending,
+                    );
+                    procs[proc_idx].emu.stop_secondary_vcores(&mut pending);
+                    let mut old_mem = core::mem::replace(&mut procs[proc_idx].mem, new_mem);
+                    cleanup_child(p_cap, &mut old_mem, &mut pending);
+
+                    let new_exe_path = if path == "/proc/self/exe" {
+                        String::from(procs[proc_idx].emu.exe_path())
+                    } else {
+                        path
+                    };
+                    procs[proc_idx].child_cap = new_cap;
+                    procs[proc_idx].child_dom_id = new_dom_id;
+                    procs[proc_idx].trap_frame_va = new_trap_va;
+                    procs[proc_idx].exe_bytes = new_elf;
+                    procs[proc_idx].emu.reset_for_exec(&new_exe_path);
+                    procs[proc_idx].state = ProcState::Running;
+
+                    let exec_pid = procs[proc_idx].pid;
+                    wake_vfork_parent(&mut procs, exec_pid, &mut pending);
+                    if let Some(root_rc) =
+                        wake_blocked_processes(&mut procs, root_pid, &mut pending)
+                    {
+                        break root_rc;
+                    }
+                }
+                SyscallAction::Wait4 {
+                    target_pid,
+                    wstatus_va,
+                    options,
+                    rusage_va,
+                    vcore_id,
+                } => match try_reap_child(&mut procs, proc_idx, target_pid, wstatus_va, rusage_va) {
+                    Wait4Poll::Reaped(zpid) => {
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                zpid as i64,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                    }
+                    Wait4Poll::NoChildren => {
+                        let _ = submit_sys_sqe(
+                            sqe_syscall_reply_for_vcore(
+                                p_cap,
+                                syscall_reply::RESUME,
+                                ECHILD,
+                                0,
+                                vcore_id,
+                            ),
+                            &mut pending,
+                        );
+                    }
+                    Wait4Poll::Pending => {
+                        if (options & WNOHANG) != 0 {
+                            let _ = submit_sys_sqe(
+                                sqe_syscall_reply_for_vcore(
+                                    p_cap,
+                                    syscall_reply::RESUME,
+                                    0,
+                                    0,
+                                    vcore_id,
+                                ),
+                                &mut pending,
+                            );
+                        } else {
+                            procs[proc_idx].state = ProcState::BlockedWait4 {
+                                target_pid,
+                                wstatus_va,
+                                rusage_va,
+                                vcore_id,
+                            };
+                        }
+                    }
+                },
+                SyscallAction::BlockPipeRead {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    procs[proc_idx].state = ProcState::BlockedPipeRead {
+                        fd,
+                        buf_va,
+                        count,
+                        vcore_id,
+                    };
+                    if let Some(root_rc) =
+                        wake_blocked_processes(&mut procs, root_pid, &mut pending)
+                    {
+                        break root_rc;
+                    }
+                }
+                SyscallAction::BlockPipeWrite {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    procs[proc_idx].state = ProcState::BlockedPipeWrite {
+                        fd,
+                        buf_va,
+                        count,
+                        vcore_id,
+                    };
+                    if let Some(root_rc) =
+                        wake_blocked_processes(&mut procs, root_pid, &mut pending)
+                    {
+                        break root_rc;
+                    }
+                }
+                SyscallAction::BlockStdinRead {
+                    fd,
+                    buf_va,
+                    count,
+                    vcore_id,
+                } => {
+                    procs[proc_idx].state = ProcState::BlockedStdinRead {
+                        fd,
+                        buf_va,
+                        count,
+                        vcore_id,
+                    };
+                }
+                SyscallAction::Interrupt { vcore_id } => {
+                    if let Some(root_rc) = finish_child_process(
+                        &mut procs,
+                        proc_idx,
+                        root_pid,
+                        130,
+                        2,
+                        Some(vcore_id),
+                        &mut pending,
+                    ) {
+                        break root_rc;
+                    }
                 }
                 SyscallAction::FutexWait {
                     uaddr,
@@ -379,7 +1255,6 @@ fn run_guest(
                     vcore_id,
                     alive_threads,
                 } => {
-                    // Execute kernel `OP_FUTEX(WAIT)` WITHOUT holding `shared` mutex.
                     match wait_guest_futex(
                         host_va,
                         expected,
@@ -391,7 +1266,7 @@ fn run_guest(
                         FutexWaitResult::Reply(ret) => {
                             let _ = submit_sys_sqe(
                                 sqe_syscall_reply_for_vcore(
-                                    child_cap,
+                                    p_cap,
                                     syscall_reply::RESUME,
                                     ret,
                                     0,
@@ -401,40 +1276,75 @@ fn run_guest(
                             );
                         }
                         FutexWaitResult::SiblingTrapped => {
-                            // Re-validate `uaddr` under `shared.lock()` after dispatching any
-                            // sibling syscall (which may have `munmap`/`mremap`'d `host_va`).
-                            let check_waiter_ret = |pending: &mut VecDeque<Cqe>| -> i64 {
-                                let mut g = shared.lock();
-                                let ret = match g.mem.guest_atomic_u32(uaddr) {
-                                    Some(atom) => {
-                                        if atom.load(Ordering::Acquire) != expected {
-                                            0
-                                        } else {
-                                            EINTR
+                            let check_waiter_ret =
+                                |proc: &mut GuestProcess, pending: &mut VecDeque<Cqe>| -> i64 {
+                                    let ret = match proc.mem.guest_atomic_u32(uaddr) {
+                                        Some(atom) => {
+                                            if atom.load(Ordering::Acquire) != expected {
+                                                0
+                                            } else {
+                                                EINTR
+                                            }
                                         }
-                                    }
-                                    None => EFAULT,
+                                        None => EFAULT,
+                                    };
+                                    proc.mem.drain_deferred_cqes(pending);
+                                    ret
                                 };
-                                g.mem.drain_deferred_cqes(pending);
-                                ret
-                            };
 
-                            // A sibling VCore (`vcore_id > 0`) trapped while VCore 0 was parked
-                            // in `futex(WAIT)`. Consume its CQE, dispatch it now, and target
-                            // each VCore explicitly via `args[3] = vcore_id + 1`.
-                            if let Some(sib_cqe) = pop_pending_syscall_trap(&mut pending) {
-                                let _ = sib_cqe;
+                            if let Some(sib_cqe) = pop_pending_syscall_trap_for_dom(&mut pending, dom_id) {
                                 fence(Ordering::Acquire);
+                                let sib_slot_idx = (sib_cqe.user_data as usize)
+                                    % cairn_abi::SYSCALL_TRAP_FRAME_SLOTS;
+                                let sib_slot_va = p_trap_va
+                                    + (sib_slot_idx * cairn_abi::SYSCALL_TRAP_FRAME_STRIDE) as u64;
                                 let sib_frame = unsafe {
                                     core::ptr::read_volatile(
-                                        trap_frame_va as *const SyscallTrapFrame,
+                                        sib_slot_va as *const SyscallTrapFrame,
                                     )
                                 };
+                                let cqe_nr = sib_cqe.result as u64;
+                                let cqe_pc = sib_cqe.aux64;
+                                if sib_frame.nr != cqe_nr || sib_frame.pc != cqe_pc {
+                                    let candidates = procs[proc_idx].emu.overwritten_trap_candidates(
+                                        sib_frame.arch_id,
+                                        cqe_nr,
+                                        sib_frame.child_vcore_id,
+                                    );
+                                    for (cand_vcore_id, fallback_ret) in candidates {
+                                        if matches!(
+                                            submit_sys_sqe(
+                                                sqe_syscall_reply_for_vcore(
+                                                    p_cap,
+                                                    syscall_reply::RESUME,
+                                                    fallback_ret,
+                                                    0,
+                                                    cand_vcore_id,
+                                                ),
+                                                &mut pending,
+                                            ),
+                                            Ok(reply_cqe) if reply_cqe.result >= 0
+                                        ) {
+                                            break;
+                                        }
+                                    }
+                                    let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
+                                    let _ = submit_sys_sqe(
+                                        sqe_syscall_reply_for_vcore(
+                                            p_cap,
+                                            syscall_reply::RESUME,
+                                            v0_ret,
+                                            0,
+                                            vcore_id,
+                                        ),
+                                        &mut pending,
+                                    );
+                                    continue;
+                                }
                                 let sib_vcore_id = sib_frame.child_vcore_id;
                                 let sib_action = {
-                                    let mut g = shared.lock();
-                                    let SharedGuestState { mem, emu } = &mut *g;
-                                    emu.dispatch(mem, &sib_frame, &mut pending)
+                                    let p = &mut procs[proc_idx];
+                                    p.emu.dispatch(&mut p.mem, &sib_frame, &mut pending)
                                 };
                                 match sib_action {
                                     SyscallAction::ExitThread {
@@ -463,10 +1373,10 @@ fn run_guest(
                                             },
                                             &mut pending,
                                         );
-                                        let v0_ret = check_waiter_ret(&mut pending);
+                                        let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
                                         let _ = submit_sys_sqe(
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
@@ -476,17 +1386,17 @@ fn run_guest(
                                         );
                                     }
                                     SyscallAction::Resume(sib_ret) => {
-                                        let v0_ret = check_waiter_ret(&mut pending);
+                                        let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
                                         submit_batched_replies(
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
                                                 vcore_id,
                                             ),
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 sib_ret,
                                                 0,
@@ -499,17 +1409,17 @@ fn run_guest(
                                         ret: sib_ret,
                                         tls_base,
                                     } => {
-                                        let v0_ret = check_waiter_ret(&mut pending);
+                                        let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
                                         submit_batched_replies(
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
                                                 vcore_id,
                                             ),
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME_SET_TLS,
                                                 sib_ret,
                                                 tls_base,
@@ -518,18 +1428,31 @@ fn run_guest(
                                             &mut pending,
                                         );
                                     }
-                                    SyscallAction::FutexWait { .. } => {
-                                        let v0_ret = check_waiter_ret(&mut pending);
+                                    SyscallAction::Terminate(status) => {
+                                        if let Some(root_rc) = finish_child_process(
+                                            &mut procs,
+                                            proc_idx,
+                                            root_pid,
+                                            status,
+                                            0,
+                                            Some(sib_vcore_id),
+                                            &mut pending,
+                                        ) {
+                                            break root_rc;
+                                        }
+                                    }
+                                    _ => {
+                                        let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
                                         submit_batched_replies(
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 v0_ret,
                                                 0,
                                                 vcore_id,
                                             ),
                                             sqe_syscall_reply_for_vcore(
-                                                child_cap,
+                                                p_cap,
                                                 syscall_reply::RESUME,
                                                 EINTR,
                                                 0,
@@ -538,25 +1461,12 @@ fn run_guest(
                                             &mut pending,
                                         );
                                     }
-                                    SyscallAction::Terminate(status) => {
-                                        let _ = submit_sys_sqe(
-                                            sqe_syscall_reply_for_vcore(
-                                                child_cap,
-                                                syscall_reply::TERMINATE,
-                                                status as i64,
-                                                0,
-                                                sib_vcore_id,
-                                            ),
-                                            &mut pending,
-                                        );
-                                        break status;
-                                    }
                                 }
                             } else {
-                                let v0_ret = check_waiter_ret(&mut pending);
+                                let v0_ret = check_waiter_ret(&mut procs[proc_idx], &mut pending);
                                 let _ = submit_sys_sqe(
                                     sqe_syscall_reply_for_vcore(
-                                        child_cap,
+                                        p_cap,
                                         syscall_reply::RESUME,
                                         v0_ret,
                                         0,
@@ -593,30 +1503,38 @@ fn run_guest(
                     );
                 }
                 SyscallAction::Terminate(status) => {
-                    let _ = submit_sys_sqe(
-                        sqe_syscall_reply_for_vcore(
-                            child_cap,
-                            syscall_reply::TERMINATE,
-                            status as i64,
-                            0,
-                            frame.child_vcore_id,
-                        ),
+                    if let Some(root_rc) = finish_child_process(
+                        &mut procs,
+                        proc_idx,
+                        root_pid,
+                        status,
+                        0,
+                        Some(frame.child_vcore_id),
                         &mut pending,
-                    );
-                    break status;
+                    ) {
+                        break root_rc;
+                    }
                 }
             }
         } else if (cqe.flags & cqe_flags::FAULT) != 0 {
+            let dom_id = (cqe.aux32 & 0xFFFF) as u32;
+            let Some(proc_idx) = procs
+                .iter()
+                .position(|p| !p.is_zombie() && p.child_dom_id == dom_id)
+            else {
+                continue;
+            };
+            let p_cap = procs[proc_idx].child_cap;
             let far = cqe.result as u64;
             let pc = cqe.aux64;
             let is_exec = (cqe.flags & cqe_flags::FAULT_EXEC) != 0;
 
             let handled = {
-                let mut g = shared.lock();
-                if !is_exec && far >= GUEST_STACK_MIN && far < g.mem.stack_bottom {
-                    g.mem.grow_stack_to(far, &mut pending).is_ok()
+                let p = &mut procs[proc_idx];
+                if !is_exec && far >= GUEST_STACK_MIN && far < p.mem.stack_bottom {
+                    p.mem.grow_stack_to(far, &mut pending).is_ok()
                 } else if !is_exec {
-                    matches!(g.mem.fault_lazy_rw(far, &mut pending), Ok(true))
+                    matches!(p.mem.fault_lazy_rw(far, &mut pending), Ok(true))
                 } else {
                     false
                 }
@@ -626,7 +1544,7 @@ fn run_guest(
                 let _ = submit_sys_sqe(
                     Sqe {
                         opcode: opcode::OP_FAULT_REPLY,
-                        cap_or_grant: child_cap.raw(),
+                        cap_or_grant: p_cap.raw(),
                         args: [fault_reply::RESUME, 0, 0, 0],
                         ..Sqe::default()
                     },
@@ -635,29 +1553,34 @@ fn run_guest(
             } else {
                 io::flush();
                 println!(
-                    "linux-emu: guest fault (SIGSEGV) at PC={:#018x} FAR={:#018x}",
-                    pc, far
+                    "linux-emu: guest fault (SIGSEGV) pid={} at PC={:#018x} FAR={:#018x}",
+                    procs[proc_idx].pid, pc, far
                 );
                 let _ = submit_sys_sqe(
                     Sqe {
                         opcode: opcode::OP_FAULT_REPLY,
-                        cap_or_grant: child_cap.raw(),
+                        cap_or_grant: p_cap.raw(),
                         args: [fault_reply::TERMINATE, 0, 0, 0],
                         ..Sqe::default()
                     },
                     &mut pending,
                 );
-                break 139;
+                if let Some(root_rc) = finish_child_process(
+                    &mut procs,
+                    proc_idx,
+                    root_pid,
+                    139,
+                    11,
+                    None,
+                    &mut pending,
+                ) {
+                    break root_rc;
+                }
             }
         }
     };
 
     io::flush();
-    {
-        let mut g = shared.lock();
-        g.emu.stop_secondary_vcores(&mut pending);
-        cleanup_child(child_cap, &mut g.mem, &mut pending);
-    }
     Ok(exit_code)
 }
 
@@ -666,10 +1589,10 @@ enum FutexWaitResult {
     SiblingTrapped,
 }
 
-fn pop_pending_syscall_trap(pending: &mut VecDeque<Cqe>) -> Option<Cqe> {
+fn pop_pending_syscall_trap_for_dom(pending: &mut VecDeque<Cqe>, dom_id: u32) -> Option<Cqe> {
     let idx = pending
         .iter()
-        .position(|c| (c.flags & cqe_flags::SYSCALL_TRAP) != 0)?;
+        .position(|c| (c.flags & cqe_flags::SYSCALL_TRAP) != 0 && c.aux32 == dom_id)?;
     pending.remove(idx)
 }
 
@@ -853,8 +1776,8 @@ fn wait_guest_futex(
                 }
             }
             KernelFutexOutcome::SiblingTrap => {
-                // Cancel our parked kernel waiter entry cleanly and let the supervisor dispatch
-                // the sibling's syscall atomically with VCore 0's wakeup!
+                // Cancel our parked kernel waiter entry and let the supervisor dispatch
+                // the sibling's syscall atomically with VCore 0's wakeup.
                 let _ = submit_sys_sqe(sqe_futex_wake(host_va, 1, 0), pending);
                 return FutexWaitResult::SiblingTrapped;
             }
@@ -866,11 +1789,22 @@ fn wait_guest_futex(
     }
 }
 
-fn next_child_event(pending: &mut VecDeque<Cqe>) -> Option<Cqe> {
+enum NextEvent {
+    Cqe(Cqe),
+    PollStdin,
+    Error,
+}
+
+fn next_child_event(pending: &mut VecDeque<Cqe>, has_stdin_waiter: bool) -> NextEvent {
+    drain_stashed_traps(pending);
     if let Some(ev) = pending.pop_front() {
-        return Some(ev);
+        return NextEvent::Cqe(ev);
     }
-    cairn::__rt::with_runtime(|rt| loop {
+    let res = cairn::__rt::with_runtime(|rt| loop {
+        drain_stashed_traps(pending);
+        if let Some(ev) = pending.pop_front() {
+            return NextEvent::Cqe(ev);
+        }
         let mut found = None;
         let mut popped = false;
         while let Some(cqe) = rt.sys.pop_cqe() {
@@ -887,13 +1821,22 @@ fn next_child_event(pending: &mut VecDeque<Cqe>) -> Option<Cqe> {
             rt.sys.commit_cq();
         }
         if let Some(ev) = found {
-            return Some(ev);
+            return NextEvent::Cqe(ev);
         }
-        if rt.sys.wait(1, 0) < 0 {
-            return None;
+        let deadline = if has_stdin_waiter {
+            rt.monotonic_ns().saturating_add(15_000_000)
+        } else {
+            0
+        };
+        let rc = rt.sys.wait(1, deadline);
+        if has_stdin_waiter && (rc == cairn_errno::ERR_TIMEOUT || rc == 0) {
+            return NextEvent::PollStdin;
         }
-    })
-    .flatten()
+        if rc < 0 && rc != cairn_errno::ERR_TIMEOUT {
+            return NextEvent::Error;
+        }
+    });
+    res.unwrap_or(NextEvent::Error)
 }
 
 fn cleanup_child(child_cap: CapId, guest_mem: &mut GuestMem, pending: &mut VecDeque<Cqe>) {

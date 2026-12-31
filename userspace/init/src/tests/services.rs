@@ -705,7 +705,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
     };
 
     let run_res: Result<(), &'static str> = (|| {
-        // 1. edit.elf m8_note.txt --set hello-from-edit-elf
+        // 1. Write a new cairn-store object with `edit.elf --set`.
         let mut out1 = Vec::new();
         {
             let mut io = CaptureProcIo {
@@ -732,7 +732,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
             cairn_check_eq!(res.exit_code, 0, "edit.elf --set (store) exited non-zero");
         }
 
-        // 2. edit.elf m8_note.txt --append second-line
+        // 2. Append a second line with `edit.elf --append`.
         let mut out2 = Vec::new();
         {
             let mut io = CaptureProcIo {
@@ -777,7 +777,7 @@ pub(super) fn test_standalone_edit_elf_and_store_bin_execution(
             "m8_note.txt missing expected --set and --append contents"
         );
 
-        // 4. edit.elf /ext4/etc/m8_edit.txt --set ext4-from-edit-elf
+        // 4. Write a file onto live ext4 with `edit.elf --set`.
         let mut out3 = Vec::new();
         {
             let mut io = CaptureProcIo {
@@ -920,6 +920,53 @@ pub(super) fn test_multilang_c11_cpp20_zig_and_net_svc_elf_execution(
         cairn_check!(
             text.contains(arg0),
             "multi-language SDK ELF stdout missing expected argv[0]"
+        );
+    }
+
+    // 1b. Exercise Cairn-style C11 concurrent child spawn + zero-copy SPSC ping-pong (`ipc-ping` -> `ipc-pong`).
+    if let Some(ipc_ping_elf) = archive.find("ipc-ping") {
+        let mut captured = Vec::new();
+        let res = {
+            let (sys, next_ud) = ctx.sys_and_next_ud();
+            let mut io = CaptureProcIo {
+                capture_stdout: Some(&mut captured),
+                console_slab,
+                store: None,
+                ext4: None,
+                fat: None,
+                tmpfs: None,
+            };
+            run_proc_program(
+                sys,
+                next_ud,
+                ipc_ping_elf,
+                &["--count", "3", "--interval-ms", "50"],
+                &[],
+                CAP_EXEC_TEST_QUOTA,
+                TrustTier::User,
+                false,
+                &mut io,
+            )
+            .map_err(|_| "failed executing C11 ipc-ping")?
+        };
+        cairn_check!(
+            !res.faulted && !res.timed_out,
+            "C11 ipc-ping faulted or timed out"
+        );
+        cairn_check_eq!(res.exit_code, 0, "C11 ipc-ping exited non-zero");
+        let text = core::str::from_utf8(&captured)
+            .map_err(|_| "C11 ipc-ping stdout not valid UTF-8")?;
+        cairn_check!(
+            text.contains("spawned ipc-pong"),
+            "C11 ipc-ping did not spawn ipc-pong"
+        );
+        cairn_check!(
+            text.contains("PING #3") && text.contains("PONG #3"),
+            "C11 ipc-ping/ipc-pong did not complete 3 ping-pong rounds"
+        );
+        cairn_check!(
+            text.contains("child exit=0"),
+            "C11 ipc-pong did not exit cleanly"
         );
     }
 
@@ -3417,7 +3464,7 @@ pub(super) fn test_system_services_time_log_session_crash_dns_dev(
         dns_res?;
     }
 
-    // 6. `dev-svc` (`cairn.dev.v1`): DESCRIBE, LIST_DEVICES (live QEMU PCI devices!),
+    // 6. `dev-svc` (`cairn.dev.v1`): DESCRIBE, LIST_DEVICES (live QEMU PCI devices),
     //    ADD_DRIVER_RULE, MATCH_DEVICE, UPDATE_POWER_STATE (>85C -> ThermalWarn), POLL_EVENTS, SHUTDOWN.
     {
         let (prod, slab, db_cap, ep_cap, _ep_id) = {
@@ -3551,7 +3598,7 @@ pub(super) fn test_system_services_time_log_session_crash_dns_dev(
     Ok(())
 }
 
-/// Test #29: Live end-to-end verification of:
+/// End-to-end verification of:
 /// 1. Live `InitShellHost` service mesh commands (`mounts`, `audit verify`, `time status`,
 ///    `session list`, `dns stats`, `dev list`, `crash list`) over real isolated daemons.
 /// 2. Live domain fault capture (`fault-probe` -> `record_domain_crash` -> `crash-svc`) and
@@ -3746,7 +3793,7 @@ pub(super) fn test_live_service_mesh_audit_crash_and_stage2_store_exec(
 
         // 3. Stage-2 store-backed ELF loading & execution:
         //    Store real `dmesg` PIE ELF into `store-svc` under scoped `(owner:"sys", kind:"bin",
-        //    name:"stage2-dmesg")` + seal, verify absent from `initrd.tar`, and execute it live!
+        //    name:"stage2-dmesg")` + seal, verify absent from `initrd.tar`, and execute it.
         cairn_check!(
             archive.find("stage2-dmesg").is_none() && archive.find("stage2-dmesg.elf").is_none(),
             "stage2-dmesg must not exist in Stage-1 initrd.tar"
@@ -3806,7 +3853,7 @@ pub(super) fn test_live_service_mesh_audit_crash_and_stage2_store_exec(
     test_res
 }
 
-/// Test #30: Live end-to-end signed `.stone` repository dogfooding and L0 port execution:
+/// End-to-end signed `.stone` repository dogfooding and L0 port execution:
 /// 1. Verifies `sqlite3`, `qjs`, `git`, `tcc`, and `trace` are NOT bare binaries in `initrd.tar`.
 /// 2. Spawns live `store-svc` + `fs-svc` and stages signed `index.stone`, `repo.pub`, and all 5
 ///    signed `.stone` bundles onto `/tmp/repo/`.
@@ -3891,7 +3938,7 @@ pub(super) fn test_stone_repo_dogfood_and_ports(
             "/tmp/repo/repo.pub expected 64-char hex Ed25519 pubkey"
         );
 
-        // 4. Dogfood `stone`: import key -> add repo -> update -> search -> install all 5 ports!
+        // 4. Dogfood `stone`: import key -> add repo -> update -> search -> install all 5 packages.
         let (rc, _out) = run_bin(&mut host, "stone", &["key", "import", "cairn-core", pub_hex])?;
         cairn_check_eq!(rc, 0, "stone key import cairn-core failed");
 
@@ -3931,7 +3978,7 @@ pub(super) fn test_stone_repo_dogfood_and_ports(
             );
         }
 
-        // 5. Execute ALL 5 freshly `stone`-installed binaries live straight out of `cairn-store`!
+        // 5. Execute all 5 `stone`-installed binaries from `cairn-store`.
         let (rc, out_sql) = run_bin(&mut host, "sqlite3", &[":memory:", "SELECT 6 * 7;"])?;
         cairn_check_eq!(rc, 0, "sqlite3 :memory: SELECT 6 * 7; exited non-zero");
         cairn_check!(
@@ -3989,11 +4036,11 @@ pub(super) fn test_stone_repo_dogfood_and_ports(
     test_res
 }
 
-/// Test #31: Live Intel HDA (`ich9-intel-hda` + `hda-duplex`) + `audio-svc` (`cairn.audio.v1`)
+/// Live Intel HDA (`ich9-intel-hda` + `hda-duplex`) + `audio-svc` (`cairn.audio.v1`)
 /// over native hardware IOMMU:
 /// 1. Spawns isolated `audio-svc` and verifies live Intel HDA controller + codec discovery over
 ///    native hardware IOMMU (`SMMUv3` / `VT-d` / `RISC-V IOMMU`).
-/// 2. Opens 2 concurrent playback streams (48 kHz stereo S16LE + 11.025 kHz U8 mono Doom-format),
+/// 2. Opens 2 concurrent playback streams (48 kHz stereo S16LE + 11.025 kHz U8 mono),
 ///    mixes PCM, verifies master & per-stream volume/mute, and verifies hardware DMA advances.
 /// 3. Enforces capability separation: a PLAY-only attenuated client is denied (`ERR_PERM`) from
 ///    opening a microphone capture stream.
@@ -4081,7 +4128,7 @@ pub(crate) fn test_intel_hda_audio_svc_mixer_playback_and_capture(
             .set_mixer(ctx.sys(), 90, false)
             .map_err(|_| "audio-svc MIXER_SET(90, false) failed")?;
 
-        // 3. Open 2 concurrent playback streams: 48 kHz stereo S16LE + 11.025 kHz U8 mono (Doom SFX).
+        // 3. Open 2 concurrent playback streams: 48 kHz stereo S16LE + 11.025 kHz U8 mono.
         let sid_hi = client
             .open_stream(
                 ctx.sys(),
@@ -4143,7 +4190,7 @@ pub(crate) fn test_intel_hda_audio_svc_mixer_playback_and_capture(
         }
         cairn_check!(mixed_ok, "expected audio-svc mixer frames_mixed > 0");
 
-        // 4. Capability separation: PLAY-only attenuated client MUST be denied CAPTURE (`ERR_PERM`).
+        // 4. Capability separation: PLAY-only attenuated client is denied CAPTURE (`ERR_PERM`).
         let denied = client.open_stream(
             ctx.sys(),
             AudioStreamDir::Capture,
@@ -4229,5 +4276,490 @@ pub(crate) fn test_intel_hda_audio_svc_mixer_playback_and_capture(
     cairn_check!(shutdown_res.is_ok(), "audio-svc SHUTDOWN RPC failed");
     cairn_check!(saw_marker, "audio-svc did not emit AUDIO_SVC_SHUTDOWN_MARKER");
     Ok(())
+}
+
+/// End-to-end verification of Cairn's SAK Inbox (`ApprovalBroker`), ephemeral runtime
+/// capability grants (`ONCE` / `THIS_RUN`), and Ed25519-signed launch-time
+/// [`cairn_svc::perm::CapAttestation`] enforcement (`/ext4/etc/caps/<name>.attest`):
+/// 1. `SakInbox::submit` -> `sak_inbox_decide` (`ONCE` and `THIS_RUN` ephemeral grants + Ed25519
+///    signature, invalid scope rejection, `Untrusted` `ATTEST_BINARY`/`SYSTEM_OP` rejection,
+///    cross-domain poll isolation, and deny cooldown).
+/// 2. `sak_cap_set` creating `/ext4/etc/caps/<name>.attest` (verified via `CapAttestation::decode`
+///    + Ed25519 `verify`) and `sak_cap_list_text` reporting `[VALID]`.
+/// 3. `verify_and_apply_launch_attestation`: valid ELF receives attested caps for `TrustTier::User`,
+///    modified ELF fails closed (zero extra caps), and `TrustTier::Untrusted` drops attested caps.
+/// 4. `ATTEST_BINARY` submission surviving installer `revoke_domain`, TOCTOU hash mismatch denial,
+///    and successful SAK approval writing an attestation.
+/// 5. `sak_inbox.revoke_domain` clearing ephemeral grants on domain exit.
+/// 6. `sak_cap_revoke` removing the attestation cleanly from `/ext4/etc/caps/` and `store-svc`.
+pub(super) fn test_sak_inbox_and_launch_cap_attestation(
+    ctx: &mut TestCtx<'_>,
+    archive: TarArchive<'static>,
+) -> Result<(), &'static str> {
+    use cairn_svc::perm::{
+        CapAttestation, attest_ext4_path, perm_cap, perm_scope, perm_state, sha256,
+    };
+
+    use crate::proc_host::ProcCaps;
+    use crate::sh_host::ProgramPolicy;
+
+    let boot = ctx.boot();
+    let slab = ctx.slab();
+    let (sys_ref, next_ud_ref) = ctx.sys_and_next_ud();
+    let sys = core::mem::replace(sys_ref, unsafe { boot.system_ring() });
+    let mut host = InitShellHost::new(boot, sys, slab, *next_ud_ref, archive);
+
+    let test_res: Result<(), &'static str> = (|| {
+        const SAK_TEST_SVC_QUOTA: u64 = 16 * 1024 * 1024;
+        cairn_check!(
+            host.spawn_store_svc_instance(SAK_TEST_SVC_QUOTA).is_some(),
+            "failed to spawn live store-svc for SAK attestation test"
+        );
+        cairn_check!(
+            host.spawn_fs_svc_instance(SAK_TEST_SVC_QUOTA).is_some(),
+            "failed to spawn live fs-svc for SAK attestation test"
+        );
+
+        let now_ns = host.monotonic_ns();
+        let dom_once: u32 = 4101;
+        let dom_run: u32 = 4102;
+        let dom_deny: u32 = 4103;
+        let dom_stone: u32 = 4104;
+        let dummy_hash = sha256(b"ci-sak-app-v1");
+
+        // 1. Validation & policy guards on `SakInbox::submit`.
+        cairn_check_eq!(
+            host.sak_inbox.submit(
+                dom_once,
+                "editor",
+                TrustTier::User,
+                perm_cap::FS_WRITE,
+                99, // invalid / persistent scope must be rejected
+                "/ext4/etc/net.conf",
+                "bad scope",
+                dummy_hash,
+                now_ns,
+            ),
+            Err(errno::ERR_INVAL),
+            "SakInbox::submit must reject invalid/persistent scopes"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.submit(
+                4199,
+                "sandbox",
+                TrustTier::Untrusted,
+                perm_cap::ATTEST_BINARY,
+                perm_scope::ONCE,
+                "/ext4/bin/evil",
+                "proc",
+                dummy_hash,
+                now_ns,
+            ),
+            Err(errno::ERR_PERM),
+            "Untrusted domain must be denied ATTEST_BINARY submission"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.submit(
+                4199,
+                "sandbox",
+                TrustTier::Untrusted,
+                perm_cap::SYSTEM_OP,
+                perm_scope::ONCE,
+                "reboot",
+                "untrusted sysop",
+                dummy_hash,
+                now_ns,
+            ),
+            Err(errno::ERR_PERM),
+            "Untrusted domain must be denied SYSTEM_OP submission"
+        );
+
+        // 2. Submit ONCE and THIS_RUN requests, verify pending count, approve with Ed25519 receipt.
+        let (req_once, st_once) = host
+            .sak_inbox
+            .submit(
+                dom_once,
+                "editor",
+                TrustTier::User,
+                perm_cap::FS_WRITE,
+                perm_scope::ONCE,
+                "/ext4/etc/net.conf",
+                "save network config",
+                dummy_hash,
+                now_ns,
+            )
+            .map_err(|_| "SakInbox::submit ONCE failed")?;
+        cairn_check_eq!(st_once, perm_state::PENDING, "ONCE request not PENDING");
+        cairn_check_eq!(
+            host.sak_inbox.submit(
+                dom_once,
+                "editor",
+                TrustTier::User,
+                perm_cap::NET_OUTBOUND,
+                perm_scope::ONCE,
+                "example.com:443",
+                "duplicate pending",
+                dummy_hash,
+                now_ns,
+            ),
+            Err(errno::ERR_BUSY),
+            "second concurrent runtime request from same domain must return ERR_BUSY"
+        );
+
+        let (req_run, st_run) = host
+            .sak_inbox
+            .submit(
+                dom_run,
+                "fetcher",
+                TrustTier::User,
+                perm_cap::NET_OUTBOUND,
+                perm_scope::THIS_RUN,
+                "10.0.2.2:8080",
+                "download index",
+                dummy_hash,
+                now_ns,
+            )
+            .map_err(|_| "SakInbox::submit THIS_RUN failed")?;
+        cairn_check_eq!(st_run, perm_state::PENDING, "THIS_RUN request not PENDING");
+        cairn_check_eq!(
+            host.sak_inbox.pending_count(),
+            2,
+            "expected 2 pending requests in SAK Inbox"
+        );
+
+        // Cross-domain poll isolation.
+        cairn_check_eq!(
+            host.sak_inbox.poll(dom_run, req_once),
+            Err(errno::ERR_PERM),
+            "other domain must not poll another domain's SAK request"
+        );
+
+        let approve_once = host
+            .sak_inbox_decide(req_once, true, perm_scope::ONCE)
+            .map_err(|_| "sak_inbox_decide ONCE approve failed")?;
+        cairn_check!(
+            approve_once.contains("Approved #")
+                && approve_once.contains("scope=once")
+                && approve_once.contains("sig:"),
+            "ONCE approval output missing expected confirmation/signature"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.poll(dom_once, req_once),
+            Ok((perm_state::APPROVED, perm_scope::ONCE)),
+            "poll after ONCE approve did not return APPROVED/ONCE"
+        );
+        cairn_check!(
+            host.sak_inbox
+                .extra_caps_for_domain(dom_once)
+                .contains(ProcCaps::FS_READ | ProcCaps::FS_WRITE),
+            "ONCE FS_WRITE approval did not grant FS_READ|FS_WRITE ephemeral caps"
+        );
+
+        let approve_run = host
+            .sak_inbox_decide(req_run, true, perm_scope::THIS_RUN)
+            .map_err(|_| "sak_inbox_decide THIS_RUN approve failed")?;
+        cairn_check!(
+            approve_run.contains("Approved #")
+                && approve_run.contains("scope=this-run")
+                && approve_run.contains("sig:"),
+            "THIS_RUN approval output missing expected confirmation/signature"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.poll(dom_run, req_run),
+            Ok((perm_state::APPROVED, perm_scope::THIS_RUN)),
+            "poll after THIS_RUN approve did not return APPROVED/THIS_RUN"
+        );
+        cairn_check!(
+            host.sak_inbox
+                .extra_caps_for_domain(dom_run)
+                .contains(ProcCaps::NET),
+            "THIS_RUN NET_OUTBOUND approval did not grant NET ephemeral cap"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.pending_count(),
+            0,
+            "expected 0 pending requests after approving both"
+        );
+
+        // Deny + 10s anti-spam cooldown check.
+        let (req_deny, _) = host
+            .sak_inbox
+            .submit(
+                dom_deny,
+                "noisy",
+                TrustTier::User,
+                perm_cap::FS_READ,
+                perm_scope::ONCE,
+                "/ext4/secret",
+                "peek",
+                dummy_hash,
+                now_ns,
+            )
+            .map_err(|_| "SakInbox::submit for deny failed")?;
+        let deny_out = host
+            .sak_inbox_decide(req_deny, false, 0)
+            .map_err(|_| "sak_inbox_decide deny failed")?;
+        cairn_check!(
+            deny_out.contains("Denied #") && deny_out.contains("sig:"),
+            "deny output missing expected marker/signature"
+        );
+        cairn_check_eq!(
+            host.sak_inbox.poll(dom_deny, req_deny),
+            Ok((perm_state::DENIED, 0)),
+            "poll after deny did not return DENIED"
+        );
+        let retry_ns = host.monotonic_ns();
+        cairn_check_eq!(
+            host.sak_inbox.submit(
+                dom_deny,
+                "noisy",
+                TrustTier::User,
+                perm_cap::FS_READ,
+                perm_scope::ONCE,
+                "/ext4/secret",
+                "retry during cooldown",
+                dummy_hash,
+                retry_ns,
+            ),
+            Err(errno::ERR_AGAIN),
+            "denied domain must hit ERR_AGAIN cooldown on immediate resubmit"
+        );
+
+        // 3. `sak_cap_set` -> `/ext4/etc/caps/<name>.attest` + `sak_cap_list_text` `[VALID]`.
+        let _ = host.ext4_mkdir("/ext4/bin");
+        let target_bin = "/ext4/bin/ci-cap-demo";
+        let elf_bytes = b"\x7fELF-ci-sak-cap-demo-v1-payload";
+        let elf_sha = sha256(elf_bytes);
+        host.ext4_write(target_bin, elf_bytes)
+            .map_err(|_| "failed to stage /ext4/bin/ci-cap-demo")?;
+
+        let capset_out = host
+            .sak_cap_set(target_bin, "+net,+proc")
+            .map_err(|_| "sak_cap_set failed")?;
+        let expected_attest_path = attest_ext4_path(target_bin);
+        cairn_check!(
+            capset_out.contains(&expected_attest_path)
+                && capset_out.contains("sha256:")
+                && capset_out.contains("sig:"),
+            "sak_cap_set output missing attest path, sha256, or sig"
+        );
+
+        // Read back `/ext4/etc/caps/ci-cap-demo.attest` directly and cryptographically verify it.
+        let att_raw = host
+            .fs_cat(&expected_attest_path, 4096)
+            .map_err(|_| "failed to read /ext4/etc/caps/ci-cap-demo.attest")?;
+        let att = CapAttestation::decode(&att_raw)
+            .ok_or("failed to decode CapAttestation from /ext4/etc/caps")?;
+        let (policy_pk, _) = host.ensure_sak_policy_pubkey();
+        cairn_check!(
+            att.verify(&policy_pk, &elf_sha),
+            "CapAttestation Ed25519 signature or SHA-256 verification failed"
+        );
+
+        let list_txt = host.sak_cap_list_text();
+        cairn_check!(
+            list_txt.contains("[VALID]") && list_txt.contains(target_bin),
+            "sak_cap_list_text did not report [VALID] for /ext4/bin/ci-cap-demo"
+        );
+
+        // 4. `verify_and_apply_launch_attestation`:
+        //    (a) Valid unmodified ELF for `User` caller -> receives attested `NET | PROC_SPAWN`.
+        let base_policy = ProgramPolicy {
+            tier: TrustTier::User,
+            caps: ProcCaps::NONE,
+            direct_pty: false,
+            audio_rights: 0,
+        };
+        let mut user_policy = base_policy;
+        host.verify_and_apply_launch_attestation(
+            target_bin,
+            elf_bytes,
+            TrustTier::User,
+            &mut user_policy,
+        );
+        cairn_check!(
+            user_policy.caps.contains(ProcCaps::NET | ProcCaps::PROC_SPAWN),
+            "User caller with valid ELF did not receive attested NET|PROC_SPAWN caps"
+        );
+
+        //    (b) Modified ELF bytes -> fail closed (zero extra caps).
+        let mut modified_elf = elf_bytes.to_vec();
+        if let Some(last) = modified_elf.last_mut() {
+            *last ^= 0x5A;
+        }
+        let mut tampered_policy = base_policy;
+        host.verify_and_apply_launch_attestation(
+            target_bin,
+            &modified_elf,
+            TrustTier::User,
+            &mut tampered_policy,
+        );
+        cairn_check_eq!(
+            tampered_policy.caps,
+            ProcCaps::NONE,
+            "modified ELF must fail closed with zero extra caps"
+        );
+
+        //    (c) `TrustTier::Untrusted` caller with valid ELF -> drops attested caps.
+        let mut untrusted_policy = base_policy;
+        host.verify_and_apply_launch_attestation(
+            target_bin,
+            elf_bytes,
+            TrustTier::Untrusted,
+            &mut untrusted_policy,
+        );
+        cairn_check_eq!(
+            untrusted_policy.caps,
+            ProcCaps::NONE,
+            "Untrusted caller must drop attested caps"
+        );
+
+        // 5. `ATTEST_BINARY` workflow: survives installer `revoke_domain`, rejects TOCTOU mismatch,
+        //    and creates a verified attestation on SAK approval.
+        let pkg_bin = "/ext4/bin/ci-stone-priv";
+        let pkg_bytes = b"\x7fELF-ci-stone-priv-payload";
+        let pkg_sha = sha256(pkg_bytes);
+        host.ext4_write(pkg_bin, pkg_bytes)
+            .map_err(|_| "failed to stage /ext4/bin/ci-stone-priv")?;
+
+        let att_ns = host.monotonic_ns();
+        let (att_req_id, _) = host
+            .sak_inbox
+            .submit(
+                dom_stone,
+                "stone",
+                TrustTier::User,
+                perm_cap::ATTEST_BINARY,
+                perm_scope::ONCE,
+                pkg_bin,
+                "net,proc",
+                pkg_sha,
+                att_ns,
+            )
+            .map_err(|_| "SakInbox::submit ATTEST_BINARY failed")?;
+        // Exiting installer domain must NOT erase pending ATTEST_BINARY before SAK review.
+        host.sak_inbox.revoke_domain(dom_stone);
+        cairn_check_eq!(
+            host.sak_inbox.pending_count(),
+            1,
+            "pending ATTEST_BINARY must survive installer revoke_domain"
+        );
+        let att_approve = host
+            .sak_inbox_decide(att_req_id, true, perm_scope::ONCE)
+            .map_err(|_| "sak_inbox_decide ATTEST_BINARY approve failed")?;
+        cairn_check!(
+            att_approve.contains("Approved #")
+                && att_approve.contains("attestation")
+                && att_approve.contains("sig:"),
+            "ATTEST_BINARY approval output missing expected confirmation"
+        );
+        let mut pkg_policy = base_policy;
+        host.verify_and_apply_launch_attestation(
+            pkg_bin,
+            pkg_bytes,
+            TrustTier::User,
+            &mut pkg_policy,
+        );
+        cairn_check!(
+            pkg_policy.caps.contains(ProcCaps::NET | ProcCaps::PROC_SPAWN),
+            "approved ATTEST_BINARY did not grant NET|PROC_SPAWN at launch"
+        );
+
+        // TOCTOU check: mismatched SHA-256 must be denied with ERR_PERM.
+        let mut bad_sha = pkg_sha;
+        bad_sha[0] ^= 0xFF;
+        let toctou_ns = host.monotonic_ns();
+        let (toctou_req, _) = host
+            .sak_inbox
+            .submit(
+                dom_stone + 1,
+                "stone",
+                TrustTier::User,
+                perm_cap::ATTEST_BINARY,
+                perm_scope::ONCE,
+                pkg_bin,
+                "net",
+                bad_sha,
+                toctou_ns,
+            )
+            .map_err(|_| "SakInbox::submit TOCTOU ATTEST_BINARY failed")?;
+        cairn_check_eq!(
+            host.sak_inbox_decide(toctou_req, true, perm_scope::ONCE),
+            Err(errno::ERR_PERM),
+            "ATTEST_BINARY approval with mismatched SHA-256 must fail with ERR_PERM"
+        );
+
+        // 6. `sak_inbox.revoke_domain` clears ephemeral grants cleanly on domain exit.
+        host.sak_inbox.revoke_domain(dom_once);
+        cairn_check_eq!(
+            host.sak_inbox.extra_caps_for_domain(dom_once),
+            ProcCaps::NONE,
+            "revoke_domain did not clear ONCE ephemeral grants"
+        );
+        cairn_check!(
+            host.sak_inbox
+                .extra_caps_for_domain(dom_run)
+                .contains(ProcCaps::NET),
+            "revoking dom_once must not affect dom_run ephemeral grants"
+        );
+        host.sak_inbox.revoke_domain(dom_run);
+        cairn_check_eq!(
+            host.sak_inbox.extra_caps_for_domain(dom_run),
+            ProcCaps::NONE,
+            "revoke_domain did not clear THIS_RUN ephemeral grants"
+        );
+        cairn_check!(
+            host.sak_inbox
+                .format_grants_text()
+                .contains("No active ephemeral grants"),
+            "expected no active ephemeral grants after revoking both domains"
+        );
+
+        // 7. `sak_cap_revoke` removes attestations cleanly.
+        let revoke_out = host
+            .sak_cap_revoke(target_bin)
+            .map_err(|_| "sak_cap_revoke failed for ci-cap-demo")?;
+        cairn_check!(
+            revoke_out.contains("Revoked CapAttestation"),
+            "sak_cap_revoke output missing confirmation"
+        );
+        cairn_check!(
+            host.fs_cat(&expected_attest_path, 4096).is_err(),
+            "/ext4/etc/caps/ci-cap-demo.attest still exists after sak_cap_revoke"
+        );
+        let mut revoked_policy = base_policy;
+        host.verify_and_apply_launch_attestation(
+            target_bin,
+            elf_bytes,
+            TrustTier::User,
+            &mut revoked_policy,
+        );
+        cairn_check_eq!(
+            revoked_policy.caps,
+            ProcCaps::NONE,
+            "revoked attestation must grant zero extra caps"
+        );
+        let list_after = host.sak_cap_list_text();
+        cairn_check!(
+            !list_after.contains(target_bin),
+            "sak_cap_list_text still lists revoked binary"
+        );
+
+        // Clean up second attestation and temporary test binaries.
+        let _ = host.sak_cap_revoke(pkg_bin);
+        let _ = host.ext4_rm(target_bin);
+        let _ = host.ext4_rm(pkg_bin);
+
+        Ok(())
+    })();
+
+    host.shutdown_boot_tree_services();
+    host.shutdown_all_devices();
+    if let Some(sys_back) = host.sys.take() {
+        *sys_ref = sys_back;
+    }
+    *next_ud_ref = host.next_ud;
+
+    test_res
 }
 

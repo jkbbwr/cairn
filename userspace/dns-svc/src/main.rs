@@ -46,12 +46,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize demand-zero heap before allocating resolver tables.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Attach bootstrap SPSC service ring (pre-mapped or via BOOTSTRAP_ENDPOINT).
     let Some(mut server) = attach_bootstrap_or_endpoint(
         &boot,
         &mut sys,
@@ -62,13 +60,11 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 2);
     };
 
-    // 3. Map Ring-0 read-only ClockVdsoPage for zero-syscall TTL expiration timestamps.
     let mut clock = ClockVdso::map(&mut sys, &mut next_ud).with_fallback(1_000_000, 1_000);
 
     let mut engine = DnsEngine::new();
     engine.seed_default_hosts();
 
-    // 4. Serve `cairn.dns.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     let is_admin = true;
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});

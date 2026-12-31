@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Pure `#![no_std]` WireGuard protocol engine (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` +
+//! `#![no_std]` WireGuard protocol engine (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` +
 //! transport framing + RFC 6479 2048-bit anti-replay window + multi-peer cryptokey routing).
 //!
-//! Sans-I/O state machine with zero external dependencies (`core` + `alloc` + `cairn-crypto`),
+//! Sans-I/O state machine (`core` + `alloc` + `cairn-crypto`),
 //! `#![forbid(unsafe_code)]`, and volatile zeroization of all static, ephemeral, PSK, cookie,
 //! and transport session keys on `Drop` and rekey.
 //!
@@ -1268,7 +1268,7 @@ impl WgInterface {
     ) -> Result<WgEvent, WgError> {
         let msg = HandshakeInitiation::from_bytes(datagram)?;
 
-        // DoS protection: verify mac1 in constant time BEFORE any X25519 DH!
+        // DoS protection: verify mac1 in constant time before any X25519 DH.
         let m1_key = mac1_key(&self.public_key);
         let expected_mac1 = blake2s_mac(&m1_key, &datagram[..116]);
         if !ct_eq(&msg.mac1, &expected_mac1) {
@@ -1434,7 +1434,7 @@ impl WgInterface {
     ) -> Result<WgEvent, WgError> {
         let msg = HandshakeResponse::from_bytes(datagram)?;
 
-        // DoS protection: verify mac1 BEFORE any X25519 DH!
+        // DoS protection: verify mac1 before any X25519 DH.
         let m1_key = mac1_key(&self.public_key);
         let expected_mac1 = blake2s_mac(&m1_key, &datagram[..60]);
         if !ct_eq(&msg.mac1, &expected_mac1) {
@@ -1957,7 +1957,7 @@ mod tests {
             1000,
         );
 
-        // 1. Initiator -> Responder IPv4 packet (non-16B-aligned length to test padding trim!).
+        // 1. Initiator -> Responder IPv4 packet (non-16B-aligned length to test padding trim).
         let pkt_v4 = make_ipv4_pkt([10, 200, 0, 1], [10, 200, 0, 2], b"hello wireguard v4!");
         let enc_v4 = init.encapsulate(&pkt_v4, 1001).expect("encapsulate v4");
         assert_eq!(enc_v4.peer_pubkey, resp_pub);
@@ -2033,7 +2033,7 @@ mod tests {
             }
         );
 
-        // Mismatched PSK must fail authentication on Type 2 Response!
+        // Mismatched PSK must fail authentication on Type 2 Response.
         let (mut init2, mut resp2, _, resp_pub2) = setup_pair([0x5Au8; 32]);
         let mut wrong_cfg = PeerConfig::new(resp_pub2);
         wrong_cfg.psk = [0x99u8; 32];
@@ -2071,9 +2071,9 @@ mod tests {
         // Jump ahead by 2047: counter 10 was seen; counter 11..=2056 unseen.
         assert!(win.accept(2057));
         assert!(!win.accept(10)); // 2057 - 10 = 2047 (in window, already seen)
-        assert!(!win.accept(9)); // 2057 - 9 = 2048 (stale!)
+        assert!(!win.accept(9)); // 2057 - 9 = 2048 (stale)
         assert!(!win.accept(1)); // stale (> 2048 behind)
-        assert!(win.accept(11)); // 2057 - 11 = 2046 (in window, unseen!)
+        assert!(win.accept(11)); // 2057 - 11 = 2046 (in window, unseen)
         assert!(!win.accept(11)); // now duplicate
 
         // End-to-end transport test: duplicate, out-of-order, and stale > 2048 behind.
@@ -2113,7 +2113,7 @@ mod tests {
         let enc_far = init.encapsulate(&pkt2, 3002).expect("enc 2100");
         assert!(resp.receive_datagram(None, &enc_far.datagram, 3002, [0; 32]).is_ok());
 
-        // Counter 3 is now 2097 behind (> 2048) -> rejected as stale!
+        // Counter 3 is now 2097 behind (> 2048) -> rejected as stale.
         assert_eq!(
             resp.receive_datagram(None, &enc_held.datagram, 3002, [0; 32]),
             Err(WgError::ReplayedCounter)
@@ -2145,7 +2145,7 @@ mod tests {
             _ => unreachable!(),
         };
 
-        // 2. Replayed TAI64N timestamp (equal AND older) rejected!
+        // 2. Replayed TAI64N timestamp (equal and older) rejected.
         assert_eq!(
             resp.receive_datagram(None, &init_msg, 4001, [0x63; 32]),
             Err(WgError::ReplayedTimestamp)
@@ -2187,10 +2187,10 @@ mod tests {
             resp.receive_datagram(None, &tampered, 4003, [0; 32]),
             Err(WgError::DecryptionFailed)
         );
-        // Untampered copy with the same counter STILL succeeds (forged packet didn't poison window!).
+        // Untampered copy with the same counter still succeeds (forged packet didn't poison window).
         assert!(resp.receive_datagram(None, &enc.datagram, 4003, [0; 32]).is_ok());
 
-        // 4. Spoofed source IP outside AllowedIPs rejected!
+        // 4. Spoofed source IP outside AllowedIPs rejected.
         let spoofed = make_ipv4_pkt([10, 200, 0, 99], [10, 200, 0, 2], b"spoofed-src");
         let enc_spoof = init.encapsulate(&spoofed, 4004).expect("enc spoof");
         assert_eq!(
@@ -2322,7 +2322,7 @@ mod tests {
             .expect("process cookie reply");
         assert_eq!(ev, WgEvent::CookieUpdated { peer_pubkey: resp_pub });
 
-        // Next initiation automatically populates valid mac2 and succeeds under load!
+        // Next initiation automatically populates valid mac2 and succeeds under load.
         let init_msg2 = init
             .create_initiation(&resp_pub, [0x93; 32], Tai64n::from_unix(1_700_000_301, 0), 6002)
             .expect("init2 with mac2");
@@ -2360,7 +2360,7 @@ mod tests {
         assert_eq!(dh_checked([0x42; 32], [0u8; 32]), Err(WgError::LowOrderPoint));
 
         // Seamless rekey: responder stages new session in `next`, promotes on first Type 4 packet,
-        // still decrypts in-flight packet from `previous`, and updates roaming endpoint!
+        // still decrypts in-flight packet from `previous`, and updates roaming endpoint.
         let (mut init, mut resp, init_pub, resp_pub) = setup_pair([0u8; 32]);
         do_handshake(
             &mut init,
@@ -2408,13 +2408,13 @@ mod tests {
             Some(roamed_ep)
         );
 
-        // In-flight packet encrypted under the previous session STILL decrypts cleanly!
+        // In-flight packet encrypted under the previous session still decrypts.
         assert!(
             resp.receive_datagram(None, &inflight_old.datagram, 7121, [0; 32])
                 .is_ok()
         );
 
-        // Responder replies using the promoted new session -> initiator decrypts cleanly!
+        // Responder replies using the promoted new session -> initiator decrypts.
         let reply = make_ipv4_pkt([10, 200, 0, 2], [10, 200, 0, 1], b"reply-on-new-session");
         let enc_reply = resp.encapsulate(&reply, 7122).expect("responder reply");
         assert_eq!(enc_reply.endpoint, Some(roamed_ep));

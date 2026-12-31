@@ -1822,7 +1822,7 @@ mod tests {
         engine
             .bind_driver(dev.dev_id, "net-svc.elf", 11, 200)
             .expect("first bind");
-        // Second bind must fail with ERR_BUSY!
+        // Second bind must fail with ERR_BUSY.
         assert_eq!(
             engine.bind_driver(dev.dev_id, "rogue-net.elf", 99, 300),
             Err(errno::ERR_BUSY)
@@ -1864,7 +1864,7 @@ mod tests {
             .unwrap();
         assert!(engine.poll_events(0).is_empty());
 
-        // 85.001°C (> 85°C) + transition to Idle emits BOTH PowerStateChanged and ThermalWarn!
+        // 85.001°C (> 85°C) + transition to Idle emits both PowerStateChanged and ThermalWarn.
         engine
             .update_power_state(
                 PowerState {

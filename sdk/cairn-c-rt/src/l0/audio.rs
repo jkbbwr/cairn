@@ -2,8 +2,7 @@
 //!
 //! Claims the `AUDIO_GRANT_ID` / `AUDIO_SEQ_TOKEN` direct playback channel provisioned
 //! by `init` for `audio=play` GUI applications, establishes an SPSC ring directly to
-//! `audio-svc` (matching `userspace/tracker`), and streams PCM frames cleanly without
-//! blocking the caller if audio is unavailable.
+//! `audio-svc`, and streams PCM frames without blocking if audio is unavailable.
 
 use core::ptr::NonNull;
 use core::slice;

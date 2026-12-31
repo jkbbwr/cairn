@@ -152,10 +152,28 @@ impl ClockVdso {
             .map(|ns| ns / 1_000_000)
     }
 
-    /// Returns the kernel RTC/SNTP wall-clock anchor `(wall_unix_secs, wall_mono_ns)` if set.
+    /// Returns the kernel RTC/SNTP wall-clock anchor `(wall_unix_secs, wall_mono_ns)` if set,
+    /// using the `ClockVdsoPage::seq` seqlock to prevent torn `(wall_unix_secs, wall_mono_ns)` reads.
     #[inline]
     pub fn wall_anchor(&self) -> Option<(u64, u64)> {
         let page = self.page()?;
+        for _ in 0..8 {
+            let s1 = page.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let wall_secs = page.wall_unix_secs.load(Ordering::Relaxed);
+            let wall_mono = page.wall_mono_ns.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = page.seq.load(Ordering::Acquire);
+            if s1 == s2 {
+                if wall_secs == 0 {
+                    return None;
+                }
+                return Some((wall_secs, wall_mono));
+            }
+        }
         let wall_secs = page.wall_unix_secs.load(Ordering::Acquire);
         if wall_secs == 0 {
             return None;

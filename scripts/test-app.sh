@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fast smoke-test runner for a single Cairn OS app via scripts/run-app.sh.
+# Smoke-test runner for a single Cairn OS app via scripts/run-app.sh.
 #
-# Runs the specified crate or prebuilt .elf in a ~1s direct-boot QEMU VM, verifies
+# Runs the specified crate or prebuilt .elf in a direct-boot QEMU VM, verifies
 # clean exit (zero exit code, no faults/timeouts/panics), and optionally asserts
 # that <expected_substring> appears in the output.
 #
@@ -33,37 +33,18 @@ LOG_DIR="$ROOT_DIR/build/run-app"
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/test-${SAFE_NAME}.log"
 
-set +e
-CAIRN_TIMEOUT="$TIMEOUT_SECS" "$ROOT_DIR/scripts/run-app.sh" "$SPEC" 2>&1 | tee "$LOG_FILE"
-RC="${PIPESTATUS[0]}"
-set -e
-
-if [[ "$RC" -ne 0 ]]; then
-    echo "[test-app] FAIL ($SPEC): run-app exited with code $RC (see $LOG_FILE)" >&2
-    exit 1
-fi
-
-if grep -Eq 'faulted=true|timed_out=true|\[run\] .* timed out|crash: .* faulted at|spawn error:|missing initrd entry:|KERNEL PANIC|\*bonk!\*|\[run-app\] error:' "$LOG_FILE"; then
-    echo "[test-app] FAIL ($SPEC): fault, timeout, panic, or spawn error detected in output" >&2
-    exit 1
-fi
-
-if grep -Eq '(finished|\[RUN-DONE\].*) exit=-[0-9]+|(finished|\[RUN-DONE\].*) exit=[1-9][0-9]*' "$LOG_FILE"; then
-    echo "[test-app] FAIL ($SPEC): application returned non-zero exit code" >&2
-    exit 1
-fi
-
-if ! grep -Eq 'Cairn microkernel|\[BENCH-DONE\]|\[RUN-DONE\]' "$LOG_FILE"; then
-    echo "[test-app] FAIL ($SPEC): guest did not boot Cairn microkernel or emit a completion marker" >&2
-    exit 1
-fi
-
+HARNESS_ARGS=(
+    --mode app
+    --arch "${CAIRN_ARCH:-aarch64}"
+    --label "$SPEC"
+    --log "$LOG_FILE"
+    --timeout "$TIMEOUT_SECS"
+    --idle-timeout "$TIMEOUT_SECS"
+)
 if [[ -n "$EXPECTED" ]]; then
-    if ! grep -Fq -- "$EXPECTED" "$LOG_FILE"; then
-        echo "[test-app] FAIL ($SPEC): expected substring not found: '$EXPECTED'" >&2
-        exit 1
-    fi
-    echo "[test-app] PASS ($SPEC): clean exit + matched '$EXPECTED'"
-else
-    echo "[test-app] PASS ($SPEC): clean exit"
+    HARNESS_ARGS+=(--require-substr "$EXPECTED")
 fi
+
+exec python3 "$ROOT_DIR/scripts/cairn-test-harness.py" \
+    "${HARNESS_ARGS[@]}" \
+    -- env CAIRN_TIMEOUT="$TIMEOUT_SECS" "$ROOT_DIR/scripts/run-app.sh" "$SPEC"

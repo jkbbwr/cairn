@@ -697,3 +697,66 @@ pub unsafe extern "C" fn cairn_proc_run(
         }
     })
 }
+
+/// Submits a non-blocking permission or binary-attestation request to `init`'s SAK Inbox
+/// (`proc_op::PERM_REQUEST`). Returns `req_id` (`> 0`) or a negative Cairn errno.
+/// If `binary_sha256_or_null` is non-null, it must point to 32 SHA-256 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_perm_request(
+    cap_kind: u16,
+    scope: u8,
+    target: *const c_char,
+    reason: *const c_char,
+    binary_sha256_or_null: *const u8,
+) -> i64 {
+    if target.is_null() {
+        return errno::ERR_INVAL;
+    }
+    let Ok(target_str) = (unsafe { CStr::from_ptr(target).to_str() }) else {
+        return errno::ERR_INVAL;
+    };
+    let reason_str = if reason.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(reason).to_str() } {
+            Ok(s) => s,
+            Err(_) => return errno::ERR_INVAL,
+        }
+    };
+    let mut hash = [0u8; 32];
+    if !binary_sha256_or_null.is_null() {
+        let src = unsafe { slice::from_raw_parts(binary_sha256_or_null, 32) };
+        hash.copy_from_slice(src);
+    }
+
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        match pc.perm_request(state.rt.sys(), cap_kind, scope, target_str, reason_str, &hash) {
+            Ok((req_id, _)) => req_id as i64,
+            Err(e) => e,
+        }
+    })
+}
+
+/// Polls decision status for a SAK Inbox request (`proc_op::PERM_POLL`).
+/// Returns `CAIRN_PERM_PENDING (0)`, `APPROVED (1)`, `DENIED (2)`, `EXPIRED (3)`, or negative errno.
+#[unsafe(no_mangle)]
+pub extern "C" fn cairn_perm_poll(req_id: u64) -> i64 {
+    RUNTIME.with_lock(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return errno::ERR_INVAL;
+        };
+        let Some(pc) = state.proc.as_mut() else {
+            return errno::ERR_NOSYS;
+        };
+        match pc.perm_poll(state.rt.sys(), req_id) {
+            Ok((st, _)) => st as i64,
+            Err(e) => e,
+        }
+    })
+}

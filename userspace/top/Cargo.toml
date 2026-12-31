@@ -11,7 +11,6 @@ path = "src/main.rs"
 [dependencies]
 cairn.workspace = true
 cairn-abi.workspace = true
-cairn-gpu.workspace = true
 cairn-rt.workspace = true
 cairn-sh.workspace = true
 cairn-svc.workspace = true
@@ -22,8 +21,3 @@ cairn-build.workspace = true
 [package.metadata.cairn]
 tier = "system"
 caps = "sys"
-ui = "gui"
-label = "System Monitor"
-desc = "Live CPU, RAM & domains"
-icon = "▤"
-gui_args = "--gui"

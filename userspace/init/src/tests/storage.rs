@@ -570,7 +570,7 @@ pub(super) fn test_posix_level1_shim_on_ext4_and_pipes(ctx: &mut TestCtx<'_>) ->
         );
 
         (|| {
-            // 1. Read /etc/motd created in Test 12 through POSIX open + read.
+            // 1. Read /etc/motd written by the ext4 persistence test through POSIX open + read.
             let motd_fd = posix
                 .open("/etc/motd", O_RDONLY, 0)
                 .map_err(|_| "posix open(/etc/motd) failed")?;
@@ -793,7 +793,7 @@ pub(super) fn test_out_of_process_blk_svc_and_cairn_store_over_spsc_ring(
             "blk-svc SVC_OP_DESCRIBE missing expected service/protocol fields"
         );
 
-        // Mount CairnStore 100% out-of-process over zero-copy SPSC ring + shared BufferSlab.
+        // Mount CairnStore out-of-process over zero-copy SPSC ring + shared BufferSlab.
         {
             let remote_dev = client.as_block_device(ctx.sys());
             let mut store = CairnStore::mount(remote_dev)

@@ -1,4 +1,4 @@
-//! `BufferSlab` metadata, bounds validation, and consumer-private in-flight slot tracking (§3.3, §6).
+//! `BufferSlab` metadata, bounds validation, and consumer-private in-flight slot tracking.
 //!
 //! Zero-copy IPC passes fixed-slot descriptors `(slab_slot, slab_gen, slot_idx, slab_offset, len)`
 //! instead of raw virtual pointers. Consumers validate generation tags and checked byte ranges

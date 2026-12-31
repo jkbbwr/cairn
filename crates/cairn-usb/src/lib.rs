@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(ring.usable_slots(), 3);
 
         // Push 3 TRBs -> fills slots 0, 1, 2 with PCS=1, arms Link TRB (slot 3) with PCS=1,
-        // wraps enqueue_idx to 0 and toggles PCS to false!
+        // wraps enqueue_idx to 0 and toggles PCS to false.
         assert_eq!(ring.push(Trb::noop_cmd()), base_iova);
         assert_eq!(ring.push(Trb::noop_cmd()), base_iova + 16);
         assert!(ring.pcs());
@@ -361,7 +361,7 @@ mod tests {
         let n = kbd.parse_report(&[0, 0, 0, 0, 0, 0, 0, 0], &mut events);
         assert_eq!(n, 2);
 
-        // Press LeftCtrl + ']' (0x30) -> LeftCtrl press + SakToggle!
+        // Press LeftCtrl + ']' (0x30) -> LeftCtrl press + SakToggle.
         let n = kbd.parse_report(&[0x01, 0, 0x30, 0, 0, 0, 0, 0], &mut events);
         assert_eq!(n, 2);
         assert_eq!(
@@ -377,7 +377,7 @@ mod tests {
         );
         assert_eq!(events[1], InputEvent::SakToggle);
 
-        // Repeat of KEY_RIGHTBRACE while Ctrl is held must NOT double-toggle SAK!
+        // Repeat of KEY_RIGHTBRACE while Ctrl is held must not double-toggle SAK.
         assert_ne!(kbd.repeat_key(KEY_RIGHTBRACE), Some(InputEvent::SakToggle));
 
         // Identical steady-state report emits 0 events (no spurious re-trigger).
@@ -530,5 +530,53 @@ mod tests {
         assert_eq!(axis_4k.normalize_abs(0), 0);
         assert_eq!(axis_4k.normalize_abs(4095), VIRTIO_INPUT_ABS_MAX);
         assert_eq!(axis_4k.normalize_abs(2048), 16387);
+    }
+
+    #[test]
+    fn hid_descriptor_unclamped_cursor_out_of_order_bounds_and_short_buffer_no_stuck_keys() {
+        // 1. Out-of-order Logical Maximum (0xFF = -1 signed) before Logical Minimum (0x81 = -127)
+        //    plus a large 80-bit constant padding item (count=80 > 64, size=1) before X/Y axes.
+        let desc: &[u8] = &[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x02, // Usage (Mouse)
+            0xA1, 0x01, // Collection (Application)
+            // 80 bits of constant padding (count=80, size=1 -> must advance cursor by 80, not 64)
+            0x75, 0x01, // Report Size (1)
+            0x95, 0x50, // Report Count (80)
+            0x81, 0x03, // Input (Const, Var)
+            // Out-of-order Logical Max (0x7F = 127) BEFORE Logical Min (0x81 = -127)
+            0x09, 0x30, // Usage (X)
+            0x09, 0x31, // Usage (Y)
+            0x25, 0x7F, // Logical Maximum (127)
+            0x15, 0x81, // Logical Minimum (-127)
+            0x75, 0x08, // Report Size (8)
+            0x95, 0x02, // Report Count (2)
+            0x81, 0x06, // Input (Data, Var, Rel)
+            0xC0, // End Collection
+        ];
+        let parsed = HidReportParser::parse_descriptor(desc).expect("parse descriptor");
+        let x = parsed.x_axis.expect("x axis");
+        let y = parsed.y_axis.expect("y axis");
+        assert_eq!(x.bit_offset, 80, "must advance by full unclamped 80 bits");
+        assert_eq!(y.bit_offset, 88);
+        assert_eq!(x.logical_min, -127);
+        assert_eq!(x.logical_max, 127);
+
+        // 2. Small output buffer (cap=1) must not drop release transitions and leave keys stuck.
+        let mut kb = BootKeyboardParser::new();
+        let mut one = [InputEvent::PointerScroll { dy: 0 }; 1];
+        // Press A (0x04) and C (0x06) with only 1 output slot -> only A committed first.
+        let n1 = kb.parse_report(&[0, 0, 0x04, 0x06, 0, 0, 0, 0], &mut one);
+        assert_eq!(n1, 1);
+        // Next report still holds A and C -> C press is now delivered.
+        let n2 = kb.parse_report(&[0, 0, 0x04, 0x06, 0, 0, 0, 0], &mut one);
+        assert_eq!(n2, 1);
+        // Release both A and C with cap=1 -> first delivers A release, second delivers C release.
+        let r1 = kb.parse_report(&[0; 8], &mut one);
+        assert_eq!(r1, 1);
+        let r2 = kb.parse_report(&[0; 8], &mut one);
+        assert_eq!(r2, 1);
+        let r3 = kb.parse_report(&[0; 8], &mut one);
+        assert_eq!(r3, 0);
     }
 }

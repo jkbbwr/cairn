@@ -87,6 +87,12 @@ impl KernelRuntime {
                     }
                 }
             } else {
+                if let Err(e) = mem.vma.reserve_fixed_va(requested_va, PAGE_SIZE as u64) {
+                    frame::free_frame(frame_pa);
+                    drop(mem);
+                    QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
                 requested_va
             };
 
@@ -96,9 +102,7 @@ impl KernelRuntime {
                 MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
             ) {
                 frame::free_frame(frame_pa);
-                if auto_allocated {
-                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
-                }
+                mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 drop(mem);
                 QUOTAS.lock().refund(caller_qid, PAGE_SIZE as u64);
                 return Cqe::simple(sqe.user_data, e, 0);
@@ -117,8 +121,8 @@ impl KernelRuntime {
         }
 
         // A syscall-trapped foreign domain never accesses Cairn's native ring/bootstrap
-        // mappings. Unmap them before start so unmodified foreign ELFs (e.g. static musl
-        // linked at 0x0100_0000) observe a clean, collision-free virtual address space.
+        // mappings. Unmap them before start so unmodified foreign ELFs linked at low
+        // addresses observe a clean, collision-free virtual address space.
         if self.domains[tidx].vcores[0].state() == VCoreState::Created {
             let child = &self.domains[tidx];
             let asid = child.vspace_token.asid;
@@ -178,7 +182,7 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_PERM, 0);
         }
         // Optional explicit target VCore selection via `sqe.args[3]` (`vcore_id + 1` when
-        // non-zero; `0` preserves backwards-compatible first `SyscallTrapped` VCore selection).
+        // non-zero; `0` selects the first `SyscallTrapped` VCore).
         let trapped_vidx = if sqe.args[3] != 0 {
             let explicit = (sqe.args[3] - 1) as usize;
             if explicit < self.domains[tidx].vcores.len()
@@ -217,7 +221,11 @@ impl KernelRuntime {
                     }
                 }
                 if frame_pa != 0 {
-                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;
+                    let slot_off = (trapped_vidx % cairn_abi::SYSCALL_TRAP_FRAME_SLOTS)
+                        * cairn_abi::SYSCALL_TRAP_FRAME_STRIDE;
+                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa))
+                        .wrapping_add(slot_off)
+                        as *mut SyscallTrapFrame;
                     unsafe {
                         (*frame_ptr).ret = ret_val;
                     }
@@ -229,7 +237,11 @@ impl KernelRuntime {
             }
             syscall_reply::TERMINATE => {
                 if frame_pa != 0 {
-                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa)) as *mut SyscallTrapFrame;
+                    let slot_off = (trapped_vidx % cairn_abi::SYSCALL_TRAP_FRAME_SLOTS)
+                        * cairn_abi::SYSCALL_TRAP_FRAME_STRIDE;
+                    let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa))
+                        .wrapping_add(slot_off)
+                        as *mut SyscallTrapFrame;
                     unsafe {
                         (*frame_ptr).ret = ret_val;
                     }
@@ -241,6 +253,48 @@ impl KernelRuntime {
                         Ordering::Release,
                     );
                 }
+                Cqe::simple(sqe.user_data, errno::OK, 0)
+            }
+            syscall_reply::CLONE_CONTEXT => {
+                let dst_cap = CapId(sqe.args[1] as u32);
+                let child_sp = sqe.args[2];
+                if child_sp != 0 && (child_sp < PAGE_SIZE as u64 || child_sp > MAX_USER_VA_END) {
+                    return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                }
+                let dst_id = match self.domains[domain_idx]
+                    .cspace
+                    .lookup(dst_cap, cap_rights::GRANT)
+                {
+                    Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+                    Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+                    Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+                };
+                let Some(dst_idx) = self.find_domain_idx(dst_id) else {
+                    return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+                };
+                if dst_idx == tidx
+                    || self.domains[dst_idx].is_dead()
+                    || self.domains[dst_idx].syscall_trap_supervisor != Some(domain_idx)
+                    || self.domains[dst_idx].vcores[0].state() != VCoreState::Created
+                {
+                    return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
+                }
+                let mut cloned_ctx = {
+                    let st = self.domains[tidx].vcores[trapped_vidx].lock_sched();
+                    st.ctx.clone()
+                };
+                cloned_ctx.set_return(0);
+                if child_sp != 0 {
+                    cloned_ctx.set_sp(child_sp);
+                }
+                self.domains[dst_idx].entry_va = self.domains[tidx].entry_va;
+                {
+                    let mut dst_st = self.domains[dst_idx].vcores[0].lock_sched();
+                    dst_st.ctx = cloned_ctx;
+                }
+                self.domains[dst_idx].vcores[0].set_state(VCoreState::Runnable);
+                self.sync_domain_meta(dst_idx);
+                self.enqueue_and_wake(dst_idx, 0);
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
             _ => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
@@ -334,16 +388,12 @@ impl KernelRuntime {
                     let mut woke = false;
                     let vcount = self.domains[vidx].vcores.len();
                     for vi in 0..vcount {
-                        if matches!(
-                            self.domains[vidx].vcores[vi].state(),
-                            VCoreState::Parked { .. }
-                        ) {
-                            self.domains[vidx].vcores[vi].set_state(VCoreState::Runnable);
-                            self.domains[vidx].vcores[vi]
-                                .lock_sched()
-                                .ctx
-                                .set_return(errno::ERR_DEADLOCK);
-                            self.enqueue_and_wake(vidx, vi);
+                        if let Some(need_enqueue) = self.domains[vidx].vcores[vi]
+                            .try_wake_parked_with_result(errno::ERR_DEADLOCK)
+                        {
+                            if need_enqueue {
+                                self.enqueue_and_wake(vidx, vi);
+                            }
                             woke = true;
                         }
                     }

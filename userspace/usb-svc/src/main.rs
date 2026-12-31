@@ -23,8 +23,8 @@ use core::ptr;
 
 use cairn_abi::{iommu_kind, pci_query};
 use cairn_rt::{
-    CapId, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap, bump_ud,
-    enter_flags, errno, opcode, ring_enter, sqe_flags,
+    CapId, ClockVdso, Cqe, InflightSlotSet, PAGE_SIZE, SlabView, Sqe, SystemRing, UserBootstrap,
+    bump_ud, enter_flags, errno, opcode, ring_enter, sqe_flags,
 };
 use cairn_std::DemandZeroHeap;
 use cairn_svc::usb::{
@@ -34,7 +34,7 @@ use cairn_svc::usb::{
 };
 use cairn_svc::{
     ClientSlotConfig, ClientSlotTable, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH, RpcServer,
-    SVC_OP_DESCRIBE, ServerAction, TextWriter,
+    SVC_OP_DESCRIBE, ServerAction, TextWriter, lifecycle_mailbox_from_slab,
 };
 use cairn_usb::{
     CapRegs, DeviceDescriptor, EndpointContext, ErstEntry, EventRing, InputControlContext,
@@ -669,7 +669,7 @@ impl XhciController {
     }
 
     /// Stops an endpoint after a transfer timeout and advances its TR Dequeue Pointer past the
-    /// timed-out TRB(s) so the host controller can no longer DMA into/from a shared bounce buffer.
+    /// timed-out TRB(s) so the host controller cannot DMA into or from a shared bounce buffer.
     fn cancel_endpoint_on_timeout(&mut self, slot_id: u8, dci: u8, ring_idx: usize) {
         let _ = self.submit_command(Trb::stop_endpoint(slot_id, dci, false));
         // Drain any raced Transfer Event emitted by Stop Endpoint before advancing dequeue.
@@ -1753,7 +1753,13 @@ const CLIENT_SLOT_CONFIG: ClientSlotConfig = ClientSlotConfig {
     default_slot_size: USB_CLIENT_SLAB_SLOT_SIZE,
 };
 
-type UsbClientTable = ClientSlotTable<u32, MAX_USB_CLIENTS>;
+struct UsbClientMeta {
+    class_mask: u32,
+    pending_cqe: Option<Cqe>,
+    backpressured: bool,
+}
+
+type UsbClientTable = ClientSlotTable<UsbClientMeta, MAX_USB_CLIENTS>;
 
 struct UsbState {
     ctrl: Option<XhciController>,
@@ -1762,6 +1768,8 @@ struct UsbState {
     claims: UsbClaimTable,
     next_ud: u64,
     requests_served: u64,
+    /// Reusable scratch buffer for `BULK_XFER` (avoids up to 32 KiB heap alloc/zero per transfer).
+    bulk_scratch: alloc::vec::Vec<u8>,
 }
 
 fn write_hex_u16(w: &mut TextWriter<'_>, val: u16) {
@@ -1869,7 +1877,13 @@ fn attach_direct_client(
         grant_id,
         escrow_seq_token,
         requested_slot_size,
-        |_, _, _| Ok(allowed_class_mask),
+        |_, _, _| {
+            Ok(UsbClientMeta {
+                class_mask: allowed_class_mask,
+                pending_cqe: None,
+                backpressured: false,
+            })
+        },
     )?;
     Ok(slot_idx as u32)
 }
@@ -2181,7 +2195,10 @@ fn dispatch_usb_sqe(
                 let res = match st.claims.validate(caller, token) {
                     Ok(claim) => {
                         let len = (sqe.len as usize).min(BULK_BOUNCE_LEN);
-                        let mut tmp = alloc::vec![0u8; len];
+                        if st.bulk_scratch.len() < len {
+                            st.bulk_scratch.resize(len, 0);
+                        }
+                        let tmp = &mut st.bulk_scratch[..len];
                         let mut copy_ok = true;
                         if !is_in {
                             if let Some(src) =
@@ -2199,7 +2216,7 @@ fn dispatch_usb_sqe(
                                 claim.slot_id,
                                 claim.iface_num,
                                 ep_addr,
-                                &mut tmp,
+                                tmp,
                             ) {
                                 Ok(n) => {
                                     if is_in && n > 0 {
@@ -2390,6 +2407,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
     }
 
+    let clock = ClockVdso::map(&mut sys, &mut next_ud).with_fallback(1_000_000, 1_000);
     let mut state = UsbState {
         ctrl,
         irq_cap,
@@ -2397,10 +2415,18 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         claims: UsbClaimTable::new(),
         next_ud,
         requests_served: 0,
+        bulk_scratch: alloc::vec::Vec::new(),
     };
     let mut clients = UsbClientTable::new(CLIENT_SLOT_CONFIG);
 
     'service: loop {
+        if let Some(mb) = lifecycle_mailbox_from_slab(server.slab()) {
+            let now_ns = clock
+                .mono_ns_or_sys_info(&mut sys, &mut state.next_ud)
+                .unwrap_or(0);
+            mb.beat(now_ns);
+        }
+
         let mut irq_fired = false;
         server.drain_wakeups(&mut sys, active_bitmap, |watch_idx| {
             if watch_idx == USB_IRQ_WATCH_IDX as usize {
@@ -2481,30 +2507,74 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
 
         // 2. Service isolated direct client rings (`hid-svc`, etc.).
+        //    Bound popped SQEs to available CQ space and stash any undeliverable reply so a
+        //    stalled/malicious direct client cannot deadlock `usb-svc` or freeze input/HID.
+        let mut any_backpressured = false;
         for idx in 0..MAX_USB_CLIENTS {
             let Some(mut client) = clients.take(idx) else {
                 continue;
             };
-            let (cli_batch, cli_len) = client
-                .server
-                .poll_batch::<DEFAULT_MAX_BATCH>(|_| false, prepare_usb_sqe);
-            if cli_len > 0 {
-                did_work = true;
-                for &(sqe, err) in &cli_batch[..cli_len] {
-                    let reply = match dispatch_usb_sqe(
-                        &mut state,
-                        &mut clients,
-                        &mut client.server,
-                        &mut sys,
-                        sqe,
-                        err,
-                        UsbClientId::Direct(idx as u8),
-                        client.meta,
-                    ) {
-                        ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
-                    };
-                    client.server.push_cqe_retry(reply);
+            client.meta.backpressured = false;
+            let mut client_did_work = false;
+            if let Some(pending) = client.meta.pending_cqe {
+                if client.server.peer_mut().push_cqe(pending).is_ok() {
+                    client.meta.pending_cqe = None;
+                    client_did_work = true;
+                } else {
+                    client.server.peer_mut().flush_cq();
+                    client.meta.backpressured = true;
+                    any_backpressured = true;
+                    clients.restore(idx, client);
+                    continue;
                 }
+            }
+
+            let cq_free = client.server.peer_mut().cq_free_slots() as usize;
+            if cq_free == 0 {
+                if client_did_work {
+                    did_work = true;
+                    client.server.commit_and_notify(&mut sys);
+                }
+                if client.server.peer_mut().has_pending_sq() {
+                    client.meta.backpressured = true;
+                    any_backpressured = true;
+                }
+                clients.restore(idx, client);
+                continue;
+            }
+
+            let class_mask = client.meta.class_mask;
+            let max_pop = cq_free.min(DEFAULT_MAX_BATCH);
+            for _ in 0..max_pop {
+                let (cli_batch, cli_len) = client
+                    .server
+                    .poll_batch::<1>(|_| false, prepare_usb_sqe);
+                if cli_len == 0 {
+                    break;
+                }
+                client_did_work = true;
+                let (sqe, err) = cli_batch[0];
+                let reply = match dispatch_usb_sqe(
+                    &mut state,
+                    &mut clients,
+                    &mut client.server,
+                    &mut sys,
+                    sqe,
+                    err,
+                    UsbClientId::Direct(idx as u8),
+                    class_mask,
+                ) {
+                    ServerAction::Reply(cqe) | ServerAction::Shutdown(cqe) => cqe,
+                };
+                if client.server.peer_mut().push_cqe(reply).is_err() {
+                    client.meta.pending_cqe = Some(reply);
+                    client.meta.backpressured = true;
+                    any_backpressured = true;
+                    break;
+                }
+            }
+            if client_did_work {
+                did_work = true;
                 client.server.commit_and_notify(&mut sys);
             }
             clients.restore(idx, client);
@@ -2522,7 +2592,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
                 break;
             }
             for client in clients.iter_mut() {
-                if client.server.peer_mut().has_pending_sq() {
+                if !client.meta.backpressured && client.server.peer_mut().has_pending_sq() {
                     woke = true;
                     break;
                 }
@@ -2544,10 +2614,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             continue;
         }
 
-        // Arm Dekker idle notifications across supervisor and client rings.
+        // Arm Dekker idle notifications across supervisor and non-backpressured client rings.
         let mut all_empty = server.peer_mut().arm_notify_and_check_empty();
         if all_empty {
-            all_empty = clients.arm_all_notify_and_check_empty();
+            all_empty = clients.arm_all_notify_and_check_empty_filtered(|m| m.backpressured);
         }
         if all_empty {
             if let Some(ctrl) = state.ctrl.as_ref() {
@@ -2558,7 +2628,19 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         }
         if all_empty && !active_bitmap.any_pending(1) {
             let _ = sys.drain_cq(|_| {});
-            let _ = sys.wait(1, 0);
+            // Poll on a 5 ms horizon when PCI INTx is unavailable or a client CQ is backpressured;
+            // otherwise wake at 1 Hz to refresh the supervisor liveness heartbeat.
+            let horizon_ns =
+                if any_backpressured || (state.ctrl.is_some() && state.irq_cap.is_none()) {
+                    5_000_000
+                } else {
+                    1_000_000_000
+                };
+            let deadline_ns = clock
+                .mono_ns_or_sys_info(&mut sys, &mut state.next_ud)
+                .unwrap_or(0)
+                .saturating_add(horizon_ns);
+            let _ = sys.wait(1, deadline_ns);
         }
     }
 

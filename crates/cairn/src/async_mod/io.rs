@@ -129,6 +129,12 @@ impl AsyncTcpStream {
         write_all_async(&mut self.inner, buf).await
     }
 
+    /// Vectored 2-slice async write: packs `head` + `tail` directly into `BufferSlab` slot 0
+    /// without concatenating into an intermediate `Vec<u8>`.
+    pub async fn write_all_pair(&mut self, head: &[u8], tail: &[u8]) -> Result<()> {
+        write_all_pair_async(&mut self.inner, head, tail).await
+    }
+
     /// Close the TCP stream explicitly.
     pub fn close(self) -> Result<()> {
         self.inner.close()
@@ -143,6 +149,7 @@ impl AsyncTcpStream {
 pub struct AsyncBufReader {
     buf: Vec<u8>,
     pos: usize,
+    filled: usize,
     chunk_size: usize,
 }
 
@@ -160,9 +167,11 @@ impl AsyncBufReader {
 
     /// Create a new buffered reader with explicit initial capacity.
     pub fn with_capacity(cap: usize) -> Self {
+        let initial = cap.max(256);
         Self {
-            buf: Vec::with_capacity(cap.max(256)),
+            buf: alloc::vec![0u8; initial],
             pos: 0,
+            filled: 0,
             chunk_size: DEFAULT_READ_CHUNK,
         }
     }
@@ -170,27 +179,27 @@ impl AsyncBufReader {
     /// Returns the unread buffered slice.
     #[inline]
     pub fn available(&self) -> &[u8] {
-        &self.buf[self.pos..]
+        &self.buf[self.pos..self.filled]
     }
 
     /// Clears all buffered bytes while retaining capacity.
     #[inline]
     pub fn clear(&mut self) {
-        self.buf.clear();
         self.pos = 0;
+        self.filled = 0;
     }
 
     /// Advances the read cursor by `n` bytes, compacting when empty or half-consumed.
     #[inline]
     pub fn consume(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.buf.len());
-        if self.pos == self.buf.len() {
-            self.buf.clear();
+        self.pos = (self.pos + n).min(self.filled);
+        if self.pos == self.filled {
             self.pos = 0;
-        } else if self.pos >= DEFAULT_READ_CHUNK && self.pos * 2 >= self.buf.len() {
-            let rem = self.buf.len() - self.pos;
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
+            self.filled = 0;
+        } else if self.pos >= DEFAULT_READ_CHUNK && self.pos * 2 >= self.filled {
+            let rem = self.filled - self.pos;
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled = rem;
             self.pos = 0;
         }
     }
@@ -201,18 +210,16 @@ impl AsyncBufReader {
         stream: &mut AsyncTcpStream,
         deadline_ns: Option<u64>,
     ) -> Result<usize> {
-        let old_len = self.buf.len();
-        self.buf.resize(old_len + self.chunk_size, 0);
-        match stream.read_until(&mut self.buf[old_len..], deadline_ns).await {
-            Ok(n) => {
-                self.buf.truncate(old_len + n);
-                Ok(n)
-            }
-            Err(e) => {
-                self.buf.truncate(old_len);
-                Err(e)
-            }
+        let need = self.filled + self.chunk_size;
+        if self.buf.len() < need {
+            self.buf.resize(need, 0);
         }
+        let end = self.filled + self.chunk_size;
+        let n = stream
+            .read_until(&mut self.buf[self.filled..end], deadline_ns)
+            .await?;
+        self.filled += n;
+        Ok(n)
     }
 }
 
@@ -276,7 +283,9 @@ pub async fn read_async_deadline(
         return Ok(0);
     }
 
-    if let Some(page) = net_readiness() {
+    if let Some(page) = net_readiness()
+        && (stream.conn_id() as usize) < cairn_svc::net::NET_READINESS_WORDS * 64
+    {
         let conn_id = stream.conn_id();
         loop {
             if !page.is_rx_ready(conn_id) {
@@ -351,6 +360,65 @@ pub async fn write_all_async(stream: &mut TcpStream, mut buf: &[u8]) -> Result<(
                 quick_yields = 0;
                 backoff_ns = 80_000;
                 buf = &buf[n..];
+            }
+            Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
+                if quick_yields < 16 {
+                    quick_yields += 1;
+                    super::yield_now().await;
+                } else {
+                    super::sleep_ns(backoff_ns).await;
+                    backoff_ns = (backoff_ns * 2).min(500_000);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Write two slices (`head` followed by `tail`) asynchronously, packing them directly into
+/// one `BufferSlab` slot when `head.len() + tail.len() <= ASYNC_WRITE_CHUNK`.
+pub async fn write_all_pair_async(
+    stream: &mut TcpStream,
+    head: &[u8],
+    tail: &[u8],
+) -> Result<()> {
+    if head.is_empty() {
+        return write_all_async(stream, tail).await;
+    }
+    if tail.is_empty() {
+        return write_all_async(stream, head).await;
+    }
+    let total = head.len().saturating_add(tail.len());
+    if total > ASYNC_WRITE_CHUNK {
+        write_all_async(stream, head).await?;
+        return write_all_async(stream, tail).await;
+    }
+    let mut off = 0usize;
+    let mut quick_yields = 0u32;
+    let mut backoff_ns = 80_000u64;
+    while off < total {
+        let res = if off == 0 {
+            stream.write_pair(head, tail)
+        } else if off < head.len() {
+            stream.write_pair(&head[off..], tail)
+        } else {
+            stream.write(&tail[off - head.len()..])
+        };
+        match res {
+            Ok(0) => {
+                if quick_yields < 16 {
+                    quick_yields += 1;
+                    super::yield_now().await;
+                } else {
+                    super::sleep_ns(backoff_ns).await;
+                    backoff_ns = (backoff_ns * 2).min(500_000);
+                }
+            }
+            Ok(n) => {
+                quick_yields = 0;
+                backoff_ns = 80_000;
+                off += n;
             }
             Err(Error::Errno(e)) if e == errno::ERR_AGAIN || e == errno::ERR_TIMEOUT => {
                 if quick_yields < 16 {

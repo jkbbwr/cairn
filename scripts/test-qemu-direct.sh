@@ -133,45 +133,22 @@ run_arch() {
             ;;
     esac
 
-    local T_START T_END ELAPSED QEMU_RC
-    T_START="$(now_secs)"
-    set +e
-    "${QEMU_CMD[@]}" 2>&1 | tee "$LOG_FILE"
-    QEMU_RC="${PIPESTATUS[0]}"
-    set -e
-    T_END="$(now_secs)"
-    ELAPSED="$(perl -e "printf '%.3f', ($T_END - $T_START)")"
-
-    if ! grep -q "\[boot\] Direct-FDT" "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL ($ARCH): missing '[boot] Direct-FDT' (qemu rc=$QEMU_RC)" >&2
-        return 1
-    fi
-    if ! grep -q "\[hw  \]" "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL ($ARCH): missing '[hw  ]' line (qemu rc=$QEMU_RC)" >&2
-        return 1
-    fi
-    if [[ "$ARCH" == "aarch64" ]] && ! grep -q "iommu=smmuv3" "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL (aarch64): expected native SMMUv3 IOMMU in direct boot" >&2
-        return 1
-    fi
-    if ! grep -q "\[smp \] online_cpus=4 (aps=3," "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL ($ARCH): expected '[smp ] online_cpus=4 (aps=3,...)'" >&2
-        return 1
-    fi
-    if ! grep -q "\[TEST\] sys_info_and_boot_modules ... PASS" "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL ($ARCH): init.elf did not complete userspace boot check" >&2
-        return 1
-    fi
-    if ! grep -q "\[TEST-SUMMARY\]" "$LOG_FILE"; then
-        echo "[cairn-direct] FAIL ($ARCH): missing [TEST-SUMMARY] from init.elf" >&2
-        return 1
+    local EXTRA_ARGS=()
+    if [[ "$ARCH" == "aarch64" ]]; then
+        EXTRA_ARGS+=(--require-substr "iommu=smmuv3")
     fi
 
-    echo "[cairn-direct] PASS ($ARCH): direct -kernel boot (NO EDK2, NO Limine) completed in ${ELAPSED}s"
-    echo "  $(grep '\[boot\] Direct-FDT' "$LOG_FILE" | tail -n 1 | tr -d '\r')"
-    echo "  $(grep '\[hw  \] ecam=' "$LOG_FILE" | tail -n 1 | tr -d '\r')"
-    echo "  $(grep '\[smp \]' "$LOG_FILE" | tail -n 1 | tr -d '\r')"
-    echo "  $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1 | tr -d '\r')"
+    python3 "$ROOT_DIR/scripts/cairn-test-harness.py" \
+        --mode direct \
+        --arch "$ARCH" \
+        --label "direct-$ARCH" \
+        --log "$LOG_FILE" \
+        --json "$ROOT_DIR/build/test-direct-report-$ARCH.json" \
+        --junit "$ROOT_DIR/build/test-direct-report-$ARCH.xml" \
+        --timeout "${CAIRN_DIRECT_TIMEOUT:-60}" \
+        --idle-timeout "${CAIRN_DIRECT_IDLE_TIMEOUT:-20}" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+        -- "${QEMU_CMD[@]}"
 }
 
 if [[ "$MODE" == "all" ]]; then

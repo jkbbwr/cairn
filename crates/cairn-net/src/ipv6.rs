@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` + `alloc` IPv6 packet framing (RFC 8200),
+//! `#![no_std]` + `alloc` IPv6 packet framing (RFC 8200),
 //! ICMPv6 Echo Request/Reply (RFC 4443), and NDP Neighbor Solicitation /
 //! Neighbor Advertisement (RFC 4861) codecs.
 

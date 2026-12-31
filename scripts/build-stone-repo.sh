@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Build Cairn OS's Ed25519-signed `.stone` package repository (`cairn-core`)
 # containing L0 native ports (`tcc`, `sqlite3`, `qjs`, `git`, `python`, `trace`,
-# `wg`, `wg-svc`, `doom`), `cairn-sdk`, and Paru-style `-src` source packages
+# `wg`, `wg-svc`, `doom`), `cairn-sdk`, and `-src` source packages
 # (`hello-src`, `doom-src`), plus the signed `index.stone` + `repo.pub` into
 # `build/stone-repo-<arch>/`.
 #
@@ -129,40 +129,44 @@ build_arch() {
         "$ROOT_DIR/scripts/build-doom.sh" "$arch"
     fi
 
-    # 3. Pack and Ed25519-sign all `.stone` bundles into build/stone-repo-<arch>/.
+    # 3. Pack and Ed25519-sign all `.stone` bundles into a staging dir, then atomically
+    #    replace files inside `build/stone-repo-<arch>/` without unlinking the repo dir
+    #    inode (preserves live QEMU 9P `/host` mounts).
     local repo_dir="$ROOT_DIR/build/stone-repo-$arch"
-    rm -rf "$repo_dir"
+    local stage_dir="${repo_dir}.staging.$$"
     mkdir -p "$repo_dir"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir"
 
-    pack_pkg "$arch" "$repo_dir" "$sdk_dir/tcc.elf" \
+    pack_pkg "$arch" "$stage_dir" "$sdk_dir/tcc.elf" \
         "tcc" "0.9.28" "stdio,fs,store" \
         "Tiny C Compiler (C99 + embedded headers)"
 
-    pack_pkg "$arch" "$repo_dir" "$sdk_dir/sqlite3.elf" \
+    pack_pkg "$arch" "$stage_dir" "$sdk_dir/sqlite3.elf" \
         "sqlite3" "3.49.1" "stdio,fs,store" \
         "SQLite 3 database engine with Cairn VFS"
 
-    pack_pkg "$arch" "$repo_dir" "$sdk_dir/qjs.elf" \
+    pack_pkg "$arch" "$stage_dir" "$sdk_dir/qjs.elf" \
         "qjs" "0.19.0" "stdio,fs,store" \
         "QuickJS-ng ES2023 JavaScript runtime"
 
-    pack_pkg "$arch" "$repo_dir" "$slim_dir/git" \
+    pack_pkg "$arch" "$stage_dir" "$slim_dir/git" \
         "git" "0.1.0" "stdio,fs,net" \
         "Native no_std Git client (SHA-1/zlib/packfile/Smart-HTTP)"
 
-    pack_pkg "$arch" "$repo_dir" "$sdk_dir/python.elf" \
+    pack_pkg "$arch" "$stage_dir" "$sdk_dir/python.elf" \
         "python" "1.24.1" "stdio,fs,store,net,proc" \
         "L0 Native MicroPython (import cairn)"
 
-    pack_pkg "$arch" "$repo_dir" "$slim_dir/trace" \
+    pack_pkg "$arch" "$stage_dir" "$slim_dir/trace" \
         "trace" "0.1.0" "stdio,sys" \
         "Capability-native SPSC ring tracer"
 
-    pack_pkg "$arch" "$repo_dir" "$slim_dir/wg" \
+    pack_pkg "$arch" "$stage_dir" "$slim_dir/wg" \
         "wg" "0.1.0" "stdio,net" \
         "WireGuard Noise_IKpsk2 VPN CLI (genkey/pubkey/selftest)"
 
-    pack_pkg "$arch" "$repo_dir" "$slim_dir/wg-svc" \
+    pack_pkg "$arch" "$stage_dir" "$slim_dir/wg-svc" \
         "wg-svc" "0.1.0" "net" \
         "Isolated WireGuard tunnel service (cairn.wg.v1)"
 
@@ -182,10 +186,10 @@ build_arch() {
         --asset "lib/libcairn_c_rt.a=$rt_lib" \
         --asset "lib/libcairn_libc.a=$libc_lib" \
         --asset "lib/linker.ld=$ROOT_DIR/userspace/linker-$arch.ld" \
-        --out "$repo_dir/cairn-sdk.stone" >/dev/null
-    "$STONE_BIN" verify "$repo_dir/cairn-sdk.stone" --pubkey "$KEY_PUB" >/dev/null
+        --out "$stage_dir/cairn-sdk.stone" >/dev/null
+    "$STONE_BIN" verify "$stage_dir/cairn-sdk.stone" --pubkey "$KEY_PUB" >/dev/null
 
-    # Pack `hello-src.stone` (`--kind src`, minimal fast-compiling L0 C test package).
+    # Pack `hello-src.stone` (`--kind src`, minimal L0 C test package).
     "$STONE_BIN" pack \
         --kind src \
         --name hello-src \
@@ -196,8 +200,8 @@ build_arch() {
         --caps "stdio,store" \
         --desc "Minimal L0 C smoke-test source package (STONEBUILD)" \
         --asset-dir ".=$ROOT_DIR/ports/hello-src" \
-        --out "$repo_dir/hello-src.stone" >/dev/null
-    "$STONE_BIN" verify "$repo_dir/hello-src.stone" --pubkey "$KEY_PUB" >/dev/null
+        --out "$stage_dir/hello-src.stone" >/dev/null
+    "$STONE_BIN" verify "$stage_dir/hello-src.stone" --pubkey "$KEY_PUB" >/dev/null
 
     # Pack `doom.stone` (`--kind bin`, GUI Start Menu tags + bundled DOOM.wad if present).
     local doom_wad="$ROOT_DIR/ports/doom/DOOM.wad"
@@ -219,8 +223,8 @@ build_arch() {
         --tag "icon=doom" \
         --tag "audio=play" \
         ${doom_pack_extra[@]+"${doom_pack_extra[@]}"} \
-        --out "$repo_dir/doom.stone" >/dev/null
-    "$STONE_BIN" verify "$repo_dir/doom.stone" --pubkey "$KEY_PUB" >/dev/null
+        --out "$stage_dir/doom.stone" >/dev/null
+    "$STONE_BIN" verify "$stage_dir/doom.stone" --pubkey "$KEY_PUB" >/dev/null
 
     # Pack `doom-src.stone` (`--kind src`, makedepends=tcc,cairn-sdk + full source tree + DOOM.wad if present).
     local doom_src_extra=()
@@ -240,19 +244,30 @@ build_arch() {
         --asset-dir "cairn=$ROOT_DIR/ports/doom/cairn" \
         --asset-dir "upstream/linuxdoom-1.10=$ROOT_DIR/ports/doom/upstream/linuxdoom-1.10" \
         ${doom_src_extra[@]+"${doom_src_extra[@]}"} \
-        --out "$repo_dir/doom-src.stone" >/dev/null
-    "$STONE_BIN" verify "$repo_dir/doom-src.stone" --pubkey "$KEY_PUB" >/dev/null
+        --out "$stage_dir/doom-src.stone" >/dev/null
+    "$STONE_BIN" verify "$stage_dir/doom-src.stone" --pubkey "$KEY_PUB" >/dev/null
 
-    # 4. Generate and cryptographically verify `index.stone` + `repo.pub`.
-    "$STONE_BIN" index "$repo_dir" \
+    # 4. Generate and cryptographically verify `index.stone` + `repo.pub`, then swap in-place.
+    "$STONE_BIN" index "$stage_dir" \
         --key "$KEY_PRIV" \
         --repo cairn-core \
         --arch "$arch" >/dev/null
 
     local verify_out
-    verify_out="$("$STONE_BIN" index-verify "$repo_dir/index.stone" --pub "$repo_dir/repo.pub")"
+    verify_out="$("$STONE_BIN" index-verify "$stage_dir/index.stone" --pub "$stage_dir/repo.pub")"
 
-    # 5. Print crisp summary table.
+    local existing base
+    for existing in "$repo_dir"/*; do
+        [[ -e "$existing" ]] || continue
+        base="$(basename "$existing")"
+        if [[ ! -e "$stage_dir/$base" ]]; then
+            rm -f "$existing"
+        fi
+    done
+    mv -f "$stage_dir"/* "$repo_dir"/
+    rmdir "$stage_dir"
+
+    # 5. Print summary table.
     echo "[stone-repo] $verify_out"
     printf "  %-18s %12s  %10s\n" "ARTIFACT" "BYTES" "SIZE"
     local total_bytes=0

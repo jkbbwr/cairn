@@ -115,7 +115,13 @@ impl<B: BlockDevice> Ext4Volume<B> {
         }
 
         let ino = self.alloc_inode(true)?;
-        let dir_pblk = self.alloc_block(None)?;
+        let dir_pblk = match self.alloc_block(None) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.free_inode(ino, true);
+                return Err(e);
+            }
+        };
         let block_size = self.block_size();
         let sectors_per_block = self.sb.sectors_per_block() as u32;
 
@@ -129,22 +135,28 @@ impl<B: BlockDevice> Ext4Volume<B> {
             EXT4_FT_DIR,
             b"..",
         );
-        self.write_block(dir_pblk, &dir_buf)?;
-
-        let mut dir_inode = Inode {
-            mode: S_IFDIR | DEFAULT_DIR_PERM,
-            size_lo: block_size as u32,
-            links_count: 2,
-            blocks_lo: sectors_per_block,
-            flags: EXT4_EXTENTS_FL,
-            extra_isize: 32,
-            ..Inode::default()
-        };
-        dir_inode.init_empty_extent_tree();
-        self.insert_extent_mapping(&mut dir_inode, 0, dir_pblk)?;
-        self.write_inode(ino, &dir_inode)?;
-
-        self.dir_add_entry(parent_ino, name, ino, EXT4_FT_DIR)?;
+        let init_res: Result<(), i64> = (|| {
+            self.write_block(dir_pblk, &dir_buf)?;
+            let mut dir_inode = Inode {
+                mode: S_IFDIR | DEFAULT_DIR_PERM,
+                size_lo: block_size as u32,
+                links_count: 2,
+                blocks_lo: sectors_per_block,
+                flags: EXT4_EXTENTS_FL,
+                extra_isize: 32,
+                ..Inode::default()
+            };
+            dir_inode.init_empty_extent_tree();
+            self.insert_extent_mapping(&mut dir_inode, 0, dir_pblk)?;
+            self.write_inode(ino, &dir_inode)?;
+            self.dir_add_entry(parent_ino, name, ino, EXT4_FT_DIR)?;
+            Ok(())
+        })();
+        if let Err(e) = init_res {
+            let _ = self.free_block(dir_pblk);
+            let _ = self.free_inode(ino, true);
+            return Err(e);
+        }
 
         // Child's `..` increases parent's link count.
         let mut parent_inode = self.read_inode(parent_ino)?;
@@ -193,6 +205,8 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             if target.has_extents() {
                 self.truncate_extents(&mut target, 0)?;
+            } else {
+                self.free_classic_blocks(&mut target)?;
             }
             target.links_count = 0;
             target.set_size(0);
@@ -204,8 +218,12 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             target.links_count = target.links_count.saturating_sub(1);
             if target.links_count == 0 {
-                if !target.is_fast_symlink() && target.has_extents() {
-                    self.truncate_extents(&mut target, 0)?;
+                if !target.is_fast_symlink() {
+                    if target.has_extents() {
+                        self.truncate_extents(&mut target, 0)?;
+                    } else {
+                        self.free_classic_blocks(&mut target)?;
+                    }
                 }
                 target.set_size(0);
                 target.dtime = 1;
@@ -334,6 +352,8 @@ impl<B: BlockDevice> Ext4Volume<B> {
             if dst_inode.is_dir() {
                 if dst_inode.has_extents() {
                     self.truncate_extents(&mut dst_inode, 0)?;
+                } else {
+                    self.free_classic_blocks(&mut dst_inode)?;
                 }
                 dst_inode.links_count = 0;
                 dst_inode.set_size(0);
@@ -343,8 +363,12 @@ impl<B: BlockDevice> Ext4Volume<B> {
             } else {
                 dst_inode.links_count = dst_inode.links_count.saturating_sub(1);
                 if dst_inode.links_count == 0 {
-                    if !dst_inode.is_fast_symlink() && dst_inode.has_extents() {
-                        self.truncate_extents(&mut dst_inode, 0)?;
+                    if !dst_inode.is_fast_symlink() {
+                        if dst_inode.has_extents() {
+                            self.truncate_extents(&mut dst_inode, 0)?;
+                        } else {
+                            self.free_classic_blocks(&mut dst_inode)?;
+                        }
                     }
                     dst_inode.set_size(0);
                     dst_inode.dtime = 1;
@@ -386,8 +410,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
                 ..Inode::default()
             };
             inode.block[..target_bytes.len()].copy_from_slice(target_bytes);
-            self.write_inode(ino, &inode)?;
-            self.dir_add_entry(parent_ino, name, ino, EXT4_FT_SYMLINK)?;
+            if let Err(e) = self.write_inode(ino, &inode) {
+                let _ = self.free_inode(ino, false);
+                return Err(e);
+            }
+            if let Err(e) = self.dir_add_entry(parent_ino, name, ino, EXT4_FT_SYMLINK) {
+                let _ = self.free_inode(ino, false);
+                return Err(e);
+            }
             self.blk.flush()?;
         } else {
             let mut inode = Inode {
@@ -398,12 +428,33 @@ impl<B: BlockDevice> Ext4Volume<B> {
                 ..Inode::default()
             };
             inode.init_empty_extent_tree();
-            self.write_inode(ino, &inode)?;
-            self.dir_add_entry(parent_ino, name, ino, EXT4_FT_SYMLINK)?;
-            let written = self.write_at(ino, 0, target_bytes)?;
-            if written != target_bytes.len() {
-                return Err(errno::ERR_NOMEM);
+            if let Err(e) = self.write_inode(ino, &inode) {
+                let _ = self.free_inode(ino, false);
+                return Err(e);
             }
+            // Write slow-symlink target data BEFORE linking into the parent directory so
+            // ENOSPC never leaves an empty/broken symlink entry behind.
+            let write_res = self.write_at(ino, 0, target_bytes);
+            let ok_len = match write_res {
+                Ok(n) if n == target_bytes.len() => Ok(()),
+                Ok(_) => Err(errno::ERR_NOMEM),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = ok_len {
+                if let Ok(mut cur) = self.read_inode(ino) {
+                    let _ = self.truncate_extents(&mut cur, 0);
+                }
+                let _ = self.free_inode(ino, false);
+                return Err(e);
+            }
+            if let Err(e) = self.dir_add_entry(parent_ino, name, ino, EXT4_FT_SYMLINK) {
+                if let Ok(mut cur) = self.read_inode(ino) {
+                    let _ = self.truncate_extents(&mut cur, 0);
+                }
+                let _ = self.free_inode(ino, false);
+                return Err(e);
+            }
+            self.blk.flush()?;
         }
 
         Ok(ino)
@@ -626,6 +677,9 @@ impl<B: BlockDevice> Ext4Volume<B> {
         root_ino: u32,
         rel_path: &'a str,
     ) -> Result<(Vec<u32>, &'a str), i64> {
+        if rel_path.starts_with('/') {
+            return Err(errno::ERR_PERM);
+        }
         let trimmed = rel_path.trim_end_matches('/');
         if trimmed.is_empty() {
             return Err(errno::ERR_INVAL);
@@ -844,9 +898,14 @@ impl<B: BlockDevice> Ext4Volume<B> {
             file_type,
             name_bytes,
         );
-        self.write_block(new_pblk, &blk_buf)?;
-
-        self.insert_extent_mapping(&mut dir_inode, total_blocks, new_pblk)?;
+        if let Err(e) = self.write_block(new_pblk, &blk_buf) {
+            let _ = self.free_block(new_pblk);
+            return Err(e);
+        }
+        if let Err(e) = self.insert_extent_mapping(&mut dir_inode, total_blocks, new_pblk) {
+            let _ = self.free_block(new_pblk);
+            return Err(e);
+        }
         let new_size = ((total_blocks as u64) + 1) * (block_size as u64);
         dir_inode.set_size(new_size);
         dir_inode.blocks_lo = dir_inode

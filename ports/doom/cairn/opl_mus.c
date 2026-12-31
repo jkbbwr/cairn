@@ -114,6 +114,9 @@ struct opl_mus_synth {
 
     double          lfo_vib_phase;
     double          lfo_trem_phase;
+    double          dc_r;
+    double          dc_prev_in[2];
+    double          dc_prev_out[2];
 
     mus_chan_t      chans[OPL_MUS_NUM_CHANS];
     opl_voice_t     voices[OPL_MUS_NUM_VOICES];
@@ -182,6 +185,31 @@ static void reset_voices(opl_mus_synth_t *s) {
     s->voice_clock = 0;
 }
 
+static void init_default_genmidi(opl_mus_synth_t *s) {
+    /* Fallback basic 2-op FM patch so songs still play even if a WAD omits GENMIDI. */
+    for (int i = 0; i < OPL_GENMIDI_INSTRS; ++i) {
+        genmidi_instr_t *ins = &s->instrs[i];
+        ins->flags = 0U;
+        ins->fine_tuning = 128U;
+        ins->fixed_note = 60U;
+        opl_voice_patch_t *vp = &ins->voice[0];
+        vp->mod.trem_vibr_eg_ksr_mult = 0x21U;
+        vp->mod.attack_decay          = 0xF4U;
+        vp->mod.sustain_release       = 0x46U;
+        vp->mod.waveform              = 0U;
+        vp->mod.ksl                   = 0U;
+        vp->mod.level                 = 20U;
+        vp->feedback_conn             = 0x06U;
+        vp->car.trem_vibr_eg_ksr_mult = 0x21U;
+        vp->car.attack_decay          = 0xF2U;
+        vp->car.sustain_release       = 0x27U;
+        vp->car.waveform              = 0U;
+        vp->car.ksl                   = 0U;
+        vp->car.level                 = 4U;
+        vp->base_note_offset          = 0;
+    }
+}
+
 opl_mus_synth_t *opl_mus_create(uint32_t sample_rate) {
     opl_mus_synth_t *s = (opl_mus_synth_t *)calloc(1, sizeof(opl_mus_synth_t));
     if (s == NULL) {
@@ -190,7 +218,10 @@ opl_mus_synth_t *opl_mus_create(uint32_t sample_rate) {
     s->sample_rate = sample_rate > 0U ? sample_rate : OPL_MUS_SAMPLE_RATE;
     s->samples_per_tick = (double)s->sample_rate / (double)MUS_TICK_HZ;
     s->master_vol = 100;
+    /* ~25 Hz 1st-order AC-coupling DC blocker (matching Sound Blaster analog output stage). */
+    s->dc_r = exp((-2.0 * M_PI * 25.0) / (double)s->sample_rate);
     init_tables(s);
+    init_default_genmidi(s);
     reset_channels(s);
     return s;
 }
@@ -272,6 +303,7 @@ static void setup_operator(
     opl_op_t *op,
     const opl_op_patch_t *patch,
     double base_hz,
+    int eff_note,
     uint8_t velocity_tl_add
 ) {
     uint8_t ar = (patch->attack_decay >> 4) & 0x0FU;
@@ -294,7 +326,19 @@ static void setup_operator(
     /* OPL2 sustain level: each step is -3 dB; 15 means -93 dB (silence). */
     op->sustain_lvl = (sl == 15U) ? 0.0 : pow(10.0, (-3.0 * (double)sl) / 20.0);
 
-    uint32_t tl = (uint32_t)(patch->level & 0x3FU) + (uint32_t)velocity_tl_add;
+    /* Apply YM3812 Key Scale Level (00=0, 01=3.0, 10=1.5, 11=6.0 dB/oct above C3). */
+    uint32_t ksl_tl = 0U;
+    uint8_t ksl_bits = (patch->ksl >> 6) & 0x03U;
+    if (ksl_bits != 0U && eff_note > 48) {
+        static const double ksl_db_per_oct[4] = { 0.0, 3.0, 1.5, 6.0 };
+        double db = ksl_db_per_oct[ksl_bits] * ((double)(eff_note - 48) / 12.0);
+        int steps = (int)(db / 0.75);
+        if (steps > 0) {
+            ksl_tl = (uint32_t)steps;
+        }
+    }
+
+    uint32_t tl = (uint32_t)(patch->level & 0x3FU) + (uint32_t)velocity_tl_add + ksl_tl;
     if (tl > 63U) {
         tl = 63U;
     }
@@ -377,9 +421,15 @@ static void start_voice(
     const genmidi_instr_t *ins,
     uint8_t voice_idx
 ) {
+    const opl_voice_patch_t *vp = &ins->voice[voice_idx];
+    uint8_t is_additive = vp->feedback_conn & 0x01U;
+    /* Skip completely silent GENMIDI voice slots (AR=0) so they never steal active voices. */
+    if (((vp->car.attack_decay >> 4) == 0U) && (!is_additive || (vp->mod.attack_decay >> 4) == 0U)) {
+        return;
+    }
+
     int slot = alloc_voice(s);
     opl_voice_t *v = &s->voices[slot];
-    const opl_voice_patch_t *vp = &ins->voice[voice_idx];
 
     memset(v, 0, sizeof(*v));
     v->active = 1;
@@ -389,7 +439,7 @@ static void start_voice(
     v->velocity = velocity;
     v->voice_idx = voice_idx;
     v->feedback_shift = (vp->feedback_conn >> 1) & 0x07U;
-    v->additive = vp->feedback_conn & 0x01U;
+    v->additive = is_additive;
     v->age = ++s->voice_clock;
 
     int eff_note;
@@ -411,7 +461,7 @@ static void start_voice(
     int8_t bend = (ch == 15U) ? 0 : s->chans[ch].bend;
     double hz = calc_note_hz(s, eff_note, bend, detune);
 
-    /* Convert MIDI velocity (0..127) into subtle OPL2 carrier attenuation */
+    /* Convert MIDI velocity (0..127) into OPL2 carrier attenuation */
     uint8_t vel_tl = 0U;
     if (velocity < 127U) {
         double vnorm = ((double)velocity + 1.0) / 128.0;
@@ -422,14 +472,11 @@ static void start_voice(
         vel_tl = (uint8_t)steps;
     }
 
-    setup_operator(s, &v->mod, &vp->mod, hz, v->additive ? vel_tl : 0U);
-    setup_operator(s, &v->car, &vp->car, hz, vel_tl);
+    setup_operator(s, &v->mod, &vp->mod, hz, eff_note, v->additive ? vel_tl : 0U);
+    setup_operator(s, &v->car, &vp->car, hz, eff_note, vel_tl);
 }
 
 static void note_on(opl_mus_synth_t *s, uint8_t ch, uint8_t note, uint8_t velocity) {
-    if (!s->genmidi_loaded) {
-        return;
-    }
     int instr_idx;
     if (ch == 15U) {
         if (note < 35U || note > 81U) {
@@ -629,6 +676,10 @@ int opl_mus_load_song(opl_mus_synth_t *s, const uint8_t *mus_data, size_t mus_le
     s->paused = 0;
     s->tick_accum = 0.0;
     s->delay_ticks = 0U;
+    s->lfo_vib_phase = 0.0;
+    s->lfo_trem_phase = 0.0;
+    s->dc_prev_in[0] = s->dc_prev_in[1] = 0.0;
+    s->dc_prev_out[0] = s->dc_prev_out[1] = 0.0;
 
     process_mus_events(s);
     return 0;
@@ -639,6 +690,8 @@ void opl_mus_stop(opl_mus_synth_t *s) {
     s->playing = 0;
     s->paused = 0;
     s->mus_data = NULL;
+    s->dc_prev_in[0] = s->dc_prev_in[1] = 0.0;
+    s->dc_prev_out[0] = s->dc_prev_out[1] = 0.0;
     reset_voices(s);
 }
 
@@ -659,7 +712,9 @@ int opl_mus_is_playing(const opl_mus_synth_t *s) {
 }
 
 static inline double sample_waveform(const opl_mus_synth_t *s, double phase, uint8_t wf) {
-    int32_t idx = (int32_t)floor(phase) & (int32_t)SIN_TABLE_MASK;
+    /* Offset by 16 full periods so even negative FM/feedback phase modulation stays positive,
+     * avoiding expensive per-sample floor() calls in the 48 kHz inner loop. */
+    int32_t idx = (int32_t)(phase + (double)(SIN_TABLE_LEN * 16U)) & (int32_t)SIN_TABLE_MASK;
     switch (wf & 0x03U) {
         case 0: /* Full sine */
             return s->sin_tbl[idx];
@@ -719,9 +774,10 @@ void opl_mus_render(opl_mus_synth_t *s, int16_t *out_stereo, size_t frames, int 
         return;
     }
 
-    const double master_gain = ((double)s->master_vol / 127.0) * 0.28;
-    const double vib_inc = (6.1 * 2.0 * M_PI) / (double)s->sample_rate;
-    const double trem_inc = (3.7 * 2.0 * M_PI) / (double)s->sample_rate;
+    const double master_gain = ((double)s->master_vol / 127.0) * 0.65;
+    const double vib_inc = (6.1 * (double)SIN_TABLE_LEN) / (double)s->sample_rate;
+    const double trem_inc = (3.7 * (double)SIN_TABLE_LEN) / (double)s->sample_rate;
+    const double dc_r = s->dc_r;
 
     for (size_t f = 0; f < frames; ++f) {
         /* Advance 140 Hz .MUS tick sequencer */
@@ -737,12 +793,12 @@ void opl_mus_render(opl_mus_synth_t *s, int16_t *out_stereo, size_t frames, int 
         }
 
         s->lfo_vib_phase += vib_inc;
-        if (s->lfo_vib_phase >= 2.0 * M_PI) s->lfo_vib_phase -= 2.0 * M_PI;
+        if (s->lfo_vib_phase >= (double)SIN_TABLE_LEN) s->lfo_vib_phase -= (double)SIN_TABLE_LEN;
         s->lfo_trem_phase += trem_inc;
-        if (s->lfo_trem_phase >= 2.0 * M_PI) s->lfo_trem_phase -= 2.0 * M_PI;
+        if (s->lfo_trem_phase >= (double)SIN_TABLE_LEN) s->lfo_trem_phase -= (double)SIN_TABLE_LEN;
 
-        double vib_val = 1.0 + 0.006 * sin(s->lfo_vib_phase);
-        double trem_val = 1.0 - 0.12 * (0.5 + 0.5 * sin(s->lfo_trem_phase));
+        double vib_val = 1.0 + 0.006 * s->sin_tbl[(uint32_t)s->lfo_vib_phase & SIN_TABLE_MASK];
+        double trem_val = 1.0 - 0.12 * (0.5 + 0.5 * s->sin_tbl[(uint32_t)s->lfo_trem_phase & SIN_TABLE_MASK]);
 
         double mix_l = 0.0;
         double mix_r = 0.0;
@@ -778,8 +834,8 @@ void opl_mus_render(opl_mus_synth_t *s, int16_t *out_stereo, size_t frames, int 
                 double car_out = sample_waveform(s, v->car.phase, v->car.waveform) * car_amp;
                 voice_out = 0.5 * (mod_out + car_out);
             } else {
-                /* FM modulation index scaled to OPL2 radians -> table units */
-                double phase_mod = mod_out * (double)SIN_TABLE_LEN * 0.65;
+                /* Authentic OPL2 FM modulation index (modulator -> carrier phase table units). */
+                double phase_mod = mod_out * (double)SIN_TABLE_LEN * 1.25;
                 voice_out = sample_waveform(s, v->car.phase + phase_mod, v->car.waveform) * car_amp;
             }
 
@@ -804,13 +860,21 @@ void opl_mus_render(opl_mus_synth_t *s, int16_t *out_stereo, size_t frames, int 
             mix_r += voice_out * gain_r;
         }
 
-        /* Soft limiter + convert to S16LE */
-        double sl = mix_l * master_gain;
-        double sr = mix_r * master_gain;
-        if (sl > 0.95) sl = 0.95 + 0.05 * ((sl - 0.95) / (1.0 + (sl - 0.95)));
-        if (sl < -0.95) sl = -0.95 - 0.05 * ((-sl - 0.95) / (1.0 + (-sl - 0.95)));
-        if (sr > 0.95) sr = 0.95 + 0.05 * ((sr - 0.95) / (1.0 + (sr - 0.95)));
-        if (sr < -0.95) sr = -0.95 - 0.05 * ((-sr - 0.95) / (1.0 + (-sr - 0.95)));
+        /* AC-coupling DC blocker removes unipolar bias from OPL2 waveforms 1/2/3. */
+        double ac_l = mix_l - s->dc_prev_in[0] + dc_r * s->dc_prev_out[0];
+        double ac_r = mix_r - s->dc_prev_in[1] + dc_r * s->dc_prev_out[1];
+        s->dc_prev_in[0] = mix_l;
+        s->dc_prev_in[1] = mix_r;
+        s->dc_prev_out[0] = ac_l;
+        s->dc_prev_out[1] = ac_r;
+
+        /* Smooth soft limiter (knee at 0.85, ceiling < 0.97) + convert to S16LE. */
+        double sl = ac_l * master_gain;
+        double sr = ac_r * master_gain;
+        if (sl > 0.85) sl = 0.85 + 0.12 * ((sl - 0.85) / (0.12 + (sl - 0.85)));
+        else if (sl < -0.85) sl = -0.85 - 0.12 * ((-sl - 0.85) / (0.12 + (-sl - 0.85)));
+        if (sr > 0.85) sr = 0.85 + 0.12 * ((sr - 0.85) / (0.12 + (sr - 0.85)));
+        else if (sr < -0.85) sr = -0.85 - 0.12 * ((-sr - 0.85) / (0.12 + (-sr - 0.85)));
 
         int32_t il = (int32_t)(sl * 32000.0);
         int32_t ir = (int32_t)(sr * 32000.0);

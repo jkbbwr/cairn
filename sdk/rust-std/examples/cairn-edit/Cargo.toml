@@ -1,0 +1,20 @@
+[package]
+name = "cairn-edit-gui"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[[bin]]
+name = "cairn-edit-gui"
+path = "src/main.rs"
+
+[dependencies]
+cairn-egui = { path = "../../../cairn-egui" }
+cairn-window = { path = "../../../cairn-window" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = "debuginfo"

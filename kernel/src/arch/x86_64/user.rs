@@ -350,6 +350,12 @@ impl UserContext {
         self.fs_base = tls_base;
     }
 
+    /// Sets the user stack pointer (`RSP`) for this VCore.
+    #[inline]
+    pub fn set_sp(&mut self, sp: u64) {
+        self.rsp = sp;
+    }
+
     /// Sets secondary entry arguments (`rsi`, `rdx`) passed to a newly spawned VCore entry point.
     #[inline]
     pub fn set_extra_args(&mut self, arg1: u64, arg2: u64) {
@@ -374,6 +380,58 @@ impl UserContext {
     pub const fn lr(&self) -> u64 {
         0
     }
+
+    /// Prints saved Ring-3 registers on fatal fault.
+    pub fn dump_fault_regs(&self) {
+        crate::kprintln!(
+            "[FAULT] FS={:#x} RFLAGS={:#x}",
+            self.fs_base,
+            self.rflags
+        );
+        crate::kprintln!(
+            "[FAULT] rax={:#x} rbx={:#x} rcx={:#x}",
+            self.rax,
+            self.rbx,
+            self.rcx
+        );
+        crate::kprintln!(
+            "[FAULT] rdx={:#x} rsi={:#x} rdi={:#x}",
+            self.rdx,
+            self.rsi,
+            self.rdi
+        );
+        crate::kprintln!(
+            "[FAULT] r8={:#x} r9={:#x} r10={:#x}",
+            self.r8,
+            self.r9,
+            self.r10
+        );
+        crate::kprintln!(
+            "[FAULT] r12={:#x} r13={:#x} r14={:#x}",
+            self.r12,
+            self.r13,
+            self.r14
+        );
+    }
+}
+
+/// Decodes x86_64 `#PF` error-code bits into a concise page-fault reason string.
+pub fn decode_page_fault_reason(esr: u64, is_write: bool, is_exec: bool) -> (&'static str, &'static str) {
+    let access = if is_exec {
+        "insn fetch"
+    } else if is_write {
+        "data write"
+    } else {
+        "data read"
+    };
+    let detail = if (esr & (1 << 3)) != 0 {
+        "reserved PTE bit"
+    } else if (esr & 1) == 0 {
+        "not-present (unmapped)"
+    } else {
+        "protection violation"
+    };
+    (access, detail)
 }
 
 /// Ensures x87/SSE/FXSR is enabled on the calling CPU (`CR0`: clear `EM[2]` & `TS[3]`,
@@ -618,7 +676,7 @@ global_asm!(
     "    pushfq",
     "    cli",
     // Save callee-saved kernel registers.
-    // On entry RSP % 16 == 8; pushfq + 6 pushes = 7 * 8 = 56 bytes -> RSP % 16 == 0!
+    // On entry RSP % 16 == 8; pushfq + 6 pushes = 7 * 8 = 56 bytes -> RSP % 16 == 0.
     "    push rbx",
     "    push rbp",
     "    push r12",
@@ -720,7 +778,7 @@ global_asm!(
     "    ret",
 
     // Ring-3 interrupt / exception exit trampoline jumped to from `cairn_isr_common`
-    // when `(saved_cs & 3) == 3`. All 16 user GPRs are untouched on entry!
+    // when `(saved_cs & 3) == 3`. All 16 user GPRs are untouched on entry.
     // Stack layout on entry:
     //   [rsp + 0]  = vector
     //   [rsp + 8]  = error_code
@@ -905,14 +963,30 @@ extern "C" fn cairn_handle_user_irq(vector: u64) {
 /// - The target `VSpace` must already be active in `CR3`.
 /// - GDT/TSS/IDT, `IA32_GS_BASE`, and `SYSCALL` MSRs must be initialized via `early_init`.
 pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
-    // Validate canonical lower-half user address before `wrmsr(IA32_FS_BASE, ...)` so
-    // unprivileged userspace cannot trigger a Ring-0 `#GP(0)` with a non-canonical TLS base.
+    // Validate canonical lower-half user addresses before `wrmsr(IA32_FS_BASE, ...)` and
+    // `swapgs; iretq` so unprivileged userspace cannot trigger a Ring-0 `#GP(0)` with user GS.
     if ctx.fs_base >= super::vspace::USER_VA_LIMIT {
         return UserExit::Exception {
             ec: VEC_GENERAL_PROTECTION,
             esr: 0,
             elr: ctx.rip,
             far: ctx.fs_base,
+        };
+    }
+    if ctx.rip >= super::vspace::USER_VA_LIMIT {
+        return UserExit::Exception {
+            ec: VEC_GENERAL_PROTECTION,
+            esr: 0,
+            elr: ctx.rip,
+            far: ctx.rip,
+        };
+    }
+    if ctx.rsp >= super::vspace::USER_VA_LIMIT {
+        return UserExit::Exception {
+            ec: VEC_GENERAL_PROTECTION,
+            esr: 0,
+            elr: ctx.rip,
+            far: ctx.rsp,
         };
     }
 

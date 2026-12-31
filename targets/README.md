@@ -19,11 +19,20 @@ cargo +nightly build \
 
 Stable Rust builds continue to work out-of-the-box using the built-in `*-unknown-none` targets via `just build` / `just check-all`.
 
-## Roadmap to Tier-2 (Full Rust `std` PAL)
+## Tier-2: Full Native Rust `std` PAL (`sdk/rust-std/`)
 
-All kernel & runtime prerequisites for a `library/std/src/sys/pal/cairn/` port are already in place:
-- **Sync / Futex**: `OP_FUTEX` (`WAIT`/`WAKE`) + `cairn::std::sync::{Mutex, RwLock, Condvar, OnceLock}`
-- **Entropy**: `OP_RANDOM` (ChaCha20 CSPRNG) for `HashMap` `RandomState`
-- **Clock**: `OP_CLOCK_VDSO_MAP` (~2 ns monotonic) + RTC/SNTP wall clock
-- **Threads & TLS**: `OP_VCORE_CREATE` + per-VCore `TPIDR_EL0` / `IA32_FS_BASE` / `tp`
-- **I/O, FS, Store & Net**: `cairn::std::{io, fs, store, net, env, process}` + `DemandZeroHeap`
+Cairn ships a non-invasive nightly `library/std` PAL overlay in `sdk/rust-std/` backed by `libcairn_c_rt.a` (`OP_FUTEX`, `OP_VCORE_CREATE`, hardware TLS, `OP_RANDOM`, vDSO clock, `cairn.proc.v1` FS/Net/Env/Process/Stdio). Standard Rust crates compile with plain `fn main()` (no `#![no_std]` or `#![no_main]`):
+
+```bash
+# 1. Prebuild std rlibs + libcairn_c_rt.a and register `+cairn` in rustup (one-time)
+just install-rust-toolchain all
+
+# 2. Build any standard Rust crate with zero `-Z build-std` and zero `RUSTFLAGS` (~0.6s!)
+cargo +cairn build --release \
+  --manifest-path sdk/rust-std/examples/hexdump-std/Cargo.toml \
+  --target targets/aarch64-unknown-cairn.json \
+  -Z json-target-spec
+
+# 3. Run it live in Cairn QEMU
+just test-app sdk/rust-std/examples/hexdump-std/target/aarch64-unknown-cairn/release/hexdump-std
+```

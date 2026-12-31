@@ -110,14 +110,22 @@ CAIRN_FP_TARGET double sqrt(double x) {
     if (x == 0.0 || __cairn_isinf(x)) {
         return x;
     }
-    /* Initial guess from IEEE-754 exponent halving, then 6 Newton iterations. */
+    /* Normalize subnormals into normal range using an exact power-of-two scale (2^54)
+     * so exponent-halving + 7 Newton iterations converge to full 53-bit precision. */
+    double scale = 1.0;
     uint64_t u = dbl_to_u64(x);
+    if ((u & 0x7FF0000000000000ULL) == 0ULL) {
+        x *= 18014398509481984.0; /* 2^54 */
+        scale = 7.450580596923828125e-9; /* 2^-27 */
+        u = dbl_to_u64(x);
+    }
+    /* Initial guess from IEEE-754 exponent halving, then 7 Newton iterations. */
     uint64_t guess_u = (u >> 1) + (0x3FF0000000000000ULL >> 1);
     double g = u64_to_dbl(guess_u);
     for (int i = 0; i < 7; ++i) {
         g = 0.5 * (g + x / g);
     }
-    return g;
+    return g * scale;
 }
 
 CAIRN_FP_TARGET float sqrtf(float x) {
@@ -342,7 +350,13 @@ CAIRN_FP_TARGET double pow(double base, double exp_val) {
             return (double)NAN;
         }
         double r = exp(exp_val * log(-base));
-        return (((int64_t)int_exp) & 1LL) ? -r : r;
+        /* Every finite IEEE-754 double with |x| >= 2^53 is an even integer (ULP >= 2);
+         * checking before casting avoids signed integer overflow UB. */
+        int is_odd = 0;
+        if (fabs(int_exp) < 9007199254740992.0) {
+            is_odd = (((int64_t)int_exp) & 1LL) != 0;
+        }
+        return is_odd ? -r : r;
     }
     return exp(exp_val * log(base));
 }

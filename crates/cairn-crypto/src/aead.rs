@@ -85,139 +85,193 @@ pub fn chacha20_xor(key: &[u8; 32], mut counter: u32, nonce: &[u8; 12], data: &m
     }
 }
 
-/// Computes the RFC 8439 §2.5 Poly1305 16-byte authentication tag over `msg` using `otk`.
-pub fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-    let mut r_bytes = [0u8; 16];
-    r_bytes.copy_from_slice(&otk[0..16]);
-    r_bytes[3] &= 15;
-    r_bytes[7] &= 15;
-    r_bytes[11] &= 15;
-    r_bytes[15] &= 15;
-    r_bytes[4] &= 252;
-    r_bytes[8] &= 252;
-    r_bytes[12] &= 252;
+struct Poly1305 {
+    r0: u128,
+    r1: u128,
+    r2: u128,
+    r3: u128,
+    r4: u128,
+    s1: u128,
+    s2: u128,
+    s3: u128,
+    s4: u128,
+    h0: u128,
+    h1: u128,
+    h2: u128,
+    h3: u128,
+    h4: u128,
+    pad: u128,
+}
 
-    let rv = u128::from_le_bytes(r_bytes);
-    let r0 = rv & 0x03FF_FFFF;
-    let r1 = (rv >> 26) & 0x03FF_FFFF;
-    let r2 = (rv >> 52) & 0x03FF_FFFF;
-    let r3 = (rv >> 78) & 0x03FF_FFFF;
-    let r4 = (rv >> 104) & 0x03FF_FFFF;
+impl Poly1305 {
+    fn new(otk: &[u8; 32]) -> Self {
+        let mut r_bytes = [0u8; 16];
+        r_bytes.copy_from_slice(&otk[0..16]);
+        r_bytes[3] &= 15;
+        r_bytes[7] &= 15;
+        r_bytes[11] &= 15;
+        r_bytes[15] &= 15;
+        r_bytes[4] &= 252;
+        r_bytes[8] &= 252;
+        r_bytes[12] &= 252;
 
-    let s1 = r1 * 5;
-    let s2 = r2 * 5;
-    let s3 = r3 * 5;
-    let s4 = r4 * 5;
+        let rv = u128::from_le_bytes(r_bytes);
+        let r0 = rv & 0x03FF_FFFF;
+        let r1 = (rv >> 26) & 0x03FF_FFFF;
+        let r2 = (rv >> 52) & 0x03FF_FFFF;
+        let r3 = (rv >> 78) & 0x03FF_FFFF;
+        let r4 = (rv >> 104) & 0x03FF_FFFF;
 
-    let mut h0: u128 = 0;
-    let mut h1: u128 = 0;
-    let mut h2: u128 = 0;
-    let mut h3: u128 = 0;
-    let mut h4: u128 = 0;
-
-    for chunk in msg.chunks(16) {
-        let mut block = [0u8; 17];
-        block[..chunk.len()].copy_from_slice(chunk);
-        block[chunk.len()] = 1; // RFC 8439 §2.5.1 hibit right above chunk bytes.
-
-        let lo = u128::from_le_bytes([
-            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
-            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
-        ]);
-        let hi = block[16] as u128;
-
-        h0 += lo & 0x03FF_FFFF;
-        h1 += (lo >> 26) & 0x03FF_FFFF;
-        h2 += (lo >> 52) & 0x03FF_FFFF;
-        h3 += (lo >> 78) & 0x03FF_FFFF;
-        h4 += (lo >> 104) | (hi << 24);
-
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-
-        let mut c = d0 >> 26;
-        h0 = d0 & 0x03FF_FFFF;
-        d1 += c;
-        c = d1 >> 26;
-        h1 = d1 & 0x03FF_FFFF;
-        d2 += c;
-        c = d2 >> 26;
-        h2 = d2 & 0x03FF_FFFF;
-        d3 += c;
-        c = d3 >> 26;
-        h3 = d3 & 0x03FF_FFFF;
-        d4 += c;
-        c = d4 >> 26;
-        h4 = d4 & 0x03FF_FFFF;
-        h0 += c * 5;
-        c = h0 >> 26;
-        h0 &= 0x03FF_FFFF;
-        h1 += c;
+        let mut s_bytes = [0u8; 16];
+        s_bytes.copy_from_slice(&otk[16..32]);
+        Self {
+            r0,
+            r1,
+            r2,
+            r3,
+            r4,
+            s1: r1 * 5,
+            s2: r2 * 5,
+            s3: r3 * 5,
+            s4: r4 * 5,
+            h0: 0,
+            h1: 0,
+            h2: 0,
+            h3: 0,
+            h4: 0,
+            pad: u128::from_le_bytes(s_bytes),
+        }
     }
 
-    // Final carry propagation.
-    let mut c = h1 >> 26;
-    h1 &= 0x03FF_FFFF;
-    h2 += c;
-    c = h2 >> 26;
-    h2 &= 0x03FF_FFFF;
-    h3 += c;
-    c = h3 >> 26;
-    h3 &= 0x03FF_FFFF;
-    h4 += c;
-    c = h4 >> 26;
-    h4 &= 0x03FF_FFFF;
-    h0 += c * 5;
-    c = h0 >> 26;
-    h0 &= 0x03FF_FFFF;
-    h1 += c;
+    #[inline]
+    fn process_block(&mut self, lo: u128, hi: u128) {
+        let h0 = self.h0 + (lo & 0x03FF_FFFF);
+        let h1 = self.h1 + ((lo >> 26) & 0x03FF_FFFF);
+        let h2 = self.h2 + ((lo >> 52) & 0x03FF_FFFF);
+        let h3 = self.h3 + ((lo >> 78) & 0x03FF_FFFF);
+        let h4 = self.h4 + ((lo >> 104) | (hi << 24));
 
-    // Constant-time conditional subtraction of p = 2^130 - 5.
-    let mut g0 = h0 + 5;
-    c = g0 >> 26;
-    g0 &= 0x03FF_FFFF;
-    let mut g1 = h1 + c;
-    c = g1 >> 26;
-    g1 &= 0x03FF_FFFF;
-    let mut g2 = h2 + c;
-    c = g2 >> 26;
-    g2 &= 0x03FF_FFFF;
-    let mut g3 = h3 + c;
-    c = g3 >> 26;
-    g3 &= 0x03FF_FFFF;
-    let g4 = h4 + c;
+        let d0 = h0 * self.r0 + h1 * self.s4 + h2 * self.s3 + h3 * self.s2 + h4 * self.s1;
+        let mut d1 = h0 * self.r1 + h1 * self.r0 + h2 * self.s4 + h3 * self.s3 + h4 * self.s2;
+        let mut d2 = h0 * self.r2 + h1 * self.r1 + h2 * self.r0 + h3 * self.s4 + h4 * self.s3;
+        let mut d3 = h0 * self.r3 + h1 * self.r2 + h2 * self.r1 + h3 * self.r0 + h4 * self.s4;
+        let mut d4 = h0 * self.r4 + h1 * self.r3 + h2 * self.r2 + h3 * self.r1 + h4 * self.r0;
 
-    let use_g = g4 >> 26; // 1 if h >= 2^130 - 5, else 0.
-    let mask_g = 0u128.wrapping_sub(use_g);
-    let mask_h = !mask_g;
+        let mut c = d0 >> 26;
+        self.h0 = d0 & 0x03FF_FFFF;
+        d1 += c;
+        c = d1 >> 26;
+        self.h1 = d1 & 0x03FF_FFFF;
+        d2 += c;
+        c = d2 >> 26;
+        self.h2 = d2 & 0x03FF_FFFF;
+        d3 += c;
+        c = d3 >> 26;
+        self.h3 = d3 & 0x03FF_FFFF;
+        d4 += c;
+        c = d4 >> 26;
+        self.h4 = d4 & 0x03FF_FFFF;
+        self.h0 += c * 5;
+        c = self.h0 >> 26;
+        self.h0 &= 0x03FF_FFFF;
+        self.h1 += c;
+    }
 
-    h0 = (h0 & mask_h) | (g0 & mask_g);
-    h1 = (h1 & mask_h) | (g1 & mask_g);
-    h2 = (h2 & mask_h) | (g2 & mask_g);
-    h3 = (h3 & mask_h) | (g3 & mask_g);
-    h4 = (h4 & mask_h) | ((g4 & 0x03FF_FFFF) & mask_g);
+    /// Feeds `data` zero-padded to a 16-byte boundary (RFC 8439 §2.8 AEAD framing),
+    /// eliminating any temporary heap concatenation buffer.
+    fn update_padded(&mut self, data: &[u8]) {
+        let mut chunks = data.chunks_exact(16);
+        for chunk in &mut chunks {
+            let blk: [u8; 16] = chunk.try_into().unwrap();
+            self.process_block(u128::from_le_bytes(blk), 1);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut blk = [0u8; 16];
+            blk[..rem.len()].copy_from_slice(rem);
+            self.process_block(u128::from_le_bytes(blk), 1);
+        }
+    }
 
-    let acc = h0 | (h1 << 26) | (h2 << 52) | (h3 << 78) | (h4 << 104);
-    let mut s_bytes = [0u8; 16];
-    s_bytes.copy_from_slice(&otk[16..32]);
-    let s = u128::from_le_bytes(s_bytes);
-    acc.wrapping_add(s).to_le_bytes()
+    /// Feeds raw `msg` bytes (RFC 8439 §2.5.1, hibit immediately above partial final chunk).
+    fn update_raw(&mut self, msg: &[u8]) {
+        let mut chunks = msg.chunks_exact(16);
+        for chunk in &mut chunks {
+            let blk: [u8; 16] = chunk.try_into().unwrap();
+            self.process_block(u128::from_le_bytes(blk), 1);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut block = [0u8; 17];
+            block[..rem.len()].copy_from_slice(rem);
+            block[rem.len()] = 1;
+            let lo = u128::from_le_bytes(block[..16].try_into().unwrap());
+            self.process_block(lo, block[16] as u128);
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        let mut c = self.h1 >> 26;
+        self.h1 &= 0x03FF_FFFF;
+        self.h2 += c;
+        c = self.h2 >> 26;
+        self.h2 &= 0x03FF_FFFF;
+        self.h3 += c;
+        c = self.h3 >> 26;
+        self.h3 &= 0x03FF_FFFF;
+        self.h4 += c;
+        c = self.h4 >> 26;
+        self.h4 &= 0x03FF_FFFF;
+        self.h0 += c * 5;
+        c = self.h0 >> 26;
+        self.h0 &= 0x03FF_FFFF;
+        self.h1 += c;
+
+        let mut g0 = self.h0 + 5;
+        c = g0 >> 26;
+        g0 &= 0x03FF_FFFF;
+        let mut g1 = self.h1 + c;
+        c = g1 >> 26;
+        g1 &= 0x03FF_FFFF;
+        let mut g2 = self.h2 + c;
+        c = g2 >> 26;
+        g2 &= 0x03FF_FFFF;
+        let mut g3 = self.h3 + c;
+        c = g3 >> 26;
+        g3 &= 0x03FF_FFFF;
+        let g4 = self.h4 + c;
+
+        let use_g = g4 >> 26;
+        let mask_g = 0u128.wrapping_sub(use_g);
+        let mask_h = !mask_g;
+
+        let h0 = (self.h0 & mask_h) | (g0 & mask_g);
+        let h1 = (self.h1 & mask_h) | (g1 & mask_g);
+        let h2 = (self.h2 & mask_h) | (g2 & mask_g);
+        let h3 = (self.h3 & mask_h) | (g3 & mask_g);
+        let h4 = (self.h4 & mask_h) | ((g4 & 0x03FF_FFFF) & mask_g);
+
+        let acc = h0 | (h1 << 26) | (h2 << 52) | (h3 << 78) | (h4 << 104);
+        acc.wrapping_add(self.pad).to_le_bytes()
+    }
+}
+
+/// Computes the RFC 8439 §2.5 Poly1305 16-byte authentication tag over `msg` using `otk`.
+pub fn poly1305_mac(otk: &[u8; 32], msg: &[u8]) -> [u8; 16] {
+    let mut mac = Poly1305::new(otk);
+    mac.update_raw(msg);
+    mac.finalize()
 }
 
 fn poly1305_aead_tag(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let aad_pad = (16 - (aad.len() % 16)) % 16;
-    let ct_pad = (16 - (ciphertext.len() % 16)) % 16;
-    let mut mac_data = Vec::with_capacity(aad.len() + aad_pad + ciphertext.len() + ct_pad + 16);
-    mac_data.extend_from_slice(aad);
-    mac_data.resize(mac_data.len() + aad_pad, 0);
-    mac_data.extend_from_slice(ciphertext);
-    mac_data.resize(mac_data.len() + ct_pad, 0);
-    mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-    mac_data.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
-    poly1305_mac(otk, &mac_data)
+    let mut mac = Poly1305::new(otk);
+    mac.update_padded(aad);
+    mac.update_padded(ciphertext);
+    let mut lens = [0u8; 16];
+    lens[..8].copy_from_slice(&(aad.len() as u64).to_le_bytes());
+    lens[8..16].copy_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    mac.process_block(u128::from_le_bytes(lens), 1);
+    mac.finalize()
 }
 
 /// Encrypts `plaintext` with `AEAD_CHACHA20_POLY1305` (RFC 8439 §2.8), returning
@@ -746,8 +800,53 @@ unsafe fn ghash_mul_hw(x: u128, y: u128) -> u128 {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "aes")]
 unsafe fn ghash_update_hw(h: u128, y: &mut u128, data: &[u8]) {
+    use core::arch::aarch64::vmull_p64;
+
     let mut acc = *y;
-    let mut chunks = data.chunks_exact(16);
+    let mut pos = 0usize;
+
+    // 4-way pipelined GHASH with aggregated reduction: saturates Apple Silicon PMULL
+    // pipelines with 4 independent Karatsuba products per `gf128_reduce_clmul`.
+    if data.len() >= 64 {
+        let h1 = h;
+        let h2 = unsafe { ghash_mul_hw(h1, h1) };
+        let h3 = unsafe { ghash_mul_hw(h2, h1) };
+        let h4 = unsafe { ghash_mul_hw(h2, h2) };
+
+        let (h1_lo, h1_hi, h1_xor) = (h1 as u64, (h1 >> 64) as u64, (h1 as u64) ^ ((h1 >> 64) as u64));
+        let (h2_lo, h2_hi, h2_xor) = (h2 as u64, (h2 >> 64) as u64, (h2 as u64) ^ ((h2 >> 64) as u64));
+        let (h3_lo, h3_hi, h3_xor) = (h3 as u64, (h3 >> 64) as u64, (h3 as u64) ^ ((h3 >> 64) as u64));
+        let (h4_lo, h4_hi, h4_xor) = (h4 as u64, (h4 >> 64) as u64, (h4 as u64) ^ ((h4 >> 64) as u64));
+
+        while pos + 64 <= data.len() {
+            let x0 = acc ^ u128::from_be_bytes(data[pos..pos + 16].try_into().unwrap());
+            let x1 = u128::from_be_bytes(data[pos + 16..pos + 32].try_into().unwrap());
+            let x2 = u128::from_be_bytes(data[pos + 32..pos + 48].try_into().unwrap());
+            let x3 = u128::from_be_bytes(data[pos + 48..pos + 64].try_into().unwrap());
+            pos += 64;
+
+            let (x0_lo, x0_hi) = (x0 as u64, (x0 >> 64) as u64);
+            let (x1_lo, x1_hi) = (x1 as u64, (x1 >> 64) as u64);
+            let (x2_lo, x2_hi) = (x2 as u64, (x2 >> 64) as u64);
+            let (x3_lo, x3_hi) = (x3 as u64, (x3 >> 64) as u64);
+
+            let lo = vmull_p64(x0_lo, h4_lo)
+                ^ vmull_p64(x1_lo, h3_lo)
+                ^ vmull_p64(x2_lo, h2_lo)
+                ^ vmull_p64(x3_lo, h1_lo);
+            let hi = vmull_p64(x0_hi, h4_hi)
+                ^ vmull_p64(x1_hi, h3_hi)
+                ^ vmull_p64(x2_hi, h2_hi)
+                ^ vmull_p64(x3_hi, h1_hi);
+            let mid_raw = vmull_p64(x0_lo ^ x0_hi, h4_xor)
+                ^ vmull_p64(x1_lo ^ x1_hi, h3_xor)
+                ^ vmull_p64(x2_lo ^ x2_hi, h2_xor)
+                ^ vmull_p64(x3_lo ^ x3_hi, h1_xor);
+            acc = gf128_reduce_clmul(lo, mid_raw ^ lo ^ hi, hi);
+        }
+    }
+
+    let mut chunks = data[pos..].chunks_exact(16);
     for chunk in &mut chunks {
         let blk: [u8; 16] = chunk.try_into().unwrap();
         acc = unsafe { ghash_mul_hw(acc ^ u128::from_be_bytes(blk), h) };
@@ -788,8 +887,87 @@ unsafe fn ghash_mul_hw(x: u128, y: u128) -> u128 {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "pclmulqdq")]
 unsafe fn ghash_update_hw(h: u128, y: &mut u128, data: &[u8]) {
+    use core::arch::x86_64::{__m128i, _mm_clmulepi64_si128, _mm_set_epi64x, _mm_xor_si128};
+
     let mut acc = *y;
-    let mut chunks = data.chunks_exact(16);
+    let mut pos = 0usize;
+    if data.len() >= 64 {
+        let h1 = h;
+        let h2 = unsafe { ghash_mul_hw(h1, h1) };
+        let h3 = unsafe { ghash_mul_hw(h2, h1) };
+        let h4 = unsafe { ghash_mul_hw(h2, h2) };
+
+        let b1 = _mm_set_epi64x((h1 >> 64) as i64, h1 as i64);
+        let b2 = _mm_set_epi64x((h2 >> 64) as i64, h2 as i64);
+        let b3 = _mm_set_epi64x((h3 >> 64) as i64, h3 as i64);
+        let b4 = _mm_set_epi64x((h4 >> 64) as i64, h4 as i64);
+
+        while pos + 64 <= data.len() {
+            let x0 = acc ^ u128::from_be_bytes(data[pos..pos + 16].try_into().unwrap());
+            let x1 = u128::from_be_bytes(data[pos + 16..pos + 32].try_into().unwrap());
+            let x2 = u128::from_be_bytes(data[pos + 32..pos + 48].try_into().unwrap());
+            let x3 = u128::from_be_bytes(data[pos + 48..pos + 64].try_into().unwrap());
+            pos += 64;
+
+            let a0 = _mm_set_epi64x((x0 >> 64) as i64, x0 as i64);
+            let a1 = _mm_set_epi64x((x1 >> 64) as i64, x1 as i64);
+            let a2 = _mm_set_epi64x((x2 >> 64) as i64, x2 as i64);
+            let a3 = _mm_set_epi64x((x3 >> 64) as i64, x3 as i64);
+
+            let lo_v = _mm_xor_si128(
+                _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x00>(a0, b4),
+                    _mm_clmulepi64_si128::<0x00>(a1, b3),
+                ),
+                _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x00>(a2, b2),
+                    _mm_clmulepi64_si128::<0x00>(a3, b1),
+                ),
+            );
+            let hi_v = _mm_xor_si128(
+                _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x11>(a0, b4),
+                    _mm_clmulepi64_si128::<0x11>(a1, b3),
+                ),
+                _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0x11>(a2, b2),
+                    _mm_clmulepi64_si128::<0x11>(a3, b1),
+                ),
+            );
+            let mid_v = _mm_xor_si128(
+                _mm_xor_si128(
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x01>(a0, b4),
+                        _mm_clmulepi64_si128::<0x10>(a0, b4),
+                    ),
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x01>(a1, b3),
+                        _mm_clmulepi64_si128::<0x10>(a1, b3),
+                    ),
+                ),
+                _mm_xor_si128(
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x01>(a2, b2),
+                        _mm_clmulepi64_si128::<0x10>(a2, b2),
+                    ),
+                    _mm_xor_si128(
+                        _mm_clmulepi64_si128::<0x01>(a3, b1),
+                        _mm_clmulepi64_si128::<0x10>(a3, b1),
+                    ),
+                ),
+            );
+            let (lo, mid, hi): (u128, u128, u128) = unsafe {
+                (
+                    core::mem::transmute::<__m128i, u128>(lo_v),
+                    core::mem::transmute::<__m128i, u128>(mid_v),
+                    core::mem::transmute::<__m128i, u128>(hi_v),
+                )
+            };
+            acc = gf128_reduce_clmul(lo, mid, hi);
+        }
+    }
+
+    let mut chunks = data[pos..].chunks_exact(16);
     for chunk in &mut chunks {
         let blk: [u8; 16] = chunk.try_into().unwrap();
         acc = unsafe { ghash_mul_hw(acc ^ u128::from_be_bytes(blk), h) };

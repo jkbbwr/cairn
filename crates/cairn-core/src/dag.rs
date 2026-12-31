@@ -1,4 +1,4 @@
-//! Two-part DAG `park_wait` enforcement and off-path cycle watchdog (§8).
+//! Two-part DAG `park_wait` enforcement and off-path cycle watchdog.
 //!
 //! Blocking waits (`ring_enter(PARK_WAIT)`) are guarded by two complementary
 //! mechanisms:

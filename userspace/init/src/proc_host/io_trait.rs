@@ -11,7 +11,7 @@ use cairn_test::{CapId, SystemRing, errno};
 
 /// Explicit bitmask of capability grants enforced by `init` on a child `cairn.proc.v1` domain.
 ///
-/// Replaces ambient host authority: every `FS_*`, `STORE_*`, `NET_*`, `PROC_SPAWN`, and
+/// Gates child authority: every `FS_*`, `STORE_*`, `NET_*`, `PROC_SPAWN`, and
 /// `SYS_INSPECT` opcode (as well as direct `net-svc` ring attachment and `NET_OPEN_CHANNEL`)
 /// requires the corresponding bit here, returning `errno::ERR_PERM` when denied.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +60,16 @@ impl ProcCaps {
 
     /// Convenience default for `TrustTier::System` callers using `run_proc_program`.
     pub(crate) const ALL_SYSTEM: Self = Self(Self::ALL_USER.0 | Self::SYS_INSPECT.0);
+
+    #[inline]
+    pub(crate) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw(bits: u32) -> Self {
+        Self(bits & Self::ALL_SYSTEM.0)
+    }
 
     #[inline]
     pub(crate) const fn contains(self, required: Self) -> bool {
@@ -240,6 +250,17 @@ pub(crate) struct EscrowGrantReq {
     pub(crate) seq_token: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DomainFaultSnapshot {
+    pub(crate) pc: u64,
+    pub(crate) far: u64,
+    pub(crate) esr: u64,
+    pub(crate) sp: u64,
+    pub(crate) fp: u64,
+    pub(crate) lr: u64,
+    pub(crate) backtrace: Vec<u64>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProcRunResult {
     pub(crate) exit_code: i64,
@@ -249,6 +270,7 @@ pub(crate) struct ProcRunResult {
     pub(crate) domain_id: u32,
     pub(crate) fault_pc: u64,
     pub(crate) fault_far: u64,
+    pub(crate) fault_lr: u64,
     pub(crate) load_bias: u64,
 }
 
@@ -264,6 +286,16 @@ pub(crate) struct ProcStoreSnap {
     pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) object_count: u64,
+}
+
+pub(crate) struct ProcSakInboxEntry {
+    pub(crate) req_id: u64,
+    pub(crate) dom_id: u32,
+    pub(crate) prog_name: String,
+    pub(crate) cap_kind: u16,
+    pub(crate) scope: u8,
+    pub(crate) target: String,
+    pub(crate) reason: String,
 }
 
 pub(super) fn store_query_objects(
@@ -353,6 +385,10 @@ pub(crate) trait ProcIo {
     }
     /// Emit a visible `^C` interrupt notice directly to the active console (bypassing stdout capture).
     fn write_interrupt_notice(&mut self, _sys: &mut SystemRing, _next_ud: &mut u64) {}
+    /// Enters/leaves a nested `PROC_SPAWN` child scope so untrusted sub-processes (e.g. build
+    /// scripts or compilers invoked by `stone`) never inherit parent `stone`/system store privileges.
+    fn push_nested_child_scope(&mut self) {}
+    fn pop_nested_child_scope(&mut self) {}
     fn store_get(
         &mut self,
         sys: &mut SystemRing,
@@ -662,7 +698,7 @@ pub(crate) trait ProcIo {
         None
     }
 
-    /// Detach a previously attached direct `net-svc` client slot after child teardown.
+    /// Detach a direct `net-svc` client slot after child teardown.
     fn detach_direct_net_client(&mut self, _sys: &mut SystemRing, _slot: u32) {}
 
     /// Audit hook invoked whenever a child program is denied a `cairn.proc.v1` operation
@@ -676,6 +712,12 @@ pub(crate) trait ProcIo {
     ) {
     }
 
+    /// Optional human-readable program name used to tag the child domain's kernel debug
+    /// name (`OP_DOMAIN_SET_NAME`) before its primary VCore starts.
+    fn prog_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Post-mortem hook invoked when a running child program transitions to `FAULTED`,
     /// before its domain capability is revoked.
     #[allow(clippy::too_many_arguments)]
@@ -685,9 +727,9 @@ pub(crate) trait ProcIo {
         _next_ud: &mut u64,
         _dom_cap: CapId,
         _dom_id: u32,
-        _fault_pc: u64,
-        _fault_far: u64,
+        _fault: &DomainFaultSnapshot,
         _load_bias: u64,
+        _symbols: &cairn_svc::crash::CrashSymbols,
         _flight_tail: &[u8],
     ) {
     }
@@ -698,6 +740,61 @@ pub(crate) trait ProcIo {
         _sys: &mut SystemRing,
         _next_ud: &mut u64,
         _mode: u32,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn perm_request(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _cap_kind: u16,
+        _scope: u8,
+        _target: &str,
+        _reason: &str,
+        _binary_sha256: &[u8; 32],
+    ) -> Result<(u64, u8), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    fn perm_poll(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _req_id: u64,
+    ) -> Result<(u8, u8), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Privileged SAK admin hook (`TrustTier::System` + `SYS_INSPECT` only): lists pending
+    /// SAK Inbox capability requests.
+    fn sak_inbox_list(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Result<Vec<ProcSakInboxEntry>, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    /// Privileged SAK admin hook (`TrustTier::System` + `SYS_INSPECT` only): approves or denies
+    /// a pending SAK Inbox capability request.
+    fn sak_inbox_decide(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _req_id: u64,
+        _approve: bool,
+        _scope: u8,
+    ) -> Result<(), i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    /// Privileged system power-off hook (`TrustTier::System` + `SYS_INSPECT` only).
+    fn system_shutdown(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _exit_code: u32,
     ) -> Result<(), i64> {
         Err(errno::ERR_PERM)
     }

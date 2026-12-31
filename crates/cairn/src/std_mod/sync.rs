@@ -547,8 +547,11 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for RwLockWriteGuard<'_, T> {
 // ============================================================================
 
 /// A condition variable backed by `OP_FUTEX`, allowing VCores to sleep until notified.
+/// Tracks active waiters via Dekker `SeqCst` ordering so `notify_one`/`notify_all`
+/// execute zero kernel traps when no VCore is sleeping.
 pub struct Condvar {
     seq: AtomicU32,
+    waiters: AtomicU32,
 }
 
 impl Condvar {
@@ -557,29 +560,36 @@ impl Condvar {
     pub const fn new() -> Self {
         Self {
             seq: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
         }
     }
 
     /// Wakes up one blocked VCore waiting on this condition variable.
     #[inline]
     pub fn notify_one(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        futex_wake(&self.seq, 1);
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            futex_wake(&self.seq, 1);
+        }
     }
 
     /// Wakes up all blocked VCores waiting on this condition variable.
     #[inline]
     pub fn notify_all(&self) {
-        self.seq.fetch_add(1, Ordering::Release);
-        futex_wake(&self.seq, u32::MAX);
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            futex_wake(&self.seq, u32::MAX);
+        }
     }
 
     /// Atomically releases `guard`, parks until notified, and re-acquires the mutex.
     pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         let lock = guard.lock;
-        let seq = self.seq.load(Ordering::Acquire);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let seq = self.seq.load(Ordering::SeqCst);
         drop(guard);
         futex_wait(&self.seq, seq, 0);
+        self.waiters.fetch_sub(1, Ordering::Release);
         lock.lock()
     }
 
@@ -605,10 +615,15 @@ impl Condvar {
         guard: MutexGuard<'a, T>,
         timeout_ns: u64,
     ) -> (MutexGuard<'a, T>, bool) {
+        if timeout_ns == 0 {
+            return (guard, true);
+        }
         let lock = guard.lock;
-        let seq = self.seq.load(Ordering::Acquire);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let seq = self.seq.load(Ordering::SeqCst);
         drop(guard);
         futex_wait(&self.seq, seq, timeout_ns);
+        self.waiters.fetch_sub(1, Ordering::Release);
         let timed_out = self.seq.load(Ordering::Acquire) == seq;
         (lock.lock(), timed_out)
     }
@@ -964,5 +979,14 @@ mod tests {
             assert!(dc.set(DropCounter).is_ok());
         }
         assert_eq!(DROPS.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
+    fn condvar_wait_timeout_ns_zero_returns_timed_out_immediately() {
+        let m = Mutex::new(123u32);
+        let cv = Condvar::new();
+        let (guard, timed_out) = cv.wait_timeout_ns(m.lock(), 0);
+        assert!(timed_out, "timeout_ns == 0 must time out immediately");
+        assert_eq!(*guard, 123);
     }
 }

@@ -234,6 +234,12 @@ impl UserContext {
         self.tpidr_el0 = tls_base;
     }
 
+    /// Sets the user stack pointer (`SP_EL0`) for this VCore.
+    #[inline]
+    pub fn set_sp(&mut self, sp: u64) {
+        self.sp_el0 = sp;
+    }
+
     /// Sets secondary entry arguments (`x1`, `x2`) passed to a newly spawned VCore entry point.
     #[inline]
     pub fn set_extra_args(&mut self, arg1: u64, arg2: u64) {
@@ -258,6 +264,70 @@ impl UserContext {
     pub const fn lr(&self) -> u64 {
         self.x[30]
     }
+
+    /// Prints saved EL0 registers (`x0..x9`, `x19..x22`, `TPIDR_EL0`, `SPSR_EL1`) on fatal fault.
+    pub fn dump_fault_regs(&self) {
+        crate::kprintln!(
+            "[FAULT] TP={:#x} SPSR={:#x}",
+            self.tpidr_el0,
+            self.spsr_el1
+        );
+        crate::kprintln!(
+            "[FAULT] x0={:#x} x1={:#x} x2={:#x}",
+            self.x[0],
+            self.x[1],
+            self.x[2]
+        );
+        crate::kprintln!(
+            "[FAULT] x3={:#x} x4={:#x} x5={:#x}",
+            self.x[3],
+            self.x[4],
+            self.x[5]
+        );
+        crate::kprintln!(
+            "[FAULT] x6={:#x} x7={:#x} x8={:#x}",
+            self.x[6],
+            self.x[7],
+            self.x[8]
+        );
+        crate::kprintln!(
+            "[FAULT] x19={:#x} x20={:#x} x21={:#x}",
+            self.x[19],
+            self.x[20],
+            self.x[21]
+        );
+    }
+}
+
+/// Decodes AArch64 `ESR_EL1` DFSC/IFSC bits into a concise page-fault reason string.
+pub fn decode_page_fault_reason(esr: u64, is_write: bool, is_exec: bool) -> (&'static str, &'static str) {
+    let access = if is_exec {
+        "insn fetch"
+    } else if is_write {
+        "data write"
+    } else {
+        "data read"
+    };
+    let fsc = esr & 0x3F;
+    let detail = match fsc {
+        0x00 => "L0 addr-size",
+        0x01 => "L1 addr-size",
+        0x02 => "L2 addr-size",
+        0x03 => "L3 addr-size",
+        0x04 => "L0 translation (unmapped)",
+        0x05 => "L1 translation (unmapped)",
+        0x06 => "L2 translation (unmapped)",
+        0x07 => "L3 translation (unmapped)",
+        0x09 => "L1 access-flag",
+        0x0A => "L2 access-flag",
+        0x0B => "L3 access-flag",
+        0x0D => "L1 permission",
+        0x0E => "L2 permission",
+        0x0F => "L3 permission",
+        0x21 => "alignment",
+        _ => "sync abort",
+    };
+    (access, detail)
 }
 
 global_asm!(
@@ -778,12 +848,20 @@ pub fn decode_sync_exit(ctx: &UserContext, esr: u64, far: u64) -> UserExit {
 pub unsafe fn run_user(ctx: &mut UserContext, fpu_in_hw: &mut bool) -> UserExit {
     *fpu_in_hw = false;
     // Preserve sticky SAVED flags across fast-path re-entries until `commit_from_run` clears them.
+    // If this VCore already touched NEON during this timeslice (FPU_FLAG_SAVED set, not SVE),
+    // pre-enable EL0 FP/SIMD on entry to eliminate the redundant EC=0x07 trap on every page fault
+    // or `ring_enter` while still keeping non-FP domains completely lazy.
     ctx.fpu_flags &= FPU_FLAG_SAVED | FPU_FLAG_SVE_SAVED;
+    let pre_hot_fp =
+        (ctx.fpu_flags & FPU_FLAG_SAVED) != 0 && (ctx.fpu_flags & FPU_FLAG_SVE_SAVED) == 0;
+    if pre_hot_fp {
+        ctx.fpu_flags |= FPU_FLAG_ACTIVE;
+    }
     ctx.sve_z_ptr = 0;
     ctx.sve_p_ptr = 0;
     ctx.sve_ffr_ptr = 0;
     let sve_vl = super::sve_vl_bytes();
-    let mut enabled_fp_this_run = false;
+    let mut enabled_fp_this_run = pre_hot_fp;
     let mut enabled_sve_this_run = false;
 
     loop {

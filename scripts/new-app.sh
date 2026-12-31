@@ -273,34 +273,27 @@ EOF
 case "$LANG" in
     c)
         cat > "$APP_DIR/main.c" <<EOF
-#include "cairn_app.h"
+#include <cairn_app.h>
 
-int cairn_main(int argc, const char **argv) {
+int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
-    const char msg[] = "Hello from $NAME (C11)!\n";
-    (void)cairn_write((const uint8_t *)msg, sizeof(msg) - 1U);
-    (void)cairn_flush();
+    cairn_printf("Hello from $NAME (C11)! domain=%u\n", cairn_domain_id());
     return 0;
 }
-
-CAIRN_MAIN()
 EOF
         write_cc_build_sh c main.c
         ;;
     cpp)
         cat > "$APP_DIR/main.cpp" <<EOF
-#include "cairn.hpp"
+#include <cairn.hpp>
 
-int cairn_main(int argc, const char **argv) {
+int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     (void)cairn::io::write("Hello from $NAME (C++20)!\n");
-    (void)cairn::io::flush();
     return 0;
 }
-
-CAIRN_MAIN()
 EOF
         write_cc_build_sh cpp main.cpp
         ;;
@@ -314,7 +307,6 @@ comptime {
 
 pub fn main() !void {
     try cairn.io.print("Hello from $NAME (Zig)! domain={d}\n", .{cairn.domainId()});
-    try cairn.io.flush();
 }
 EOF
         cat > "$APP_DIR/build.sh" <<EOF

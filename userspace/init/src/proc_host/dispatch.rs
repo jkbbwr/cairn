@@ -6,9 +6,9 @@ use alloc::vec::Vec;
 use cairn_rt::InflightSlotSet;
 use cairn_svc::proc::{
     decode_proc_spawn_arg, decode_proc_spawn_env_count, decode_proc_spawn_env_pair,
-    decode_proc_spawn_header,
+    decode_proc_spawn_header, encode_sak_inbox_entry,
 };
-use cairn_svc::{LAUNCH_MAX_ARGS, WireReader, proc_op};
+use cairn_svc::{LAUNCH_MAX_ARGS, WireReader, WireWriter, proc_op};
 use cairn_test::{CapId, Cqe, SlabView, Sqe, SystemRing, errno};
 
 use super::dispatch_net::dispatch_net_sqe;
@@ -508,6 +508,148 @@ pub(crate) fn dispatch_proc_sqe<IO: ProcIo>(
                 Err(e) => e,
             };
             Cqe::simple(sqe.user_data, res, 0)
+        }
+
+        proc_op::PERM_REQUEST => {
+            if sqe.slab_slot != expected_slab_slot
+                || sqe.slab_gen != expected_slab_gen
+                || sqe.len == 0
+                || slab
+                    .validate_range(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                    .is_none()
+            {
+                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+            } else if !inflight.acquire(sqe.slot_idx) {
+                Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+            } else {
+                let parsed = slab
+                    .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
+                    .and_then(cairn_svc::perm::decode_perm_req)
+                    .map(|d| (String::from(d.target), String::from(d.reason), d.binary_sha256));
+                let _ = inflight.release(sqe.slot_idx);
+                match parsed {
+                    Some((target, reason, sha256)) => {
+                        let cap_kind = sqe.args[0] as u16;
+                        let scope = sqe.args[1] as u8;
+                        match io.perm_request(sys, next_ud, cap_kind, scope, &target, &reason, &sha256) {
+                            Ok((req_id, state)) => Cqe {
+                                user_data: sqe.user_data,
+                                result: req_id as i64,
+                                flags: 0,
+                                aux32: state as u32,
+                                aux64: 0,
+                            },
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    }
+                    None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
+                }
+            }
+        }
+
+        proc_op::PERM_POLL => {
+            let req_id = sqe.args[0];
+            match io.perm_poll(sys, next_ud, req_id) {
+                Ok((state, scope)) => Cqe {
+                    user_data: sqe.user_data,
+                    result: state as i64,
+                    flags: 0,
+                    aux32: scope as u32,
+                    aux64: 0,
+                },
+                Err(e) => Cqe::simple(sqe.user_data, e, 0),
+            }
+        }
+
+        proc_op::SAK_INBOX_LIST => {
+            let dst_slot = sqe.args[0] as u32;
+            let dst_max = (sqe.args[1] as usize).min(slab.slot_size() as usize);
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else if sqe.slab_slot != expected_slab_slot
+                || sqe.slab_gen != expected_slab_gen
+                || dst_max < 2
+                || slab.validate_range(dst_slot, 0, dst_max as u32).is_none()
+            {
+                Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+            } else if !inflight.acquire(dst_slot) {
+                Cqe::simple(sqe.user_data, errno::ERR_DUP_SLOT, 0)
+            } else {
+                let reply = match io.sak_inbox_list(sys, next_ud) {
+                    Ok(entries) => {
+                        let mut buf = alloc::vec![0u8; dst_max];
+                        let mut w = WireWriter::new(&mut buf);
+                        let _ = w.write_u16(0);
+                        let mut written = 0u16;
+                        for entry in &entries {
+                            if !encode_sak_inbox_entry(
+                                &mut w,
+                                entry.req_id,
+                                entry.dom_id,
+                                &entry.prog_name,
+                                entry.cap_kind,
+                                entry.scope,
+                                &entry.target,
+                                &entry.reason,
+                            ) {
+                                break;
+                            }
+                            written = written.saturating_add(1);
+                        }
+                        let total_len = w.finish();
+                        buf[0..2].copy_from_slice(&written.to_le_bytes());
+                        if slab.write_from(dst_slot, 0, &buf[..total_len]) {
+                            Cqe::slab(
+                                sqe.user_data,
+                                total_len as i64,
+                                0,
+                                expected_slab_slot,
+                                expected_slab_gen,
+                                dst_slot,
+                                0,
+                            )
+                        } else {
+                            Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0)
+                        }
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                };
+                let _ = inflight.release(dst_slot);
+                reply
+            }
+        }
+
+        proc_op::SAK_INBOX_DECIDE => {
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                let req_id = sqe.args[0];
+                let approve = sqe.args[1] != 0;
+                let scope = sqe.args[2] as u8;
+                match io.sak_inbox_decide(sys, next_ud, req_id, approve, scope) {
+                    Ok(()) => Cqe::simple(sqe.user_data, errno::OK, 0),
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                }
+            }
+        }
+
+        proc_op::SHUTDOWN => {
+            if !caps.contains(ProcCaps::SYS_INSPECT) {
+                io.on_cap_denied(sys, next_ud, sqe.opcode, ProcCaps::SYS_INSPECT);
+                Cqe::simple(sqe.user_data, errno::ERR_PERM, 0)
+            } else {
+                let code = sqe.args[0] as u32;
+                match io.system_shutdown(sys, next_ud, code) {
+                    Ok(()) => {
+                        *exit_code = 0;
+                        exited = true;
+                        Cqe::simple(sqe.user_data, errno::OK, 0)
+                    }
+                    Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                }
+            }
         }
 
         proc_op::EXIT => {

@@ -49,10 +49,17 @@ pub const fn pack_bgrx(r: u8, g: u8, b: u8) -> u32 {
     0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-/// Fast integer Porter-Duff "over" blend of `rgb` (`0x00RRGGBB`) with opacity `alpha`
-/// over destination `dst` (`B8G8R8X8`), preserving BGRX alpha byte `0xFF`.
+/// Bit-exact division-free `(x + 127) / 255` for all `x ∈ 0..=65025` (max `255 * 255`).
+#[inline]
+const fn div255_round(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Fast division-free integer Porter-Duff "over" blend of `rgb` (`0x00RRGGBB`) with opacity
+/// `alpha` over destination `dst` (`B8G8R8X8`), preserving BGRX alpha byte `0xFF`.
 ///
-/// Formula per channel: `(src * alpha + dst * (255 - alpha) + 127) / 255`.
+/// Exact match to `(src * alpha + dst * (255 - alpha) + 127) / 255` with zero integer division.
 #[inline]
 pub const fn blend_bgrx(dst: u32, rgb: u32, alpha: u8) -> u32 {
     if alpha == 0 {
@@ -63,15 +70,17 @@ pub const fn blend_bgrx(dst: u32, rgb: u32, alpha: u8) -> u32 {
     }
     let a = alpha as u32;
     let inv_a = 255 - a;
-    let sr = (rgb >> 16) & 0xFF;
-    let sg = (rgb >> 8) & 0xFF;
-    let sb = rgb & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-    let r = (sr * a + dr * inv_a + 127) / 255;
-    let g = (sg * a + dg * inv_a + 127) / 255;
-    let b = (sb * a + db * inv_a + 127) / 255;
+    let sr = ((rgb >> 16) & 0xFF) * a;
+    let sg = ((rgb >> 8) & 0xFF) * a;
+    let sb = (rgb & 0xFF) * a;
+    blend_bgrx_premul(dst, sr, sg, sb, inv_a)
+}
+
+#[inline]
+const fn blend_bgrx_premul(dst: u32, sr_a: u32, sg_a: u32, sb_a: u32, inv_a: u32) -> u32 {
+    let r = div255_round(sr_a + ((dst >> 16) & 0xFF) * inv_a);
+    let g = div255_round(sg_a + ((dst >> 8) & 0xFF) * inv_a);
+    let b = div255_round(sb_a + (dst & 0xFF) * inv_a);
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
@@ -157,6 +166,15 @@ impl DirtyRect {
             width: x1.saturating_sub(x0),
             height: y1.saturating_sub(y0),
         }
+    }
+
+    /// Returns `true` iff `self` completely encloses `other`.
+    #[inline]
+    const fn contains_rect(self, other: Self) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.x.saturating_add(other.width) <= self.x.saturating_add(self.width)
+            && other.y.saturating_add(other.height) <= self.y.saturating_add(self.height)
     }
 
     /// Returns `true` if `self` and `other` overlap or share a flush edge (same span).
@@ -247,6 +265,15 @@ impl DirtyTracker {
 
     /// Records a clipped non-empty damage rectangle, coalescing overlapping/adjacent rects.
     pub fn record(&mut self, mut rect: DirtyRect) {
+        // Fast containment early-exit: avoids O(N) coalescing when a larger region (e.g. clear())
+        // already covers subsequent sub-draws like individual glyphs or banner dots.
+        for i in 0..self.count {
+            if let Some(existing) = self.rects[i]
+                && existing.contains_rect(rect)
+            {
+                return;
+            }
+        }
         self.union = Some(match self.union {
             Some(prev) => prev.union(rect),
             None => rect,
@@ -549,7 +576,7 @@ impl<'a> Canvas<'a> {
         self.dirty.take_union()
     }
 
-    /// Backward-compatible alias for [`Self::take_dirty_rect`], returning the union bounding
+    /// Alias for [`Self::take_dirty_rect`], returning the union bounding
     /// rectangle and clearing all damage state.
     #[inline]
     pub fn take_dirty(&mut self) -> Option<DirtyRect> {
@@ -665,10 +692,15 @@ impl<'a> Canvas<'a> {
         let stride = self.stride as usize;
         let x0 = cx as usize;
         let x1 = x0 + (cw as usize);
+        let a = alpha as u32;
+        let inv_a = 255 - a;
+        let sr_a = ((rgb >> 16) & 0xFF) * a;
+        let sg_a = ((rgb >> 8) & 0xFF) * a;
+        let sb_a = (rgb & 0xFF) * a;
         for row in cy..(cy + ch) {
             let row_start = (row as usize) * stride;
             for dst in &mut self.pixels[row_start + x0..row_start + x1] {
-                *dst = blend_bgrx(*dst, rgb, alpha);
+                *dst = blend_bgrx_premul(*dst, sr_a, sg_a, sb_a, inv_a);
             }
         }
         self.record_clipped_dirty(cx, cy, cw, ch);
@@ -707,6 +739,11 @@ impl<'a> Canvas<'a> {
 
         let stride = self.stride as usize;
         let opaque_px = rgb_to_bgrx(rgb);
+        let a = alpha as u32;
+        let inv_a = 255 - a;
+        let sr_a = ((rgb >> 16) & 0xFF) * a;
+        let sg_a = ((rgb >> 8) & 0xFF) * a;
+        let sb_a = (rgb & 0xFF) * a;
         for dy in 0..ch {
             let inset = rounded_row_inset(dy, h, r);
             let span_x0 = x.saturating_add(inset);
@@ -721,7 +758,7 @@ impl<'a> Canvas<'a> {
                 self.pixels[row_start + rx0..row_start + rx1].fill(opaque_px);
             } else {
                 for dst in &mut self.pixels[row_start + rx0..row_start + rx1] {
-                    *dst = blend_bgrx(*dst, rgb, alpha);
+                    *dst = blend_bgrx_premul(*dst, sr_a, sg_a, sb_a, inv_a);
                 }
             }
         }
@@ -776,7 +813,7 @@ impl<'a> Canvas<'a> {
         self.record_clipped_dirty(cx, cy, cw, ch_h);
     }
 
-    /// Draws a UTF-8 string starting at `(x, y)` using the legacy 8×8 bitmap font.
+    /// Draws a UTF-8 string starting at `(x, y)` using the 8×8 bitmap font.
     ///
     /// Supports `\n` line breaks (advancing `y` by 10 pixels and resetting `x`) and clips
     /// cleanly at canvas boundaries.
@@ -805,7 +842,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws a crisp 8×16 Unicode character at `(x, y)` with foreground `fg` and optional
+    /// Draws an 8×16 Unicode character at `(x, y)` with foreground `fg` and optional
     /// opaque background `bg` (`None` renders transparently over existing pixels).
     pub fn draw_char_8x16(&mut self, x: u32, y: u32, ch: char, fg: u32, bg: Option<u32>) {
         let Some((cx, cy, cw, ch_h)) =
@@ -852,7 +889,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws a UTF-8 string starting at `(x, y)` using the crisp 8×16 Unicode font.
+    /// Draws a UTF-8 string starting at `(x, y)` using the 8×16 Unicode font.
     ///
     /// Supports `\n` line breaks (advancing `y` by 16 pixels so box-drawing rows connect
     /// seamlessly) and `\r` carriage returns. Returns the maximum horizontal pixel width
@@ -895,7 +932,7 @@ impl<'a> Canvas<'a> {
         max_w
     }
 
-    /// Draws a UTF-8 string starting at `(x, y)` using the crisp 8×16 Unicode font,
+    /// Draws a UTF-8 string starting at `(x, y)` using the 8×16 Unicode font,
     /// clipping cleanly to `max_px` horizontal pixels.
     pub fn draw_str_8x16_clipped(
         &mut self,
@@ -907,21 +944,56 @@ impl<'a> Canvas<'a> {
         bg: Option<u32>,
     ) -> u32 {
         let max_chars = (max_px / (GLYPH_8X16_W as u32)) as usize;
-        if max_chars == 0 {
+        if max_chars == 0 || x >= self.width || y >= self.height {
             return 0;
         }
+        let fg_px = rgb_to_bgrx(fg);
+        let bg_px = bg.map(rgb_to_bgrx);
+        let stride = self.stride as usize;
+        let ch_h = (GLYPH_8X16_H as u32).min(self.height - y) as usize;
         let mut cx = x;
         for ch in text.chars().take(max_chars) {
-            if cx >= self.width || y >= self.height {
+            if cx >= self.width {
                 break;
             }
-            self.draw_char_8x16(cx, y, ch, fg, bg);
+            let cw = (GLYPH_8X16_W as u32).min(self.width - cx) as usize;
+            let bitmap = glyph_8x16(ch);
+            match bg_px {
+                Some(bg_word) => {
+                    for row in 0..ch_h {
+                        let bits = bitmap[row];
+                        let dst_row = ((y as usize) + row) * stride + (cx as usize);
+                        for col in 0..cw {
+                            let is_fg = ((bits >> (7 - col)) & 1) != 0;
+                            self.pixels[dst_row + col] = if is_fg { fg_px } else { bg_word };
+                        }
+                    }
+                }
+                None => {
+                    for row in 0..ch_h {
+                        let bits = bitmap[row];
+                        if bits == 0 {
+                            continue;
+                        }
+                        let dst_row = ((y as usize) + row) * stride + (cx as usize);
+                        for col in 0..cw {
+                            if ((bits >> (7 - col)) & 1) != 0 {
+                                self.pixels[dst_row + col] = fg_px;
+                            }
+                        }
+                    }
+                }
+            }
             cx = cx.saturating_add(GLYPH_8X16_W as u32);
+        }
+        let total_w = cx.saturating_sub(x).min(self.width - x);
+        if total_w > 0 && ch_h > 0 {
+            self.record_clipped_dirty(x, y, total_w, ch_h as u32);
         }
         cx.saturating_sub(x)
     }
 
-    /// Draws a bold crisp 8×16 UTF-8 string (1px faux-bold emboldening for crisp UI headers).
+    /// Draws a bold 8×16 UTF-8 string (1px faux-bold emboldening).
     pub fn draw_str_8x16_bold(
         &mut self,
         x: u32,
@@ -945,7 +1017,7 @@ impl<'a> Canvas<'a> {
         w
     }
 
-    /// Draws a UTF-8 string using the crisp 8×16 bitmap font scaled uniformly by integer
+    /// Draws a UTF-8 string using the 8×16 bitmap font scaled uniformly by integer
     /// `scale` (`scale >= 1`, transparent background). Returns total horizontal pixel width
     /// advanced.
     pub fn draw_scaled_str_8x16(
@@ -989,7 +1061,7 @@ impl<'a> Canvas<'a> {
         cx.saturating_sub(x)
     }
 
-    /// Draws a rounded pill badge filling `rect` with background `bg` and centered crisp
+    /// Draws a rounded pill badge filling `rect` with background `bg` and centered
     /// 8×16 `text` in `fg` (faux-bold when `bold == true`).
     pub fn draw_pill(&mut self, rect: Rect, bg: u32, fg: u32, text: &str, bold: bool) {
         if rect.w == 0 || rect.h == 0 {
@@ -1026,7 +1098,7 @@ impl<'a> Canvas<'a> {
         self.draw_rect_outline(rect.x, rect.y, rect.w, rect.h, border);
     }
 
-    /// Draws the crisp 12×18 diagonal arrow mouse cursor sprite with its tip hotspot at
+    /// Draws the 12×18 diagonal arrow mouse cursor sprite with its tip hotspot at
     /// `(x, y)` (white fill with 1-pixel dark outline), clipped cleanly to canvas bounds.
     pub fn draw_cursor_sprite(&mut self, x: u32, y: u32) {
         let Some((cx, cy, cw, ch)) = self.clip_rect(x, y, CURSOR_SPRITE_W, CURSOR_SPRITE_H) else {
@@ -1050,7 +1122,7 @@ impl<'a> Canvas<'a> {
         self.record_clipped_dirty(cx, cy, cw, ch);
     }
 
-    /// Draws a clean Cairn OS desktop welcome backdrop onto the framebuffer using crisp 8×16 typography.
+    /// Draws a Cairn OS desktop welcome backdrop onto the framebuffer using 8×16 typography.
     pub fn draw_cairn_banner(&mut self, backend_label: &str) {
         const BG_DARK: u32 = 0x0B1120;
         const BG_GRID: u32 = 0x111A2E;

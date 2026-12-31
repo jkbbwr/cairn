@@ -45,12 +45,36 @@ impl<B: BlockDevice> Ext4Volume<B> {
         }
     }
 
-    fn map_extent_block(&mut self, root_buf: &[u8], lblk: u32) -> Result<BlockMapping, i64> {
-        let mut hdr = ExtentHeader::from_bytes(root_buf)?;
-        let mut node_buf = root_buf.to_vec();
-        let block_size = self.block_size();
+    /// Maps logical block `lblk` and returns `(mapping, contiguous_run_blocks)` (`>= 1`)
+    /// so sequential readers can issue multi-block DMA transfers without per-block tree walks.
+    pub(super) fn map_logical_block_run(
+        &mut self,
+        inode: &Inode,
+        lblk: u32,
+    ) -> Result<(BlockMapping, u32), i64> {
+        if inode.has_extents() {
+            self.map_extent_block_run(&inode.block, lblk)
+        } else {
+            Ok((self.map_logical_block_state(inode, lblk)?, 1))
+        }
+    }
 
-        // Walk down internal index levels (`eh_depth > 0`).
+    fn map_extent_block(&mut self, root_buf: &[u8], lblk: u32) -> Result<BlockMapping, i64> {
+        self.map_extent_block_run(root_buf, lblk).map(|(m, _)| m)
+    }
+
+    fn map_extent_block_run(
+        &mut self,
+        root_buf: &[u8],
+        lblk: u32,
+    ) -> Result<(BlockMapping, u32), i64> {
+        let mut hdr = ExtentHeader::from_bytes(root_buf)?;
+        let block_size = self.block_size();
+        // Zero heap allocation when `eh_depth == 0` (inline root in inode.block, >99% of files).
+        let mut owned_buf: Vec<u8> = Vec::new();
+        let mut use_owned = false;
+
+        // Walk down internal index levels (`eh_depth > 0`) using binary search.
         let mut guard = 8u8;
         while hdr.depth > 0 {
             if guard == 0 {
@@ -60,58 +84,144 @@ impl<B: BlockDevice> Ext4Volume<B> {
 
             let entries = hdr.entries as usize;
             if entries == 0 {
-                return Ok(BlockMapping::Hole);
+                return Ok((BlockMapping::Hole, 1));
+            }
+            let cur_buf: &[u8] = if use_owned { &owned_buf } else { root_buf };
+            if EXT4_EXT_ENTRY_SIZE + entries * EXT4_EXT_ENTRY_SIZE > cur_buf.len() {
+                return Err(errno::ERR_INVAL);
             }
 
-            let mut chosen: Option<ExtentIdx> = None;
-            for i in 0..entries {
-                let off = EXT4_EXT_ENTRY_SIZE + i * EXT4_EXT_ENTRY_SIZE;
-                if off + EXT4_EXT_ENTRY_SIZE > node_buf.len() {
-                    return Err(errno::ERR_INVAL);
-                }
-                let idx = ExtentIdx::from_bytes(&node_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
+            // Binary search for the rightmost index with `ei_block <= lblk`.
+            let mut lo = 0usize;
+            let mut hi = entries;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let off = EXT4_EXT_ENTRY_SIZE + mid * EXT4_EXT_ENTRY_SIZE;
+                let idx = ExtentIdx::from_bytes(&cur_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
                 if idx.ei_block <= lblk {
-                    chosen = Some(idx);
+                    lo = mid + 1;
                 } else {
-                    break;
+                    hi = mid;
                 }
             }
-
-            let Some(idx) = chosen else {
-                return Ok(BlockMapping::Hole);
-            };
+            if lo == 0 {
+                return Ok((BlockMapping::Hole, 1));
+            }
+            let chosen_off = EXT4_EXT_ENTRY_SIZE + (lo - 1) * EXT4_EXT_ENTRY_SIZE;
+            let idx = ExtentIdx::from_bytes(&cur_buf[chosen_off..chosen_off + EXT4_EXT_ENTRY_SIZE]);
             let child_phys = idx.leaf_phys();
-            node_buf.resize(block_size, 0);
-            self.read_block(child_phys, &mut node_buf)?;
-            let next_hdr = ExtentHeader::from_bytes(&node_buf)?;
+            if owned_buf.len() != block_size {
+                owned_buf.resize(block_size, 0);
+            }
+            self.read_block(child_phys, &mut owned_buf)?;
+            use_owned = true;
+            let next_hdr = ExtentHeader::from_bytes(&owned_buf)?;
             if next_hdr.depth >= hdr.depth {
                 return Err(errno::ERR_INVAL);
             }
             hdr = next_hdr;
         }
 
-        // Leaf level (`eh_depth == 0`).
+        // Leaf level (`eh_depth == 0`): binary search for rightmost leaf with `ee_block <= lblk`.
+        let cur_buf: &[u8] = if use_owned { &owned_buf } else { root_buf };
         let entries = hdr.entries as usize;
-        for i in 0..entries {
-            let off = EXT4_EXT_ENTRY_SIZE + i * EXT4_EXT_ENTRY_SIZE;
-            if off + EXT4_EXT_ENTRY_SIZE > node_buf.len() {
-                return Err(errno::ERR_INVAL);
-            }
-            let leaf = ExtentLeaf::from_bytes(&node_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
-            let len = leaf.block_len();
-            if lblk >= leaf.ee_block && lblk < leaf.ee_block.saturating_add(len) {
-                let pblk = leaf.start_phys() + (lblk - leaf.ee_block) as u64;
-                if leaf.is_unwritten() {
-                    return Ok(BlockMapping::Unwritten(pblk));
-                }
-                return Ok(BlockMapping::Mapped(pblk));
+        if entries == 0 {
+            return Ok((BlockMapping::Hole, 1));
+        }
+        if EXT4_EXT_ENTRY_SIZE + entries * EXT4_EXT_ENTRY_SIZE > cur_buf.len() {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut lo = 0usize;
+        let mut hi = entries;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = EXT4_EXT_ENTRY_SIZE + mid * EXT4_EXT_ENTRY_SIZE;
+            let leaf = ExtentLeaf::from_bytes(&cur_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
+            if leaf.ee_block <= lblk {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
-
-        Ok(BlockMapping::Hole)
+        if lo > 0 {
+            let off = EXT4_EXT_ENTRY_SIZE + (lo - 1) * EXT4_EXT_ENTRY_SIZE;
+            let leaf = ExtentLeaf::from_bytes(&cur_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
+            let len = leaf.block_len();
+            let end_lblk = leaf.ee_block.saturating_add(len);
+            if lblk >= leaf.ee_block && lblk < end_lblk {
+                let delta = lblk - leaf.ee_block;
+                let pblk = leaf.start_phys() + delta as u64;
+                let run = (end_lblk - lblk).max(1);
+                if leaf.is_unwritten() {
+                    return Ok((BlockMapping::Unwritten(pblk), run));
+                }
+                return Ok((BlockMapping::Mapped(pblk), run));
+            }
+        }
+        let hole_run = if lo < entries {
+            let off = EXT4_EXT_ENTRY_SIZE + lo * EXT4_EXT_ENTRY_SIZE;
+            let next_leaf = ExtentLeaf::from_bytes(&cur_buf[off..off + EXT4_EXT_ENTRY_SIZE]);
+            next_leaf.ee_block.saturating_sub(lblk).max(1)
+        } else {
+            1
+        };
+        Ok((BlockMapping::Hole, hole_run))
     }
 
     /// Classic ext2/ext3 direct + single/double indirect block lookup (read fallback).
+    /// Frees all direct and single/double/triple indirect blocks owned by a classic
+    /// non-extent (`!has_extents()`) ext2/ext3 inode, preventing permanent block leaks
+    /// on truncate, unlink, or rename overwrite.
+    pub(super) fn free_classic_blocks(&mut self, inode: &mut Inode) -> Result<(), i64> {
+        let block_size = self.block_size();
+        let ptrs_per_block = block_size / 4;
+
+        fn free_indirect_tree<B: BlockDevice>(
+            vol: &mut Ext4Volume<B>,
+            pblk: u32,
+            depth: u8,
+            block_size: usize,
+            ptrs_per_block: usize,
+        ) -> Result<(), i64> {
+            if pblk == 0 {
+                return Ok(());
+            }
+            if depth > 0 {
+                let mut buf = vec![0u8; block_size];
+                vol.read_block(pblk as u64, &mut buf)?;
+                for i in 0..ptrs_per_block {
+                    let child = read_le32(&buf, i * 4);
+                    if child != 0 {
+                        free_indirect_tree(vol, child, depth - 1, block_size, ptrs_per_block)?;
+                    }
+                }
+            }
+            vol.free_block(pblk as u64)
+        }
+
+        for i in 0..12 {
+            let p = inode.direct_ptr(i);
+            if p != 0 {
+                self.free_block(p as u64)?;
+            }
+        }
+        let ind = inode.direct_ptr(12);
+        if ind != 0 {
+            free_indirect_tree(self, ind, 1, block_size, ptrs_per_block)?;
+        }
+        let dind = inode.direct_ptr(13);
+        if dind != 0 {
+            free_indirect_tree(self, dind, 2, block_size, ptrs_per_block)?;
+        }
+        let tind = inode.direct_ptr(14);
+        if tind != 0 {
+            free_indirect_tree(self, tind, 3, block_size, ptrs_per_block)?;
+        }
+        inode.block.fill(0);
+        inode.blocks_lo = 0;
+        Ok(())
+    }
+
     fn map_classic_block(&mut self, inode: &Inode, lblk: u32) -> Result<Option<u64>, i64> {
         let ptrs_per_block = (self.block_size() / 4) as u32;
         if lblk < 12 {
@@ -182,7 +292,7 @@ impl<B: BlockDevice> Ext4Volume<B> {
                 return Ok(());
             }
 
-            // Exceeded 4 inline extents -> promote to depth-1 extent tree!
+            // Exceeded 4 inline extents -> promote to depth-1 extent tree.
             let new_blocks_lo = inode
                 .blocks_lo
                 .checked_add(sectors_per_block)

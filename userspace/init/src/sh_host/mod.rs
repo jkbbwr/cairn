@@ -5,10 +5,12 @@ mod inspect_ops;
 mod net_ops;
 mod rpc_server;
 mod sak;
+pub(crate) mod sak_inbox;
 mod service_ops;
 mod shell_impl;
 pub(crate) mod storage_ops;
 
+pub(crate) use sak_inbox::SakInbox;
 pub(crate) use service_ops::{current_crash_arch, encode_flight_tail};
 
 use alloc::borrow::Cow;
@@ -21,7 +23,7 @@ use cairn_fs::{DirRights, FatVolume, VirtioBlkDriver, VirtioRngDriver};
 use cairn_net::{NetStack, VirtioNetDriver};
 use cairn_rt::{InflightSlotSet, RingConsumer};
 use cairn_sh::ShellHost;
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, TarArchive, spawn_elf_from_bytes_with_hook};
 use cairn_store::CairnStore;
 use cairn_svc::audio::AudioServiceClient;
 use cairn_svc::crash::{CrashServiceClient, crash_fault};
@@ -49,10 +51,10 @@ use cairn_test::{
 };
 
 use crate::proc_host::{
-    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_PC, MAX_PROC_SQE_BATCH,
-    ProcCaps, ProcIo, ProcRunResult, ShellProcIo, compute_load_bias, dispatch_proc_sqe,
-    effective_child_quota, format_crash_summary, inspect_domain_field, push_proc_cqe,
-    run_proc_program_with_props,
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_FAULT_FAR, INSPECT_QUERY_FAULT_LR,
+    INSPECT_QUERY_FAULT_PC, MAX_PROC_SQE_BATCH, ProcCaps, ProcIo, ProcRunResult, ShellProcIo,
+    compute_load_bias, dispatch_proc_sqe, effective_child_quota, format_crash_summary,
+    inspect_domain_field, push_proc_cqe, run_proc_program_with_props, set_domain_debug_name,
 };
 use crate::supervisor::{
     DEFAULT_MAX_SUPERVISED_RESTARTS, RestartPolicy, TrackedDomain, create_consumer_ring,
@@ -75,6 +77,7 @@ pub(crate) struct ProgramPolicy {
     pub(crate) tier: TrustTier,
     pub(crate) caps: ProcCaps,
     pub(crate) direct_pty: bool,
+    pub(crate) audio_rights: u32,
 }
 
 /// Parses a comma-separated capability list (e.g. `"fs,store:r,net"` or `"stdio,fs,store"`).
@@ -146,10 +149,84 @@ pub(crate) fn eval_program_policy(
 
     let direct_pty = trusted_sys && tags.iter().any(|(k, v)| k == "pty" && v == "direct");
 
+    let audio_rights = match tags
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "audio")
+        .map(|(_, v)| v.as_str())
+    {
+        Some("play") => cairn_svc::audio::audio_rights::PLAY,
+        Some("mixer") if trusted_sys => {
+            cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::MIXER_CTRL
+        }
+        Some("duplex") if trusted_sys => {
+            cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::CAPTURE
+        }
+        Some("all") if trusted_sys => cairn_svc::audio::audio_rights::ALL,
+        _ => 0,
+    };
+
     ProgramPolicy {
         tier,
         caps,
         direct_pty,
+        audio_rights,
+    }
+}
+
+#[inline]
+fn prop_is_truthy(val: &str) -> bool {
+    val == "1" || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes")
+}
+
+/// Returns `true` if caller launch properties explicitly request `TrustTier::Untrusted`.
+#[inline]
+pub(crate) fn launch_prop_requests_untrusted(raw_props: &[(&str, &str)]) -> bool {
+    raw_props
+        .iter()
+        .any(|&(k, v)| k == "LAUNCH_TIER" && v.eq_ignore_ascii_case("untrusted"))
+}
+
+/// Returns `true` if caller launch properties include any sandbox attenuation directive
+/// (`LAUNCH_TIER=untrusted`, `LAUNCH_FS_RO=1`, or `LAUNCH_NO_NET=1`).
+#[inline]
+pub(crate) fn has_launch_attenuation_props(raw_props: &[(&str, &str)]) -> bool {
+    raw_props.iter().any(|&(k, v)| match k {
+        "LAUNCH_TIER" => v.eq_ignore_ascii_case("untrusted"),
+        "LAUNCH_FS_RO" | "LAUNCH_NO_NET" => prop_is_truthy(v),
+        _ => false,
+    })
+}
+
+/// Strictly attenuates a resolved [`ProgramPolicy`] according to caller-supplied sandbox
+/// launch properties (`LAUNCH_TIER=untrusted`, `LAUNCH_FS_RO=1`, `LAUNCH_NO_NET=1`).
+///
+/// Monotonic attenuation invariant: launch properties can NEVER escalate trust tier
+/// (e.g. `User -> System`) or add capabilities not already present in `policy`.
+pub(crate) fn apply_launch_attenuation(
+    raw_props: &[(&str, &str)],
+    policy: &mut ProgramPolicy,
+) {
+    if launch_prop_requests_untrusted(raw_props) {
+        policy.tier = TrustTier::Untrusted;
+        policy.caps = policy.caps.without(ProcCaps::SYS_INSPECT);
+        policy.direct_pty = false;
+        policy.audio_rights &= cairn_svc::audio::audio_rights::PLAY;
+    }
+    if raw_props
+        .iter()
+        .any(|&(k, v)| k == "LAUNCH_NO_NET" && prop_is_truthy(v))
+    {
+        policy.caps = policy.caps.without(ProcCaps::NET);
+    }
+    if raw_props
+        .iter()
+        .any(|&(k, v)| k == "LAUNCH_FS_RO" && prop_is_truthy(v))
+    {
+        policy.caps = policy
+            .caps
+            .without(ProcCaps::FS_WRITE)
+            .without(ProcCaps::STORE_WRITE);
     }
 }
 
@@ -198,10 +275,12 @@ pub(crate) struct BackgroundJob {
     pub(crate) slab: SlabView,
     pub(crate) inflight: InflightSlotSet,
     pub(crate) caps: ProcCaps,
+    pub(crate) trust_tier: TrustTier,
     pub(crate) fs_dir_cap: Option<(u32, u64)>,
     pub(crate) allow_sys_ops: bool,
     pub(crate) exit_code: i64,
     pub(crate) pty_client_slot: Option<(usize, CapId, u64)>,
+    pub(crate) fb_client_slot: Option<(usize, CapId)>,
     pub(crate) archive_elf: Option<&'static [u8]>,
     pub(crate) elf_entry_va: u64,
     pub(crate) elf_is_pie: bool,
@@ -279,6 +358,7 @@ pub(crate) struct InitShellHost {
     pub(crate) fs_svc_gen: u64,
     pub(crate) active_pty_io: Option<(u32, u64)>,
     pub(crate) ring_va_pool: cairn_rt::RingVaPool,
+    pub(crate) sak_inbox: SakInbox,
 }
 
 impl InitShellHost {
@@ -305,6 +385,8 @@ impl InitShellHost {
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
             is_core_service: false,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
         Self {
             boot,
@@ -367,13 +449,26 @@ impl InitShellHost {
             fs_svc_gen: 0,
             active_pty_io: None,
             ring_va_pool: cairn_rt::RingVaPool::new(),
+            sak_inbox: SakInbox::new(),
         }
     }
 
-    /// Resolves declarative launch/capability metadata tags for `stem` from `cairn-store`
-    /// (`kind=bin, name=<stem>`), falling back to Stage-1 `initrd.tar`'s auto-generated
-    /// `caps.conf`. Returns `(tags, trusted_sys, trusted_pkg)`.
+    /// Resolves declarative launch/capability metadata tags for `stem` matching
+    /// `load_elf_bytes` precedence exactly:
+    /// 1. If `stem` is present in Stage-1 `initrd.tar`, ALWAYS use `caps.conf` from
+    ///    `initrd.tar` so an unprivileged store object can never override an archive binary's
+    ///    policy.
+    /// 2. Otherwise query `cairn-store` (`kind=bin, name=<stem>`), preferring sealed
+    ///    `owner=sys`, then sealed `owner=stone`, then `objs.first()`.
     pub(crate) fn resolve_program_tags(&mut self, stem: &str) -> (Vec<(String, String)>, bool, bool) {
+        if self.find_archive_elf(stem).is_some() {
+            let arch_tags = lookup_archive_policy_tags(self.archive, stem);
+            if !arch_tags.is_empty() {
+                return (arch_tags, true, false);
+            }
+            return (Vec::new(), false, false);
+        }
+
         let store_match = self
             .store_query_impl(&[("kind", "bin"), ("name", stem)])
             .ok()
@@ -383,7 +478,7 @@ impl InitShellHost {
                 };
                 if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "sys")) {
                     Some((o.tags.clone(), true, false))
-                } else if let Some(o) = objs.iter().find(|o| has_owner(o, "stone")) {
+                } else if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "stone")) {
                     Some((o.tags.clone(), false, true))
                 } else {
                     objs.first().map(|o| (o.tags.clone(), false, false))
@@ -391,15 +486,7 @@ impl InitShellHost {
             });
 
         if let Some((tags, t_sys, t_pkg)) = store_match {
-            let has_policy_tag = tags.iter().any(|(k, _)| {
-                matches!(
-                    k.as_str(),
-                    "caps" | "tier" | "launch_tier" | "audio" | "pty" | "ui"
-                )
-            });
-            if has_policy_tag || self.find_archive_elf(stem).is_none() {
-                return (tags, t_sys, t_pkg);
-            }
+            return (tags, t_sys, t_pkg);
         }
 
         let arch_tags = lookup_archive_policy_tags(self.archive, stem);
@@ -595,7 +682,7 @@ impl InitShellHost {
         slot.map(|(id, _)| id)
     }
 
-    /// Revokes a previously attenuated child `DirCap` handle in `fs-svc` if it belongs to the
+    /// Revokes an attenuated child `DirCap` handle in `fs-svc` if it belongs to the
     /// currently live `fs-svc` generation.
     pub(crate) fn revoke_child_fs_cap(&mut self, child_cap: Option<(u32, u64)>) {
         if let Some((cap_id, cap_gen)) = child_cap
@@ -639,42 +726,117 @@ impl InitShellHost {
         capture_stdout: Option<&mut String>,
         allow_system_gui: bool,
     ) -> Result<Option<i64>, i64> {
-        let Some(elf_cow) = self.load_elf_bytes(name) else {
-            return Ok(None);
+        self.exec_program_inner_with_vouch(
+            name,
+            args,
+            raw_props,
+            capture_stdout,
+            allow_system_gui,
+            None,
+        )
+    }
+
+    pub(super) fn exec_program_inner_with_vouch(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        capture_stdout: Option<&mut String>,
+        allow_system_gui: bool,
+        vouch_grant: Option<sak_inbox::VouchGrantSpec>,
+    ) -> Result<Option<i64>, i64> {
+        let mut resolved_target: Option<String> = None;
+        let elf_cow = if let Some(elf) = self.load_elf_bytes(name) {
+            elf
+        } else {
+            // Also resolve binaries installed under `/ext4/bin`, `/ext4/usr/bin`, or explicit
+            // `/ext4/...` / `/boot/...` paths (e.g. staged Linux ELF binaries like `lua`/`jq`/`busybox`).
+            let mut found: Option<(String, Vec<u8>)> = None;
+            if name.starts_with("/ext4/") || name.starts_with("/boot/") {
+                if let Ok(bytes) = self.fs_cat_impl(name, 32 * 1024 * 1024)
+                    && bytes.starts_with(b"\x7fELF")
+                {
+                    found = Some((String::from(name), bytes));
+                }
+            } else if !name.contains('/') {
+                for dir in ["/ext4/bin", "/ext4/usr/bin"] {
+                    let cand = format!("{dir}/{name}");
+                    if let Ok(bytes) = self.fs_cat_impl(&cand, 32 * 1024 * 1024)
+                        && bytes.starts_with(b"\x7fELF")
+                    {
+                        found = Some((cand, bytes));
+                        break;
+                    }
+                }
+            }
+            let Some((path, bytes)) = found else {
+                return Ok(None);
+            };
+            resolved_target = Some(path);
+            alloc::borrow::Cow::Owned(bytes)
         };
         let elf_slice: &[u8] = &elf_cow;
 
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let stem = name
+            .rsplit('/')
+            .next()
+            .unwrap_or(name)
+            .strip_suffix(".elf")
+            .unwrap_or(name);
 
-        // Unified GUI auto-launch: when running inside a graphical desktop (not capturing
-        // stdout, not `--help`), binaries tagged `ui=gui` in `cairn-store` open directly as
-        // compositor windows via `fb-svc` instead of failing with no display channel.
+        // GUI binaries (`ui=gui`) launch via `fb-svc` when invoked bare from a desktop
+        // terminal (pass `--help`/`-h` to inspect CLI usage inline). When sandbox attenuation
+        // props (`LAUNCH_TIER=untrusted`, `LAUNCH_FS_RO=1`, `LAUNCH_NO_NET=1`) are supplied,
+        // spawn directly with an attenuated `fb-svc` client channel so the compositor enforces
+        // the downgraded `TrustTier` (e.g. purple `[UNTRUSTED]` chrome badge) and caps.
         let want_help = args.iter().any(|a| *a == "--help" || *a == "-h");
+        let has_sandbox_props = has_launch_attenuation_props(raw_props);
         if self.fb_svc.is_some()
             && capture_stdout.is_none()
             && self.capture_output.is_none()
             && !want_help
-            && (args.is_empty() || args.iter().any(|a| *a == "--gui"))
+            && (args.is_empty() || has_sandbox_props)
         {
-            let gui_objs = self
-                .store_query_impl(&[("kind", "bin"), ("ui", "gui"), ("name", stem)])
-                .unwrap_or_default();
-            if !gui_objs.is_empty() {
+            let (prog_tags, _, _) = self.resolve_program_tags(stem);
+            let is_gui_app = prog_tags.iter().any(|(k, v)| k == "ui" && v == "gui");
+            if is_gui_app {
                 if !allow_system_gui {
-                    let requests_system = stem == "top"
+                    let requests_system = stem == "gtop"
                         || stem == "monitor"
-                        || gui_objs.iter().any(|o| {
-                            o.tags.iter().any(|(k, v)| {
-                                (k == "tier" || k == "launch_tier") && v == "system"
-                            })
+                        || prog_tags.iter().any(|(k, v)| {
+                            (k == "tier" || k == "launch_tier") && v == "system"
                         });
-                    if requests_system {
+                    if requests_system && !launch_prop_requests_untrusted(raw_props) {
                         return Err(errno::ERR_PERM);
                     }
                 }
+                if has_sandbox_props {
+                    let Some((_, dom_id)) =
+                        self.spawn_background_inner(stem, args, raw_props, true, allow_system_gui)?
+                    else {
+                        return Ok(None);
+                    };
+                    let tier_lbl = if launch_prop_requests_untrusted(raw_props) {
+                        "untrusted"
+                    } else {
+                        "sandbox"
+                    };
+                    let msg = format!(
+                        "\x1b[35m[gui/{tier_lbl}]\x1b[0m launching '{stem}' (dom={dom_id})\r\n"
+                    );
+                    if let Some((pid, stok)) = self.active_pty_io
+                        && let Some((pty, _, _)) = self.pty_svc.as_mut()
+                    {
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        let _ = pty.slave_write(sys, pid, stok, msg.as_bytes());
+                    } else {
+                        self.write_str(&msg);
+                    }
+                    return Ok(Some(0));
+                }
                 if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                    let _ = fb_svc.request_spawn_named(sys, stem);
+                    fb_svc.request_spawn_named(sys, stem)?;
                 }
                 let msg = format!("\x1b[32m[gui]\x1b[0m launching '{stem}'\r\n");
                 if let Some((pid, stok)) = self.active_pty_io
@@ -689,11 +851,26 @@ impl InitShellHost {
             }
         }
 
-        // Detect static Linux ET_EXEC binaries (`hello-linux`) before faulting on Linux's
-        // stack-based entry ABI and print an actionable Layer-2 `linux-emu` hint.
-        if elf_slice.len() >= 18 && u16::from_le_bytes([elf_slice[16], elf_slice[17]]) == 2 {
+        // Transparently launch foreign Linux ELFs (static `ET_EXEC` or dynamic `PT_INTERP` PIE)
+        // under Cairn's Layer-2 `linux-emu` supervisor so users can invoke `lua`, `jq`, `busybox`,
+        // etc. directly from the Cairn shell.
+        if stem != "linux-emu" && cairn_std::elf::is_foreign_linux_elf(elf_slice) {
+            if self.load_elf_bytes("linux-emu").is_some() {
+                let target_arg = resolved_target.as_deref().unwrap_or(name);
+                let mut wrapped: Vec<&str> = Vec::with_capacity(args.len() + 1);
+                wrapped.push(target_arg);
+                wrapped.extend_from_slice(args);
+                return self.exec_program_inner_with_vouch(
+                    "linux-emu",
+                    &wrapped,
+                    raw_props,
+                    capture_stdout,
+                    allow_system_gui,
+                    vouch_grant,
+                );
+            }
             let msg = format!(
-                "\x1b[1;33m[abi]\x1b[0m '{name}' is a static Linux (ET_EXEC) ELF, not a Cairn PIE binary.\r\n  hint: run it under Layer-2 compatibility with: \x1b[1mlinux-emu {name}\x1b[0m\r\n"
+                "\x1b[1;33m[abi]\x1b[0m '{name}' is a foreign Linux ELF, and 'linux-emu' is not installed.\r\n"
             );
             if let Some(buf) = capture_stdout {
                 buf.push_str(&msg);
@@ -710,7 +887,27 @@ impl InitShellHost {
             return Ok(Some(126));
         }
 
-        let policy = self.resolve_program_policy(stem, args);
+        let mut policy = self.resolve_program_policy(stem, args);
+        let attest_caller_tier = if launch_prop_requests_untrusted(raw_props) {
+            TrustTier::Untrusted
+        } else {
+            TrustTier::User
+        };
+        self.verify_and_apply_launch_attestation(stem, elf_slice, attest_caller_tier, &mut policy);
+        if let Some(vg) = vouch_grant {
+            if vg.allow_system_tier {
+                policy.tier = TrustTier::System;
+            }
+            policy.caps = policy.caps | vg.extra_caps;
+            if policy.tier != TrustTier::System {
+                policy.caps = policy.caps.without(ProcCaps::SYS_INSPECT);
+            }
+            if vg.allow_direct_pty {
+                policy.direct_pty = true;
+            }
+            policy.audio_rights |= vg.extra_audio_rights;
+        }
+        apply_launch_attenuation(raw_props, &mut policy);
         let tier = policy.tier;
         let caps = policy.caps;
 
@@ -755,6 +952,51 @@ impl InitShellHost {
             pty_slot_owned = Some((pslot, pep, pgen));
         }
 
+        // Provision a direct attenuated `audio-svc` capability channel for CLI programs declaring
+        // `audio=play|mixer|duplex|all` (e.g. `mixer`), using the reserved foreground slot.
+        let mut audio_slot_owned: Option<(usize, CapId)> = None;
+        if policy.audio_rights != 0 && self.audio_svc.is_some() {
+            let aslot = cairn_svc::audio::MAX_AUDIO_CLIENTS - 1;
+            let ep_ud = self.alloc_ud();
+            if let Ok(ep_cqe) = self.submit(cairn_abi::Sqe {
+                opcode: cairn_abi::opcode::OP_ENDPOINT_CREATE,
+                user_data: ep_ud,
+                ..cairn_abi::Sqe::default()
+            }) && ep_cqe.result >= 0
+            {
+                let aep = CapId(ep_cqe.result as u32);
+                let attached = if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
+                    let sys = self.sys.as_mut().expect("SystemRing missing");
+                    audio_svc
+                        .attach_client(sys, aslot, aep, policy.audio_rights)
+                        .is_ok()
+                } else {
+                    false
+                };
+                if attached {
+                    let audio_seq = self.alloc_ud();
+                    let rights = cairn_abi::cap_rights::READ
+                        | cairn_abi::cap_rights::WRITE
+                        | cairn_abi::cap_rights::MAP
+                        | cairn_abi::cap_rights::GRANT;
+                    escrow_reqs.push(crate::proc_host::EscrowGrantReq {
+                        tag: 0x4155_4449, // "AUDI"
+                        src_cap: aep,
+                        rights,
+                        seq_token: audio_seq,
+                    });
+                    typed_props.push(LaunchProp {
+                        key: "AUDIO_SEQ_TOKEN",
+                        value: LaunchPropValue::Int(audio_seq as i64),
+                    });
+                    audio_slot_owned = Some((aslot, aep));
+                } else {
+                    let ud_r = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
+                }
+            }
+        }
+
         let interactive = capture_stdout.is_none() && self.capture_output.is_none();
         let child_fs_cap = self.attenuate_child_fs_cap(caps);
         let init_dom_id = self.boot.domain_id;
@@ -785,12 +1027,18 @@ impl InitShellHost {
                 pty_io: active_pty_io,
                 prog_name: stem,
                 init_dom_id,
+                caller_dom_id: init_dom_id,
+                caller_tier: tier,
+                sak_inbox: &mut self.sak_inbox,
                 tracked: &mut self.tracked,
                 allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
+                nested_child_depth: 0,
                 capture_stdout: effective_capture,
                 pending_store_put: None,
+                denied_caps: ProcCaps::NONE,
+                shutdown_requested: None,
             };
-            run_proc_program_with_props(
+            let res = run_proc_program_with_props(
                 sys,
                 &mut self.next_ud,
                 elf_slice,
@@ -802,13 +1050,46 @@ impl InitShellHost {
                 interactive,
                 caps,
                 &mut io,
-            )
+            );
+            (res, io.denied_caps, io.shutdown_requested)
         };
+        let (run_res, runtime_denied_caps, shutdown_requested) = run_res;
+        if let Ok(ref res) = run_res {
+            self.sak_inbox.revoke_domain(res.domain_id);
+        }
+        if self.sak_inbox.take_badge_dirty() {
+            self.publish_sak_inbox_badge();
+        }
+        if let Some((aslot, aep)) = audio_slot_owned {
+            if let Some((audio_svc, _, _)) = self.audio_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = audio_svc.detach_client(sys, aslot);
+            }
+            let ud_r = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(aep, sqe_flags::FORCE_CASCADE, ud_r));
+        }
         if let Some((pslot, pep, pgen)) = pty_slot_owned {
             self.detach_pty_client_slot(pslot, pep, pgen);
         }
         self.revoke_child_fs_cap(child_fs_cap);
         let res = run_res?;
+
+        if let Some(code) = shutdown_requested {
+            self.shutdown(code);
+        }
+
+        if res.exit_code != 0 && runtime_denied_caps != ProcCaps::NONE {
+            let missing_str = runtime_denied_caps.format_summary();
+            let mut cmd_str = String::from(name);
+            for a in args {
+                cmd_str.push(' ');
+                cmd_str.push_str(a);
+            }
+            let msg = format!(
+                "\x1b[1;31m{name}:\x1b[0m missing required capabilities: \x1b[1;33m{missing_str}\x1b[0m\r\n  run with: \x1b[1;36mvouch --cap {missing_str} {cmd_str}\x1b[0m\r\n"
+            );
+            self.write_exec_diag(&msg);
+        }
 
         if res.faulted {
             let summary = format_crash_summary(name, elf_slice, &res);
@@ -834,6 +1115,17 @@ impl InitShellHost {
         args: &[&str],
         raw_props: &[(&str, &str)],
     ) -> Result<Option<(CapId, u32)>, i64> {
+        self.spawn_background_inner(name, args, raw_props, false, true)
+    }
+
+    fn spawn_background_inner(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        raw_props: &[(&str, &str)],
+        attach_fb: bool,
+        allow_system_tier: bool,
+    ) -> Result<Option<(CapId, u32)>, i64> {
         // Reap any finished background jobs before allocating a slot.
         let _ = self.poll_background_jobs();
 
@@ -855,6 +1147,22 @@ impl InitShellHost {
         else {
             return Err(errno::ERR_BUSY);
         };
+
+        let stem = name.strip_suffix(".elf").unwrap_or(name);
+        let mut policy = self.resolve_program_policy(stem, args);
+        let attest_caller_tier = if launch_prop_requests_untrusted(raw_props) {
+            TrustTier::Untrusted
+        } else {
+            TrustTier::User
+        };
+        self.verify_and_apply_launch_attestation(stem, elf_slice, attest_caller_tier, &mut policy);
+        apply_launch_attenuation(raw_props, &mut policy);
+        if !allow_system_tier && policy.tier == TrustTier::System {
+            return Err(errno::ERR_PERM);
+        }
+        let tier = policy.tier;
+        let caps = policy.caps;
+        let caps_summary = caps.format_summary();
 
         let ring_va = self.ring_va_pool.alloc().ok_or(errno::ERR_NOMEM)?;
 
@@ -883,12 +1191,6 @@ impl InitShellHost {
             host.ring_va_pool.free(ring_va);
         };
 
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
-        let policy = self.resolve_program_policy(stem, args);
-        let tier = policy.tier;
-        let caps = policy.caps;
-        let caps_summary = caps.format_summary();
-
         let mut typed_props: Vec<LaunchProp<'_>> = raw_props
             .iter()
             .filter(|&&(k, _)| k != "CAIRN_CAPS")
@@ -909,6 +1211,77 @@ impl InitShellHost {
             key: "CAIRN_CAPS",
             value: LaunchPropValue::Str(caps_summary.as_str()),
         });
+
+        // Provision a direct attenuated `fb-svc` channel when launching a sandboxed GUI app.
+        let mut fb_client_slot: Option<(usize, CapId)> = None;
+        if attach_fb && self.fb_svc.is_some() {
+            let ep_ud = self.alloc_ud();
+            if let Ok(ep_cqe) = self.submit(cairn_abi::Sqe {
+                opcode: cairn_abi::opcode::OP_ENDPOINT_CREATE,
+                user_data: ep_ud,
+                ..cairn_abi::Sqe::default()
+            }) && ep_cqe.result >= 0
+            {
+                let fb_ep = CapId(ep_cqe.result as u32);
+                let mut attached_slot = None;
+                for cand in (cairn_svc::fb::MAX_FB_CLIENTS / 2..cairn_svc::fb::MAX_FB_CLIENTS).rev()
+                {
+                    let ok = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                        let sys = self.sys.as_mut().expect("SystemRing missing");
+                        fb_svc.attach_client(sys, cand, fb_ep, tier).is_ok()
+                    } else {
+                        false
+                    };
+                    if ok {
+                        attached_slot = Some(cand);
+                        break;
+                    }
+                }
+                if let Some(fslot) = attached_slot {
+                    let fb_seq = self.alloc_ud();
+                    let send_ud = self.alloc_ud();
+                    let rights = (cairn_abi::cap_rights::READ
+                        | cairn_abi::cap_rights::WRITE
+                        | cairn_abi::cap_rights::MAP
+                        | cairn_abi::cap_rights::GRANT) as u64;
+                    if let Ok(scqe) = self.submit(cairn_abi::Sqe {
+                        opcode: cairn_abi::opcode::OP_CAP_SEND,
+                        cap_or_grant: endpoint_cap.raw(),
+                        user_data: send_ud,
+                        args: [fb_ep.raw() as u64, rights, fb_seq, 0],
+                        ..cairn_abi::Sqe::default()
+                    }) && scqe.result > 0
+                    {
+                        typed_props.push(LaunchProp {
+                            key: "FB_GRANT_ID",
+                            value: LaunchPropValue::Int(scqe.result),
+                        });
+                        typed_props.push(LaunchProp {
+                            key: "FB_SEQ_TOKEN",
+                            value: LaunchPropValue::Int(fb_seq as i64),
+                        });
+                        fb_client_slot = Some((fslot, fb_ep));
+                    } else {
+                        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                            let sys = self.sys.as_mut().expect("SystemRing missing");
+                            let _ = fb_svc.detach_client(sys, fslot);
+                        }
+                        let ud_r = self.alloc_ud();
+                        let _ = self.submit(sqe_cap_revoke(fb_ep, sqe_flags::FORCE_CASCADE, ud_r));
+                        cleanup_channel(self, db_cap, endpoint_cap);
+                        return Err(errno::ERR_NOMEM);
+                    }
+                } else {
+                    let ud_r = self.alloc_ud();
+                    let _ = self.submit(sqe_cap_revoke(fb_ep, sqe_flags::FORCE_CASCADE, ud_r));
+                    cleanup_channel(self, db_cap, endpoint_cap);
+                    return Err(errno::ERR_BUSY);
+                }
+            } else {
+                cleanup_channel(self, db_cap, endpoint_cap);
+                return Err(errno::ERR_NOMEM);
+            }
+        }
 
         // Provision a direct `pty-svc` channel for background programs declaring `pty=direct`.
         let mut pty_client_slot: Option<(usize, CapId, u64)> = None;
@@ -943,12 +1316,30 @@ impl InitShellHost {
             }
         }
 
-        // Background jobs are launched non-interactively (flags = 0).
+        let detach_fb_slot = |host: &mut Self, fb_slot: Option<(usize, CapId)>| {
+            if let Some((fslot, fep)) = fb_slot {
+                if let Some((fb_svc, _, _, _)) = host.fb_svc.as_mut() {
+                    let sys = host.sys.as_mut().expect("SystemRing missing");
+                    let _ = fb_svc.detach_client(sys, fslot);
+                }
+                let ud_r = host.alloc_ud();
+                let _ = host.submit(sqe_cap_revoke(fep, sqe_flags::FORCE_CASCADE, ud_r));
+            }
+        };
+
+        let launch_flags = if attach_fb {
+            cairn_svc::LAUNCH_FLAG_INTERACTIVE
+        } else {
+            0
+        };
         let encode_res = match slab.slot_slice_mut(LAUNCH_SLAB_SLOT_IDX, 0, slab.slot_size()) {
-            Some(dst) => encode_launch_block_with_props(dst, 0, args, &[], &typed_props),
+            Some(dst) => {
+                encode_launch_block_with_props(dst, launch_flags, args, &[], &typed_props)
+            }
             None => Err(errno::ERR_INVAL),
         };
         if let Err(e) = encode_res {
+            detach_fb_slot(self, fb_client_slot);
             if let Some((pslot, pep, pgen)) = pty_client_slot {
                 self.detach_pty_client_slot(pslot, pep, pgen);
             }
@@ -963,6 +1354,7 @@ impl InitShellHost {
         let quota_cap = match self.split_quota_auto(quota_bytes) {
             Ok(q) => q,
             Err(e) => {
+                detach_fb_slot(self, fb_client_slot);
                 if let Some((pslot, pep, pgen)) = pty_client_slot {
                     self.detach_pty_client_slot(pslot, pep, pgen);
                 }
@@ -980,11 +1372,21 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_slice, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                elf_slice,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    set_domain_debug_name(sys, next_ud, dom_cap, name);
+                    Ok(())
+                },
+            )
         };
         let (dom_cap, dom_id) = match spawn_res {
             Ok(v) => v,
             Err(e) => {
+                detach_fb_slot(self, fb_client_slot);
                 if let Some((pslot, pep, pgen)) = pty_client_slot {
                     self.detach_pty_client_slot(pslot, pep, pgen);
                 }
@@ -1017,6 +1419,8 @@ impl InitShellHost {
             lifecycle_mailbox_va,
             doorbell_cap: Some(db_cap),
             is_core_service: false,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
         let fs_dir_cap = self.attenuate_child_fs_cap(caps);
         self.bg_jobs.push(BackgroundJob {
@@ -1032,10 +1436,12 @@ impl InitShellHost {
             slab,
             inflight: InflightSlotSet::new(),
             caps,
+            trust_tier: tier,
             fs_dir_cap,
             allow_sys_ops: tier == TrustTier::System && caps.contains(ProcCaps::SYS_INSPECT),
             exit_code: 0,
             pty_client_slot,
+            fb_client_slot,
             archive_elf,
             elf_entry_va,
             elf_is_pie,
@@ -1046,8 +1452,20 @@ impl InitShellHost {
 
     /// Cleanly tears down a background job's ring/endpoint/doorbell (and optionally domain + quota).
     pub(super) fn teardown_bg_job(&mut self, job: BackgroundJob, revoke_dom_and_quota: bool) {
+        self.sak_inbox.revoke_domain(job.dom_id);
+        if self.sak_inbox.take_badge_dirty() {
+            self.publish_sak_inbox_badge();
+        }
         if let Some((pslot, pep, pgen)) = job.pty_client_slot {
             self.detach_pty_client_slot(pslot, pep, pgen);
+        }
+        if let Some((fslot, fep)) = job.fb_client_slot {
+            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                let sys = self.sys.as_mut().expect("SystemRing missing");
+                let _ = fb_svc.detach_client(sys, fslot);
+            }
+            let ud_f = self.alloc_ud();
+            let _ = self.submit(sqe_cap_revoke(fep, sqe_flags::FORCE_CASCADE, ud_f));
         }
         self.revoke_child_fs_cap(job.fs_dir_cap);
         let still_tracked = self.tracked.iter().any(|d| d.cap_id == job.dom_cap);
@@ -1103,6 +1521,7 @@ impl InitShellHost {
             let mut faulted = false;
             let mut fault_pc = 0u64;
             let mut fault_far = 0u64;
+            let mut fault_lr = 0u64;
             let mut load_bias = 0u64;
 
             let active_fs_dir_cap = self.resolve_child_fs_cap(&mut job.fs_dir_cap, job.caps);
@@ -1130,14 +1549,21 @@ impl InitShellHost {
                     pty_io: None,
                     prog_name: job.name.as_str(),
                     init_dom_id,
+                    caller_dom_id: job.dom_id,
+                    caller_tier: job.trust_tier,
+                    sak_inbox: &mut self.sak_inbox,
                     tracked: &mut self.tracked,
                     allow_sys_ops: job.allow_sys_ops,
+                    nested_child_depth: 0,
                     capture_stdout: None,
                     pending_store_put: None,
+                    denied_caps: ProcCaps::NONE,
+                    shutdown_requested: None,
                 };
 
                 job.peer_cons.clear_notify_on_empty();
                 let mut batch = 0usize;
+                let effective_caps = job.caps | io.sak_inbox.extra_caps_for_domain(job.dom_id);
                 while batch < MAX_PROC_SQE_BATCH
                     && let Some(sqe) = job.peer_cons.pop_sqe()
                 {
@@ -1150,7 +1576,7 @@ impl InitShellHost {
                         expected_slot,
                         expected_gen,
                         false,
-                        job.caps,
+                        effective_caps,
                         sys,
                         &mut self.next_ud,
                         &mut io,
@@ -1199,6 +1625,12 @@ impl InitShellHost {
                                 &mut self.next_ud,
                                 job.dom_cap,
                                 INSPECT_QUERY_FAULT_FAR,
+                            );
+                            fault_lr = inspect_domain_field(
+                                sys,
+                                &mut self.next_ud,
+                                job.dom_cap,
+                                INSPECT_QUERY_FAULT_LR,
                             );
                             let runtime_entry = inspect_domain_field(
                                 sys,
@@ -1252,9 +1684,18 @@ impl InitShellHost {
                         domain_id: job.dom_id,
                         fault_pc,
                         fault_far,
+                        fault_lr,
                         load_bias,
                     };
-                    let elf = job.archive_elf.unwrap_or(&[]);
+                    let loaded_elf = if job.archive_elf.is_none() {
+                        self.load_elf_bytes(&job.name)
+                    } else {
+                        None
+                    };
+                    let elf: &[u8] = job
+                        .archive_elf
+                        .or(loaded_elf.as_deref())
+                        .unwrap_or(&[]);
                     crash_notices.push(format!(
                         "\x1b[31m{}\x1b[0m\r\n",
                         format_crash_summary(&job.name, elf, &res)
@@ -1329,18 +1770,271 @@ impl InitShellHost {
     }
 
     /// Execute a program strictly at `TrustTier::User` on behalf of the least-privilege `sh` domain.
-    /// Rejects `System`-only inspection tools (`dmesg`, `lspci`, `top`) with `ERR_PERM`.
+    /// Rejects `System`-only inspection tools (`dmesg`, `lspci`, `top`, `gtop`) with `ERR_PERM`.
+    fn write_exec_diag(&mut self, msg: &str) {
+        if let Some(buf) = self.capture_output.as_mut() {
+            buf.push_str(msg);
+        } else if let Some((pid, stok)) = self.active_pty_io
+            && let Some((pty, _, _)) = self.pty_svc.as_mut()
+        {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = pty.slave_write(sys, pid, stok, msg.as_bytes());
+        } else {
+            self.write_str(msg);
+        }
+    }
+
+    /// Resolves ELF bytes for `name` (store, initrd, `/ext4/bin`, `/ext4/usr/bin`, or explicit path).
+    fn resolve_elf_for_vouch(&mut self, name: &str) -> Option<(String, Vec<u8>)> {
+        if let Some(elf) = self.load_elf_bytes(name) {
+            return Some((String::from(name), elf.into_owned()));
+        }
+        if name.starts_with("/ext4/") || name.starts_with("/boot/") {
+            if let Ok(bytes) = self.fs_cat_impl(name, 32 * 1024 * 1024)
+                && bytes.starts_with(b"\x7fELF")
+            {
+                return Some((String::from(name), bytes));
+            }
+            return None;
+        }
+        if !name.contains('/') {
+            for dir in ["/ext4/bin", "/ext4/usr/bin"] {
+                let cand = format!("{dir}/{name}");
+                if let Ok(bytes) = self.fs_cat_impl(&cand, 32 * 1024 * 1024)
+                    && bytes.starts_with(b"\x7fELF")
+                {
+                    return Some((cand, bytes));
+                }
+            }
+        }
+        None
+    }
+
+    /// Computes ALL capabilities required by `(stem, args)` (+ optional `extra_caps_spec`)
+    /// that an unprivileged User shell cannot grant directly, along with the exact
+    /// [`sak_inbox::VouchGrantSpec`] and primary `perm_cap::*` discriminant.
+    pub(super) fn compute_missing_caps_for_user(
+        &mut self,
+        stem: &str,
+        args: &[&str],
+        extra_caps_spec: &str,
+    ) -> (Vec<&'static str>, sak_inbox::VouchGrantSpec, u16) {
+        let policy = self.resolve_program_policy(stem, args);
+        let (tags, _, _) = self.resolve_program_tags(stem);
+        let mut missing: Vec<&'static str> = Vec::new();
+        let mut spec = sak_inbox::VouchGrantSpec::default();
+        let mut primary_cap: u16 = cairn_svc::perm::perm_cap::SYSTEM_OP;
+
+        let wants_sys = policy.tier == TrustTier::System
+            || policy.caps.contains(ProcCaps::SYS_INSPECT)
+            || tags
+                .iter()
+                .any(|(k, v)| (k == "tier" || k == "launch_tier") && v == "system");
+        if wants_sys {
+            missing.push("sys");
+            spec.allow_system_tier = true;
+            spec.extra_caps = spec.extra_caps | ProcCaps::SYS_INSPECT;
+            primary_cap = cairn_svc::perm::perm_cap::SYSTEM_OP;
+        }
+        if policy.direct_pty {
+            missing.push("pty:direct");
+            spec.allow_direct_pty = true;
+        }
+        if (policy.audio_rights & cairn_svc::audio::audio_rights::MIXER_CTRL) != 0 {
+            missing.push("audio:mixer");
+            spec.extra_audio_rights |= cairn_svc::audio::audio_rights::MIXER_CTRL;
+        }
+        if (policy.audio_rights & cairn_svc::audio::audio_rights::CAPTURE) != 0 {
+            missing.push("audio:capture");
+            spec.extra_audio_rights |= cairn_svc::audio::audio_rights::CAPTURE;
+        }
+
+        let extra_trimmed = extra_caps_spec.trim();
+        if !extra_trimmed.is_empty() {
+            let parsed = parse_caps_spec(extra_trimmed);
+            spec.extra_caps = spec.extra_caps | parsed;
+            if parsed.contains(ProcCaps::SYS_INSPECT) {
+                spec.allow_system_tier = true;
+                if !missing.contains(&"sys") {
+                    missing.push("sys");
+                }
+                primary_cap = cairn_svc::perm::perm_cap::SYSTEM_OP;
+            }
+            if parsed.contains(ProcCaps::NET) && !missing.contains(&"net") {
+                missing.push("net");
+                if !wants_sys {
+                    primary_cap = cairn_svc::perm::perm_cap::NET_OUTBOUND;
+                }
+            }
+            if parsed.contains(ProcCaps::FS_WRITE) && !missing.contains(&"fs:w") {
+                missing.push("fs:w");
+                if !wants_sys {
+                    primary_cap = cairn_svc::perm::perm_cap::FS_WRITE;
+                }
+            } else if parsed.contains(ProcCaps::FS_READ) && !missing.contains(&"fs:r") {
+                missing.push("fs:r");
+                if !wants_sys {
+                    primary_cap = cairn_svc::perm::perm_cap::FS_READ;
+                }
+            }
+            if parsed.contains(ProcCaps::STORE_WRITE) && !missing.contains(&"store:w") {
+                missing.push("store:w");
+                if !wants_sys {
+                    primary_cap = cairn_svc::perm::perm_cap::STORE_WRITE;
+                }
+            } else if parsed.contains(ProcCaps::STORE_READ) && !missing.contains(&"store:r") {
+                missing.push("store:r");
+                if !wants_sys {
+                    primary_cap = cairn_svc::perm::perm_cap::STORE_READ;
+                }
+            }
+            if parsed.contains(ProcCaps::PROC_SPAWN) && !missing.contains(&"proc") {
+                missing.push("proc");
+            }
+        }
+
+        (missing, spec, primary_cap)
+    }
+
+    pub(super) fn vouch_request_impl(
+        &mut self,
+        caller_id: u32,
+        prog: &str,
+        args: &[&str],
+        scope: u8,
+        extra_caps: &str,
+    ) -> Result<(u64, u8, String), i64> {
+        let Some((_resolved, elf_bytes)) = self.resolve_elf_for_vouch(prog) else {
+            return Err(errno::ERR_INVAL);
+        };
+        let stem = prog
+            .rsplit('/')
+            .next()
+            .unwrap_or(prog)
+            .strip_suffix(".elf")
+            .unwrap_or(prog);
+        let (missing, spec, primary_cap) =
+            self.compute_missing_caps_for_user(stem, args, extra_caps);
+        if missing.is_empty() {
+            return Ok((0, cairn_svc::perm::perm_state::APPROVED, String::new()));
+        }
+        let caps_joined = missing.join(", ");
+        let mut target = String::from(prog);
+        for a in args {
+            target.push(' ');
+            target.push_str(a);
+        }
+        let reason = format!("vouch [{caps_joined}] for '{target}'");
+        let hash = cairn_svc::perm::sha256(&elf_bytes);
+        let now_ns = self.monotonic_ns();
+        let (req_id, state) = self.sak_inbox.submit_vouch(
+            caller_id,
+            stem,
+            primary_cap,
+            scope,
+            &target,
+            &reason,
+            hash,
+            spec,
+            now_ns,
+        )?;
+        self.publish_sak_inbox_badge();
+        let audit = format!(
+            "vouch #{req_id} from sh({caller_id}): '{target}' requesting [{caps_joined}]"
+        );
+        self.record_audit_event(
+            cairn_svc::log_svc::AuditKind::SakEscalation,
+            "vouch",
+            &audit,
+        );
+        Ok((req_id, state, caps_joined))
+    }
+
+    pub(super) fn vouch_poll_impl(&self, caller_id: u32, req_id: u64) -> Result<(u8, u8), i64> {
+        self.sak_inbox.poll(caller_id, req_id)
+    }
+
+    pub(super) fn vouch_cancel_impl(&mut self, caller_id: u32, req_id: u64) {
+        if self.sak_inbox.cancel_vouch(caller_id, req_id) {
+            self.publish_sak_inbox_badge();
+        }
+    }
+
     pub(super) fn exec_user_only_program(
         &mut self,
+        caller_id: u32,
         name: &str,
         args: &[&str],
         raw_props: &[(&str, &str)],
         capture_stdout: Option<&mut String>,
     ) -> Result<Option<i64>, i64> {
-        let stem = name.strip_suffix(".elf").unwrap_or(name);
-        if matches!(stem, "dmesg" | "lspci" | "top" | "monitor") {
-            return Err(errno::ERR_PERM);
+        let stem = name
+            .rsplit('/')
+            .next()
+            .unwrap_or(name)
+            .strip_suffix(".elf")
+            .unwrap_or(name);
+
+        // Check for an approved `vouch` grant (`LAUNCH_VOUCH_REQ=<req_id>`).
+        let vouch_req_id: Option<u64> = raw_props
+            .iter()
+            .find(|&&(k, _)| k == "LAUNCH_VOUCH_REQ")
+            .and_then(|&(_, v)| v.parse::<u64>().ok());
+
+        let want_help = args.iter().any(|a| *a == "--help" || *a == "-h");
+        let (missing, _, _) = self.compute_missing_caps_for_user(stem, args, "");
+
+        let approved_vouch = if let Some(req_id) = vouch_req_id {
+            let Some((_, elf_bytes)) = self.resolve_elf_for_vouch(name) else {
+                return Ok(None);
+            };
+            let hash = cairn_svc::perm::sha256(&elf_bytes);
+            match self
+                .sak_inbox
+                .consume_approved_vouch(req_id, caller_id, stem, hash)
+            {
+                Some(spec) => Some(spec),
+                None => return Err(errno::ERR_PERM),
+            }
+        } else {
+            None
+        };
+
+        if approved_vouch.is_none()
+            && !missing.is_empty()
+            && !want_help
+            && !launch_prop_requests_untrusted(raw_props)
+        {
+            // Verify the binary actually exists before reporting missing caps so typos still
+            // return `command not found`.
+            if self.resolve_elf_for_vouch(name).is_none() {
+                return Ok(None);
+            }
+            let missing_str = missing.join(", ");
+            let mut cmd_str = String::from(name);
+            for a in args {
+                cmd_str.push(' ');
+                cmd_str.push_str(a);
+            }
+            let msg = format!(
+                "\x1b[1;31m{name}:\x1b[0m missing required capabilities: \x1b[1;33m{missing_str}\x1b[0m\r\n  run with: \x1b[1;36mvouch {cmd_str}\x1b[0m\r\n"
+            );
+            if let Some(buf) = capture_stdout {
+                buf.push_str(&msg);
+            } else {
+                self.write_exec_diag(&msg);
+            }
+            return Ok(Some(126));
         }
-        self.exec_program_inner(name, args, raw_props, capture_stdout, false)
+
+        let allow_sys = approved_vouch.is_some_and(|v| v.allow_system_tier);
+        self.exec_program_inner_with_vouch(
+            name,
+            args,
+            raw_props,
+            capture_stdout,
+            allow_sys,
+            approved_vouch,
+        )
     }
 }

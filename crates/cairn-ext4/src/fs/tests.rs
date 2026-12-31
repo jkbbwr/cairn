@@ -170,7 +170,7 @@ fn write_at_truncate_and_sparse_growth() {
     let msg = b"hello-sparse-ext4!";
     assert_eq!(vol.write_at(ino, 20000, msg).unwrap(), msg.len());
     assert_eq!(vol.stat_ino(ino).unwrap().size, 20000 + msg.len() as u64);
-    // Only 1 data block should be allocated!
+    // Only 1 data block should be allocated.
     assert_eq!(vol.free_blocks(), fb_before - 1);
 
     // Reading across the hole must return zeros followed by `msg`.
@@ -189,7 +189,7 @@ fn write_at_truncate_and_sparse_growth() {
     let n = vol.read_at(ino, 20000, &mut slice).unwrap();
     assert_eq!(n, 32);
     assert_eq!(&slice[..5], b"hello");
-    // Tail past the prior truncation point MUST be zeroed!
+    // Tail past the prior truncation point must be zeroed.
     assert!(slice[5..].iter().all(|&b| b == 0));
 
     // Truncate to 0 must reclaim the allocated data block.
@@ -224,7 +224,7 @@ fn unlink_reclaims_blocks_and_inodes() {
     vol.unlink("/work/c.bin").unwrap();
     vol.unlink("/work").unwrap();
 
-    // All blocks and inodes must be completely reclaimed!
+    // All blocks and inodes must be completely reclaimed.
     assert_eq!(vol.free_blocks(), fb0);
     assert_eq!(vol.free_inodes(), fi0);
     assert!(vol.resolve_path("/work").is_err());
@@ -249,7 +249,7 @@ fn symlink_fast_and_long_roundtrip() {
 
     let fb_before_fast = vol.free_blocks();
     let fast_ino = vol.symlink("/dir/hello.txt", "/fast_link").unwrap();
-    // Fast symlink (<= 60B) consumes 0 data blocks!
+    // Fast symlink (<= 60B) consumes 0 data blocks.
     assert_eq!(vol.free_blocks(), fb_before_fast);
 
     let st = vol.stat("/fast_link").unwrap();
@@ -299,7 +299,7 @@ fn depth1_extent_tree_handles_fragmented_file() {
     let b_ino = vol.create_file("/frag_b.bin").unwrap();
 
     // Interleave 1-block writes between two files so `frag_a.bin` gets 12 disjoint
-    // non-contiguous physical blocks, forcing automatic promotion from depth-0 -> depth-1!
+    // non-contiguous physical blocks, forcing automatic promotion from depth-0 -> depth-1.
     let mut expected_a = Vec::new();
     let mut expected_b = Vec::new();
     for blk_idx in 0u32..12 {
@@ -323,7 +323,7 @@ fn depth1_extent_tree_handles_fragmented_file() {
     assert_eq!(vol2.read_file("/frag_a.bin").unwrap(), expected_a);
     assert_eq!(vol2.read_file("/frag_b.bin").unwrap(), expected_b);
 
-    // Unlinking both must reclaim all data blocks AND both depth-1 extent leaf blocks!
+    // Unlinking both must reclaim all data blocks and both depth-1 extent leaf blocks.
     vol2.unlink("/frag_a.bin").unwrap();
     vol2.unlink("/frag_b.bin").unwrap();
     assert_eq!(vol2.free_blocks(), fb0);
@@ -405,7 +405,7 @@ fn open_or_format_1mib_and_multiblock_dir_growth() {
     }
     assert_eq!(vol4.list_dir("/many").unwrap().len(), 2);
     vol4.unlink("/many").unwrap();
-    // Removing `/many` reclaims BOTH directory data blocks + its inode!
+    // Removing `/many` reclaims both directory data blocks and its inode.
     assert_eq!(vol4.free_blocks(), fb0 + 1); // +1 for `/many`'s original block before fb0
     assert_eq!(vol4.free_inodes(), fi0 + 1);
 }
@@ -463,7 +463,7 @@ fn mount_rejects_unsupported_incompat_features_and_accepts_linux_standard() {
             "expected ERR_NOSYS for unsupported incompat flag {flag:#x}"
         );
 
-        // open_or_format must also refuse with ERR_NOSYS rather than reformatting!
+        // open_or_format must also refuse with ERR_NOSYS rather than reformatting.
         let mut disk2 = MemDisk {
             data: base_disk.data.clone(),
             read_count: 0,
@@ -477,7 +477,7 @@ fn mount_rejects_unsupported_incompat_features_and_accepts_linux_standard() {
         );
     }
 
-    // Standard Linux flags (EXTENTS | FILETYPE | 64BIT | FLEX_BG) must mount cleanly!
+    // Standard Linux flags (EXTENTS | FILETYPE | 64BIT | FLEX_BG) must mount cleanly.
     let mut linux_disk = MemDisk {
         data: base_disk.data.clone(),
         read_count: 0,
@@ -525,7 +525,7 @@ fn rename_same_dir_cross_dir_and_directory_dotdot_update() {
     assert_eq!(vol.read_file("/dst/target.txt").unwrap(), b"hello-rename");
     assert_eq!(vol.free_blocks(), fb_before);
 
-    // 3. Cross-directory directory move updates `..` and parent link counts!
+    // 3. Cross-directory directory move updates `..` and parent link counts.
     let src_ino = vol.resolve_path("/src").unwrap();
     let dst_ino = vol.resolve_path("/dst").unwrap();
     assert_eq!(vol.stat_ino(src_ino).unwrap().links, 3); // root + . + sub/..
@@ -535,7 +535,7 @@ fn rename_same_dir_cross_dir_and_directory_dotdot_update() {
     assert!(vol.resolve_path("/src/sub").is_err());
     assert_eq!(vol.resolve_path("/dst/moved_sub").unwrap(), sub_ino);
     assert_eq!(vol.read_file("/dst/moved_sub/data.txt").unwrap(), b"zero-copy-payload");
-    // `..` inside moved_sub MUST now point to `/dst`!
+    // `..` inside moved_sub must now point to `/dst`.
     assert_eq!(vol.dir_lookup(sub_ino, "..").unwrap(), Some(dst_ino));
     assert_eq!(vol.stat_ino(src_ino).unwrap().links, 2);
     assert_eq!(vol.stat_ino(dst_ino).unwrap().links, 3);
@@ -564,7 +564,7 @@ fn lru_block_cache_hits_write_through_coherence_and_eviction() {
     let (hits0, _) = vol.cache_stats();
     let reads0 = vol.blk.read_count;
 
-    // Repeated reads of `/hot.txt` must be served entirely from the 32-entry LRU cache!
+    // Repeated reads of `/hot.txt` must be served from the 32-entry LRU cache.
     for _ in 0..8 {
         assert_eq!(vol.read_file("/hot.txt").unwrap(), b"version-1");
     }
@@ -595,7 +595,7 @@ fn lru_block_cache_hits_write_through_coherence_and_eviction() {
 fn depth2_extent_tree_splits_past_depth1_four_leaf_limit() {
     // 16 MiB disk = 4096 blocks. Alternating 1-block writes between two files produces
     // > 1360 non-contiguous extents (exceeding depth-1's 4-leaf * 340 = 1360 limit) and
-    // forces automatic depth-1 -> depth-2 promotion!
+    // forces automatic depth-1 -> depth-2 promotion.
     let disk = MemDisk::new_mib(16);
     let mut vol = Ext4Volume::format(disk, "DEPTH2").unwrap();
 
@@ -621,7 +621,7 @@ fn depth2_extent_tree_splits_past_depth1_four_leaf_limit() {
         vol.write_at(b_ino, off, &blk_b).unwrap();
     }
 
-    // Confirm `deep_a.bin` promoted all the way to a depth-2 extent tree!
+    // Confirm `deep_a.bin` promoted to a depth-2 extent tree.
     let a_inode = vol.read_inode(a_ino).unwrap();
     let hdr = ExtentHeader::from_bytes(&a_inode.block).unwrap();
     assert_eq!(hdr.depth, 2, "expected automatic promotion to depth-2 extent tree");
@@ -637,9 +637,38 @@ fn depth2_extent_tree_splits_past_depth1_four_leaf_limit() {
         assert_eq!(buf[4], (check_idx as u8).wrapping_mul(3).wrapping_add(1));
     }
 
-    // Unlinking both files must reclaim all data blocks AND all depth-1/depth-2 extent blocks!
+    // Unlinking both files must reclaim all data blocks and all depth-1/depth-2 extent blocks.
     vol2.unlink("/deep_a.bin").unwrap();
     vol2.unlink("/deep_b.bin").unwrap();
     assert_eq!(vol2.free_blocks(), fb0);
     assert_eq!(vol2.free_inodes(), fi0);
+}
+
+#[test]
+fn confined_resolution_rejects_leading_slash_escape() {
+    let disk = MemDisk::new_mib(4);
+    let mut vol = Ext4Volume::format(disk, "CONFINE").unwrap();
+    vol.write_file("/secret.txt", b"root-only").unwrap();
+    vol.mkdir("/sandbox").unwrap();
+
+    // Confined operations rooted at `/sandbox` must reject absolute paths starting with `/`.
+    assert_eq!(
+        vol.read_file_confined("/sandbox", "/secret.txt"),
+        Err(errno::ERR_PERM)
+    );
+    assert_eq!(
+        vol.write_file_confined("/sandbox", "/pwned.txt", b"bad"),
+        Err(errno::ERR_PERM)
+    );
+    assert_eq!(
+        vol.unlink_confined("/sandbox", "/secret.txt"),
+        Err(errno::ERR_PERM)
+    );
+    // Relative path inside `/sandbox` still works cleanly.
+    vol.write_file_confined("/sandbox", "ok.txt", b"confined")
+        .unwrap();
+    assert_eq!(
+        vol.read_file_confined("/sandbox", "ok.txt").unwrap(),
+        b"confined"
+    );
 }

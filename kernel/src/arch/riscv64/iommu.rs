@@ -257,8 +257,8 @@ impl RiscvIommu {
         }
 
         if !has_space {
-            // Queue remained full after bounded wait: DO NOT write the slot or advance CQT
-            // (writing REG_CQT == REG_CQH would collapse a full queue into an empty one!).
+            // Queue remained full after bounded wait: do not write the slot or advance CQT
+            // (writing REG_CQT == REG_CQH would collapse a full queue into an empty one).
             self.cq_faulted = true;
             return Err(errno::ERR_TIMEOUT);
         }
@@ -340,8 +340,9 @@ impl RiscvIommu {
             .find(|d| d.id == domain_id)
     }
 
-    /// Probes a RISC-V IOMMU v1.0 controller at `mmio_phys`, sets up 2LVL DDT + Command/Fault
-    /// Queues, initializes bus-0 DCs to Bare pass-through, and activates hardware translation.
+    /// Probes a RISC-V IOMMU v1.0 controller at `mmio_phys`, sets up the 2LVL DDT and
+    /// Command/Fault Queues with all unattached devices blocked (`DDTE.V = 0`), and activates
+    /// hardware translation.
     pub fn probe_and_init(mmio_phys: u64) -> Option<Self> {
         if mmio_phys == 0 {
             return None;
@@ -381,7 +382,7 @@ impl RiscvIommu {
             domains: [None; MAX_DOMAINS],
         };
 
-        // 1. Place IOMMU into Off mode before configuring FCTL and queues.
+        // Place IOMMU into Off mode before configuring FCTL and queues.
         if !iommu.wait_ddtp_ready() {
             return None;
         }
@@ -396,7 +397,7 @@ impl RiscvIommu {
             iommu.write32(REG_FCTL, fctl & !0x5);
         }
 
-        // 2. Configure and enable Command Queue.
+        // Configure and enable Command Queue.
         let cqb = (((cq_phys.0 >> 12) & PTE_PPN_MASK) << 10) | CQ_LOG2SZ_MINUS_1;
         iommu.write64(REG_CQB, cqb);
         iommu.write32(REG_CQH, 0);
@@ -414,7 +415,7 @@ impl RiscvIommu {
             return None;
         }
 
-        // 3. Configure and enable Fault Queue.
+        // Configure and enable Fault Queue.
         let fqb = (((fq_phys.0 >> 12) & PTE_PPN_MASK) << 10) | FQ_LOG2SZ_MINUS_1;
         iommu.write64(REG_FQB, fqb);
         iommu.write32(REG_FQH, 0);
@@ -427,18 +428,18 @@ impl RiscvIommu {
             spin_loop();
         }
 
-        // 4. Leave the zeroed DDT root empty (`DDTE.V = 0` for all devices) so unattached
-        //    PCIe devices are blocked from DMA until explicitly attached via `attach_device`.
+        // Leave the zeroed DDT root empty (`DDTE.V = 0` for all devices) so unattached
+        // PCIe devices are blocked from DMA until explicitly attached via `attach_device`.
         fence_rw();
 
-        // 5. Activate 2LVL DDT (DDTP.MODE = 3).
+        // Activate 2LVL DDT (DDTP.MODE = 3).
         let ddtp = (((ddt_root.0 >> 12) & PTE_PPN_MASK) << 10) | DDTP_MODE_2LVL;
         iommu.write64(REG_DDTP, ddtp);
         if !iommu.wait_ddtp_ready() {
             return None;
         }
 
-        // 6. Flush any cached DDT / IOATC entries.
+        // Flush any cached DDT / IOATC entries.
         iommu.push_cmd(CMD_IODIR_INVAL_DDT, 0).ok()?;
         iommu.push_cmd(CMD_IOTINVAL_VMA, 0).ok()?;
         iommu.iofence_sync().ok()?;
@@ -594,8 +595,9 @@ impl RiscvIommu {
                 );
             }
         } else {
+            self.domains[slot] = Some(dom);
             crate::kbootln!(
-                "[riom] cq fault during free_domain(dom={}); retaining page-table frames",
+                "[riom] cq fault during free_domain(dom={}); quarantining domain & tables",
                 domain_id
             );
         }

@@ -2,7 +2,7 @@
 //!
 //! Mapped read-only into `TrustTier::Kernel`, `System`, and `User` domains so
 //! monotonic and wall-clock timestamps can be computed directly from hardware
-//! counters (`cntvct_el0`, `rdtsc`, `rdtime`) in ~10-20 ns with zero syscalls.
+//! counters (`cntvct_el0`, `rdtsc`, `rdtime`) without syscalls.
 //! `TrustTier::Untrusted` domains are denied `OP_CLOCK_VDSO_MAP` to preserve
 //! 1 ms timing side-channel coarsening.
 

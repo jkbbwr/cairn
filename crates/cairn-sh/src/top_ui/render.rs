@@ -22,7 +22,8 @@ use super::header::{
     allocate_3_bars, compute_ops_per_sec, cpu_role_color, render_slab_bar, render_two_segment_bar,
     write_bar_segment,
 };
-use super::{DEFAULT_TERM_COLS, TopState, format_hms};
+use super::state::{MIN_TERM_COLS, MIN_TERM_ROWS};
+use super::{TopState, format_hms};
 
 /// Unicode block sparkline ramp (8 levels, from flat to full height).
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -44,7 +45,8 @@ impl TopState {
             out.push_str("\x1b[?25l\x1b[H");
         }
 
-        let cols = self.term_cols.clamp(DEFAULT_TERM_COLS, 240);
+        let cols = self.term_cols.clamp(MIN_TERM_COLS, 240);
+        let rows = self.term_rows.clamp(MIN_TERM_ROWS, 120);
         let inner_w = cols.saturating_sub(2);
         let mut lines_emitted = 0usize;
 
@@ -69,40 +71,63 @@ impl TopState {
             lines_emitted += 1;
 
             let online_cpus: Vec<&ShellCpuStat> = cur.cpus.iter().filter(|c| c.online).collect();
-            let col_w = inner_w.saturating_sub(4) / 2;
-            let cpu_bar_w = col_w.saturating_sub(18).max(8);
+            let two_col_cpus = inner_w >= 62;
 
             if !online_cpus.is_empty() {
-                let half = online_cpus.len().div_ceil(2);
-                for row in 0..half {
-                    let mut line = String::with_capacity(cols + 96);
-                    render_btop_cpu_meter(online_cpus[row], prev, cpu_bar_w, &mut line);
-                    if let Some(right_cpu) = online_cpus.get(row + half) {
-                        line.push_str("  ");
-                        render_btop_cpu_meter(right_cpu, prev, cpu_bar_w, &mut line);
+                if two_col_cpus {
+                    let col_w = inner_w.saturating_sub(4) / 2;
+                    let cpu_bar_w = col_w.saturating_sub(18).max(4);
+                    let half = online_cpus.len().div_ceil(2);
+                    for row in 0..half {
+                        let mut line = String::with_capacity(cols + 96);
+                        render_btop_cpu_meter(online_cpus[row], prev, cpu_bar_w, &mut line);
+                        if let Some(right_cpu) = online_cpus.get(row + half) {
+                            line.push_str("  ");
+                            render_btop_cpu_meter(right_cpu, prev, cpu_bar_w, &mut line);
+                        }
+                        write_box_row(out, &line, inner_w);
+                        lines_emitted += 1;
                     }
-                    write_box_row(out, &line, inner_w);
-                    lines_emitted += 1;
+                } else {
+                    let cpu_bar_w = inner_w.saturating_sub(20).max(4);
+                    for cpu in &online_cpus {
+                        let mut line = String::with_capacity(cols + 64);
+                        render_btop_cpu_meter(cpu, prev, cpu_bar_w, &mut line);
+                        write_box_row(out, &line, inner_w);
+                        lines_emitted += 1;
+                    }
                 }
             }
 
             // Sparkline history row (CPU Load + SQPOLL ops/s + Uptime).
             let uptime_str = format_hms(cur.uptime_ns);
-            let sq_spark_w = if inner_w >= 96 { 18 } else { 10 };
-            let cpu_spark_w = inner_w
-                .saturating_sub(sq_spark_w + uptime_str.len() + 26)
-                .clamp(12, 48);
-            let mut spark_line = String::with_capacity(cols + 128);
-            let _ = write!(spark_line, "{BOLD_CYAN}Load{RESET} ");
-            render_cpu_sparkline(&self.cpu_history, cpu_spark_w, &mut spark_line);
-            let _ = write!(spark_line, "  {CYAN}SQPOLL{RESET} ");
-            render_rate_sparkline(&self.sqpoll_history, sq_spark_w, CYAN, &mut spark_line);
-            let _ = write!(
-                spark_line,
-                "  {DIM_GRAY}Up{RESET} {BOLD_WHITE}{uptime_str}{RESET}"
-            );
-            write_box_row(out, &spark_line, inner_w);
-            lines_emitted += 1;
+            if rows >= 18 {
+                let mut spark_line = String::with_capacity(cols + 128);
+                if inner_w >= 60 {
+                    let sq_spark_w = if inner_w >= 96 { 18 } else { 10 };
+                    let cpu_spark_w = inner_w
+                        .saturating_sub(sq_spark_w + uptime_str.len() + 26)
+                        .clamp(8, 48);
+                    let _ = write!(spark_line, "{BOLD_CYAN}Load{RESET} ");
+                    render_cpu_sparkline(&self.cpu_history, cpu_spark_w, &mut spark_line);
+                    let _ = write!(spark_line, "  {CYAN}SQPOLL{RESET} ");
+                    render_rate_sparkline(&self.sqpoll_history, sq_spark_w, CYAN, &mut spark_line);
+                    let _ = write!(
+                        spark_line,
+                        "  {DIM_GRAY}Up{RESET} {BOLD_WHITE}{uptime_str}{RESET}"
+                    );
+                } else {
+                    let cpu_spark_w = inner_w.saturating_sub(uptime_str.len() + 14).clamp(6, 28);
+                    let _ = write!(spark_line, "{BOLD_CYAN}Load{RESET} ");
+                    render_cpu_sparkline(&self.cpu_history, cpu_spark_w, &mut spark_line);
+                    let _ = write!(
+                        spark_line,
+                        "  {DIM_GRAY}Up{RESET} {BOLD_WHITE}{uptime_str}{RESET}"
+                    );
+                }
+                write_box_row(out, &spark_line, inner_w);
+                lines_emitted += 1;
+            }
 
             write_box_bottom(out, cols);
             lines_emitted += 1;
@@ -128,7 +153,12 @@ impl TopState {
             write_box_top(out, &mem_title, BOLD_GREEN, cols);
             lines_emitted += 1;
 
-            let res_inner_w = (inner_w / 2).saturating_sub(7).clamp(24, 52);
+            let compact_mem = cols < 94;
+            let res_inner_w = if compact_mem {
+                (inner_w / 2).saturating_sub(8).clamp(14, 28)
+            } else {
+                (inner_w / 2).saturating_sub(7).clamp(24, 52)
+            };
 
             let mem_label = format!(
                 "{}/{}",
@@ -148,13 +178,23 @@ impl TopState {
                 res_inner_w,
                 &mut r1,
             );
-            let _ = write!(
-                r1,
-                "  {BOLD_CYAN}Domains:{RESET} {BOLD_WHITE}{}{RESET} visible, {BOLD_WHITE}{}{RESET} VCores ({BOLD_GREEN}{}{RESET} run)",
-                domains.len(),
-                cur.active_vcores,
-                cur.running_vcores
-            );
+            if compact_mem {
+                let _ = write!(
+                    r1,
+                    "  {BOLD_CYAN}Doms:{RESET} {BOLD_WHITE}{}{RESET} ({BOLD_WHITE}{}{RESET} VC, {BOLD_GREEN}{}{RESET} run)",
+                    domains.len(),
+                    cur.active_vcores,
+                    cur.running_vcores
+                );
+            } else {
+                let _ = write!(
+                    r1,
+                    "  {BOLD_CYAN}Domains:{RESET} {BOLD_WHITE}{}{RESET} visible, {BOLD_WHITE}{}{RESET} VCores ({BOLD_GREEN}{}{RESET} run)",
+                    domains.len(),
+                    cur.active_vcores,
+                    cur.running_vcores
+                );
+            }
             write_box_row(out, &r1, inner_w);
             lines_emitted += 1;
 
@@ -167,11 +207,19 @@ impl TopState {
             let traps_per_sec = compute_traps_per_sec(cur, prev);
             let mut r2 = String::with_capacity(cols + 96);
             render_slab_bar(cur, &slb_label, res_inner_w, &mut r2);
-            let _ = write!(
-                r2,
-                "  {BOLD_CYAN}Rings:{RESET} {BOLD_WHITE}{}{RESET} │ {BOLD_CYAN}SQPOLL:{RESET} {BOLD_WHITE}{}{RESET} ({BOLD_GREEN}{ops_per_sec}/s{RESET}) │ {BOLD_CYAN}Traps:{RESET} {BOLD_WHITE}{}{RESET} ({traps_per_sec}/s)",
-                cur.active_rings, cur.sqpoll_total_ops, cur.trap_total_count
-            );
+            if compact_mem {
+                let _ = write!(
+                    r2,
+                    "  {BOLD_CYAN}Rings:{RESET}{BOLD_WHITE}{}{RESET} {BOLD_CYAN}SQP:{RESET}{BOLD_WHITE}{}{RESET}({BOLD_GREEN}{ops_per_sec}/s{RESET}) {BOLD_CYAN}Tr:{RESET}{}",
+                    cur.active_rings, cur.sqpoll_total_ops, cur.trap_total_count
+                );
+            } else {
+                let _ = write!(
+                    r2,
+                    "  {BOLD_CYAN}Rings:{RESET} {BOLD_WHITE}{}{RESET} │ {BOLD_CYAN}SQPOLL:{RESET} {BOLD_WHITE}{}{RESET} ({BOLD_GREEN}{ops_per_sec}/s{RESET}) │ {BOLD_CYAN}Traps:{RESET} {BOLD_WHITE}{}{RESET} ({traps_per_sec}/s)",
+                    cur.active_rings, cur.sqpoll_total_ops, cur.trap_total_count
+                );
+            }
             write_box_row(out, &r2, inner_w);
             lines_emitted += 1;
 
@@ -189,12 +237,21 @@ impl TopState {
                 res_inner_w,
                 &mut r3,
             );
-            let _ = write!(
-                r3,
-                "  {BOLD_CYAN}IOMMU:{RESET} {BOLD_GREEN}{}{RESET} ({} doms) │ {BOLD_CYAN}Uptime:{RESET} {BOLD_WHITE}{uptime_str}{RESET}",
-                iommu_kind_name(cur.iommu_kind),
-                cur.iommu_domains,
-            );
+            if compact_mem {
+                let _ = write!(
+                    r3,
+                    "  {BOLD_CYAN}IOMMU:{RESET}{BOLD_GREEN}{}{RESET}({}d) {BOLD_CYAN}Up:{RESET}{BOLD_WHITE}{uptime_str}{RESET}",
+                    iommu_kind_name(cur.iommu_kind),
+                    cur.iommu_domains,
+                );
+            } else {
+                let _ = write!(
+                    r3,
+                    "  {BOLD_CYAN}IOMMU:{RESET} {BOLD_GREEN}{}{RESET} ({} doms) │ {BOLD_CYAN}Uptime:{RESET} {BOLD_WHITE}{uptime_str}{RESET}",
+                    iommu_kind_name(cur.iommu_kind),
+                    cur.iommu_domains,
+                );
+            }
             write_box_row(out, &r3, inner_w);
             lines_emitted += 1;
 
@@ -237,7 +294,7 @@ impl TopState {
             let help_lines = if self.show_help { 5 } else { 0 };
             let footer_lines = 1; // hotkey/status bar
             let chrome_lines = lines_emitted + 3 + inspector_lines + help_lines + footer_lines;
-            let max_rows = self.term_rows.saturating_sub(chrome_lines).max(3);
+            let max_rows = rows.saturating_sub(chrome_lines).max(1);
 
             if self.selected_idx < self.scroll_offset {
                 self.scroll_offset = self.selected_idx;
@@ -262,10 +319,27 @@ impl TopState {
             );
             write_box_top(out, &dom_title, BOLD_WHITE, cols);
 
-            let hdr = format!(
-                " {BOLD_WHITE}{:<5} {:<4} {:<14} {:<9} {:<7} {:>8} {:>7} {:>6} {:<15}{RESET}",
-                "CAP", "ID", "ALIAS", "TIER", "STATE", "SQES", "TRAPS", "FAULTS", "QUOTA"
-            );
+            let wide_table = cols >= 90;
+            let compact_alias_w = inner_w.saturating_sub(54).clamp(10, 18);
+            let hdr = if wide_table {
+                format!(
+                    " {BOLD_WHITE}{:<5} {:<4} {:<14} {:<9} {:<7} {:>8} {:>7} {:>6} {:<15}{RESET}",
+                    "CAP", "ID", "ALIAS", "TIER", "STATE", "SQES", "TRAPS", "FAULTS", "QUOTA"
+                )
+            } else {
+                format!(
+                    " {BOLD_WHITE}{:<4} {:<aw$} {:<4} {:<4} {:>7} {:>6} {:>4} {:<13}{RESET}",
+                    "ID",
+                    "ALIAS",
+                    "TIER",
+                    "STAT",
+                    "SQES",
+                    "TRAPS",
+                    "FLT",
+                    "QUOTA",
+                    aw = compact_alias_w
+                )
+            };
             write_box_row(out, &hdr, inner_w);
 
             if visible.is_empty() {
@@ -292,6 +366,12 @@ impl TopState {
                     let cap_s = format!("@{}", d.cap_id);
                     let id_s = format!("#{}", d.domain_id);
                     let tier_s = trust_tier_name(d.trust_tier);
+                    let tier_short = match d.trust_tier {
+                        TrustTier::Kernel => "KRN",
+                        TrustTier::System => "SYS",
+                        TrustTier::User => "USR",
+                        TrustTier::Untrusted => "UNT",
+                    };
                     let state_s = domain_state_name(d.state);
                     let faults = d.faults_inline.saturating_add(d.faults_pager);
                     let quota_s = format!(
@@ -313,18 +393,49 @@ impl TopState {
                         TrustTier::Untrusted => YELLOW,
                     };
 
-                    let row_str = if is_sel {
-                        format!(
-                            "\x1b[7m▶{:<5} {:<4} {:<14} {:<9} {:<7} {:>8} {:>7} {:>6} {:<15}{tap_s}\x1b[0m",
-                            cap_s, id_s, alias_disp, tier_s, state_s, d.sqes_processed,
-                            d.ring_enters, faults, quota_s
-                        )
+                    let row_str = if wide_table {
+                        if is_sel {
+                            format!(
+                                "\x1b[7m▶{:<5} {:<4} {:<14} {:<9} {:<7} {:>8} {:>7} {:>6} {:<15}{tap_s}\x1b[0m",
+                                cap_s, id_s, alias_disp, tier_s, state_s, d.sqes_processed,
+                                d.ring_enters, faults, quota_s
+                            )
+                        } else {
+                            format!(
+                                " {BOLD_CYAN}{:<5}{RESET} {DIM_GRAY}{:<4}{RESET} {BOLD_WHITE}{:<14}{RESET} {tier_color}{:<9}{RESET} {state_color}{:<7}{RESET} {:>8} {:>7} {:>6} {DIM_GRAY}{:<15}{RESET}{BOLD_MAGENTA}{tap_s}{RESET}",
+                                cap_s, id_s, alias_disp, tier_s, state_s, d.sqes_processed,
+                                d.ring_enters, faults, quota_s
+                            )
+                        }
                     } else {
-                        format!(
-                            " {BOLD_CYAN}{:<5}{RESET} {DIM_GRAY}{:<4}{RESET} {BOLD_WHITE}{:<14}{RESET} {tier_color}{:<9}{RESET} {state_color}{:<7}{RESET} {:>8} {:>7} {:>6} {DIM_GRAY}{:<15}{RESET}{BOLD_MAGENTA}{tap_s}{RESET}",
-                            cap_s, id_s, alias_disp, tier_s, state_s, d.sqes_processed,
-                            d.ring_enters, faults, quota_s
-                        )
+                        let alias_fit = truncate_chars(&alias_disp, compact_alias_w);
+                        if is_sel {
+                            format!(
+                                "\x1b[7m▶{:<4} {:<aw$} {:<4} {:<4} {:>7} {:>6} {:>4} {:<13}{tap_s}\x1b[0m",
+                                id_s,
+                                alias_fit,
+                                tier_short,
+                                state_s,
+                                d.sqes_processed,
+                                d.ring_enters,
+                                faults,
+                                quota_s,
+                                aw = compact_alias_w
+                            )
+                        } else {
+                            format!(
+                                " {DIM_GRAY}{:<4}{RESET} {BOLD_WHITE}{:<aw$}{RESET} {tier_color}{:<4}{RESET} {state_color}{:<4}{RESET} {:>7} {:>6} {:>4} {DIM_GRAY}{:<13}{RESET}{BOLD_MAGENTA}{tap_s}{RESET}",
+                                id_s,
+                                alias_fit,
+                                tier_short,
+                                state_s,
+                                d.sqes_processed,
+                                d.ring_enters,
+                                faults,
+                                quota_s,
+                                aw = compact_alias_w
+                            )
+                        }
                     };
                     write_box_row(out, &row_str, inner_w);
                 }
@@ -404,44 +515,59 @@ impl TopState {
             write_box_bottom(out, cols);
         }
 
-        // 6. Bottom Status / Action Bar.
-        if let Some((cap_id, ref alias)) = self.confirm_revoke {
-            let _ = write!(
-                out,
-                "{BOLD_RED}Revoke domain '{alias}' (@{})? Press [y] to confirm or any key to cancel{RESET}\x1b[K",
+        // 6. Bottom Status / Action Bar (strictly clipped to `cols - 1` so it never wraps
+        //    onto an extra row and scrolls the CPU panel off-screen).
+        let footer = if let Some((cap_id, ref alias)) = self.confirm_revoke {
+            format!(
+                "{BOLD_RED}Revoke domain '{alias}' (@{})? Press [y] to confirm or any key to cancel{RESET}",
                 cap_id.raw()
-            );
+            )
         } else if self.filter_mode {
-            let _ = write!(
-                out,
-                "{BOLD_CYAN}Filter:{RESET} {}█  {DIM_GRAY}(Enter/Esc finish, Ctrl+U clear){RESET}\x1b[K",
+            format!(
+                "{BOLD_CYAN}Filter:{RESET} {}█  {DIM_GRAY}(Enter/Esc finish, Ctrl+U clear){RESET}",
                 self.filter_text
-            );
+            )
         } else if let Some(ref notice) = self.status_notice {
-            let _ = write!(out, "{YELLOW}{notice}{RESET}\x1b[K");
+            format!("{YELLOW}{notice}{RESET}")
         } else if domains.is_empty() {
-            let _ = write!(
-                out,
-                "{DIM_GRAY}p Pause  ± Rate ({}ms)  ? Help  q Quit ({cols}×{}){RESET}\x1b[K",
+            format!(
+                "{DIM_GRAY}p Pause  ± Rate ({}ms)  ? Help  q Quit ({cols}×{rows}){RESET}",
                 self.refresh_ms(),
-                self.term_rows
-            );
-        } else {
-            let _ = write!(
-                out,
-                "{DIM_GRAY}↑↓/jk Sel  Enter Insp  s Sort  r Rev  t Tree  / Filt  p Pause  ± {}ms  K Kill  ? Help  q Quit{RESET}\x1b[K",
+            )
+        } else if cols < 96 {
+            format!(
+                "{DIM_GRAY}↑↓ Sel  Enter Insp  s Sort  / Filt  p Pause  ±{}ms  K Kill  ? Help  q Quit{RESET}",
                 self.refresh_ms()
-            );
-        }
-        // Clear any leftover rows from taller previous frames (flicker-free!).
-        out.push_str("\x1b[J");
+            )
+        } else {
+            format!(
+                "{DIM_GRAY}↑↓/jk Sel  Enter Insp  s Sort  r Rev  t Tree  / Filt  p Pause  ± {}ms  K Kill  ? Help  q Quit{RESET}",
+                self.refresh_ms()
+            )
+        };
+        write_truncated_ansi(out, &footer, cols.saturating_sub(1));
+        out.push_str(RESET);
+        out.push_str("\x1b[K\x1b[J");
     }
 }
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn write_box_top(out: &mut String, title: &str, color: &str, total_cols: usize) {
-    let title_chars = title.chars().count();
     let inner = total_cols.saturating_sub(2);
-    let _ = write!(out, "{DIM_GRAY}╭─{RESET}{color}{title}{RESET}{DIM_GRAY}");
+    let max_title = inner.saturating_sub(1);
+    let title_fit = truncate_chars(title, max_title);
+    let title_chars = title_fit.chars().count();
+    let _ = write!(out, "{DIM_GRAY}╭─{RESET}{color}{title_fit}{RESET}{DIM_GRAY}");
     let dashes = inner.saturating_sub(title_chars + 1);
     for _ in 0..dashes {
         out.push('─');

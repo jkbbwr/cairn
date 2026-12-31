@@ -18,7 +18,7 @@ use crate::format::{
 };
 use crate::meta::{
     AUDIT_UNSEALED_KEY, AUDIT_UNSEALED_VAL, AutoMetaContext, ERR_AMBIGUOUS, PolicyMode,
-    ScopedCandidate, is_reserved_sys_key, is_valid_space, sha256_prefix16, sniff_kind_and_format,
+    ScopedCandidate, is_reserved_sys_key, is_valid_space, sniff_kind_and_format,
     stamp_auto_metadata, upsert_single_tag,
 };
 
@@ -185,6 +185,9 @@ pub struct CairnStore<B: BlockDevice> {
     /// referenced data extents). Never overwritten during CoW allocation.
     snapshot_pins: BlockBitmap,
     checksum_reads: u64,
+    /// Incremental streaming SHA-256 cache `(obj_id, generation, hasher)` to avoid
+    /// full-object disk reads and re-hashing on sequential `append_with_ts` streams.
+    append_sha_cache: Option<(ObjId, u64, cairn_crypto::Sha256)>,
 }
 
 impl<B: BlockDevice> CairnStore<B> {
@@ -242,6 +245,7 @@ impl<B: BlockDevice> CairnStore<B> {
             snapshots: Vec::new(),
             snapshot_pins: BlockBitmap::new(total_blocks),
             checksum_reads: 0,
+            append_sha_cache: None,
         })
     }
 
@@ -299,6 +303,7 @@ impl<B: BlockDevice> CairnStore<B> {
                         snapshots,
                         snapshot_pins,
                         checksum_reads,
+                        append_sha_cache: None,
                     });
                 }
                 Err(e) => {
@@ -547,15 +552,28 @@ impl<B: BlockDevice> CairnStore<B> {
             };
 
         let ciphertext = encrypt_object_payload(dek, target_id, target_gen, nonce, plaintext);
-        self.put_named(name, extra_tags, &ciphertext)
+        let gen_str = alloc::format!("{target_gen}");
+        let mut tags_with_enc_gen: Vec<(&str, &str)> = Vec::with_capacity(extra_tags.len() + 1);
+        for &(k, v) in extra_tags {
+            if k != "enc_gen" {
+                tags_with_enc_gen.push((k, v));
+            }
+        }
+        tags_with_enc_gen.push(("enc_gen", gen_str.as_str()));
+        self.put_named(name, &tags_with_enc_gen, &ciphertext)
     }
 
     /// Reads object `id`, verifies its CRC32C extents, and decrypts/authenticates its payload
-    /// under `dek` using the object's stored `(id, generation)` as AES-256-GCM AAD.
+    /// under `dek` using the object's stored `(id, enc_gen)` (falling back to `meta.generation`
+    /// for pre-`enc_gen` encrypted objects) as AES-256-GCM AAD.
     pub fn read_encrypted(&mut self, dek: &Dek, id: ObjId) -> Result<Vec<u8>, i64> {
-        let generation = self.meta(id)?.generation;
+        let meta = self.meta(id)?;
+        let enc_gen = meta
+            .tag_value("enc_gen")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(meta.generation);
         let ciphertext = self.read_all(id)?;
-        decrypt_object_payload(dek, id, generation, &ciphertext)
+        decrypt_object_payload(dek, id, enc_gen, &ciphertext)
     }
 
     /// Returns the ID of an existing object matching all `tags` (when non-empty), or creates a
@@ -663,13 +681,9 @@ impl<B: BlockDevice> CairnStore<B> {
         self.seal(id)
     }
 
-    /// Returns immutable metadata for object `id`.
+    /// Returns immutable metadata for object `id` in O(log N) via binary search.
     pub fn meta(&self, id: ObjId) -> Result<&ObjMeta, i64> {
-        self.objects
-            .iter()
-            .find(|o| o.meta.id == id)
-            .map(|o| &o.meta)
-            .ok_or(errno::ERR_INVAL)
+        self.find_record(id).map(|o| &o.meta)
     }
 
     /// Returns all objects matching every `(key, val)` filter. An empty filter returns all objects.
@@ -682,17 +696,43 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Reads the entire contents of object `id`, verifying CRC32C checksums on every extent.
+    /// Reads each extent directly into `out` without per-extent intermediate `Vec` copies.
     pub fn read_all(&mut self, id: ObjId) -> Result<Vec<u8>, i64> {
         let (size, extents) = {
             let rec = self.find_record(id)?;
             (rec.meta.size as usize, rec.extents.clone())
         };
 
-        let mut out = Vec::with_capacity(size);
+        let mut max_needed = size;
+        let mut cursor = 0usize;
         for ext in &extents {
-            let ext_buf = self.read_and_verify_extent(ext)?;
-            out.extend_from_slice(&ext_buf[..ext.byte_len as usize]);
+            let aligned = (ext.block_count as usize)
+                .checked_mul(BLOCK_SIZE)
+                .ok_or(errno::ERR_OVERFLOW)?;
+            let end = cursor.checked_add(aligned).ok_or(errno::ERR_OVERFLOW)?;
+            if end > max_needed {
+                max_needed = end;
+            }
+            cursor = cursor.saturating_add(ext.byte_len as usize);
         }
+
+        let mut out = vec![0u8; max_needed];
+        let mut pos = 0usize;
+        for ext in &extents {
+            let aligned = (ext.block_count as usize) * BLOCK_SIZE;
+            let dst_slice = &mut out[pos..pos + aligned];
+            let lba = ext
+                .start_block
+                .checked_mul(SECTORS_PER_BLOCK)
+                .ok_or(errno::ERR_OVERFLOW)?;
+            self.blk.read_sectors(lba, dst_slice)?;
+            self.checksum_reads = self.checksum_reads.saturating_add(1);
+            if crc32c(dst_slice) != ext.data_crc32c {
+                return Err(errno::ERR_INVAL);
+            }
+            pos += ext.byte_len as usize;
+        }
+        out.truncate(pos.min(size));
         Ok(out)
     }
 
@@ -898,14 +938,34 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut tx_used = self.build_pinned_bitmap();
         let mut cursor = self.sb.alloc_cursor;
 
-        // If `sha256` tag is present, compute the new full digest before committing so we do
-        // only ONE catalog write + flush instead of two.
-        let digest = if has_sha256 {
-            let mut full = self.read_all(id)?;
-            full.extend_from_slice(data);
-            Some(sha256_prefix16(&full))
+        let cur_gen = self.objects[idx].meta.generation;
+        let next_gen = cur_gen.checked_add(1).ok_or(errno::ERR_OVERFLOW)?;
+
+        // If `sha256` tag is present, advance the cached incremental `Sha256` state in O(data.len())
+        // instead of re-reading and re-hashing the entire object from byte 0 on every append.
+        let (digest, next_hasher) = if has_sha256 {
+            let mut hasher = match self.append_sha_cache.take() {
+                Some((cid, cgen, h)) if cid == id && cgen == cur_gen => h,
+                _ => {
+                    let mut h = cairn_crypto::Sha256::new();
+                    for ext in &existing_extents {
+                        let ext_buf = self.read_and_verify_extent(ext)?;
+                        h.update(&ext_buf[..ext.byte_len as usize]);
+                    }
+                    h
+                }
+            };
+            hasher.update(data);
+            let final_digest = hasher.clone().finalize();
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(16);
+            for &byte in &final_digest[..8] {
+                hex.push(HEX[(byte >> 4) as usize] as char);
+                hex.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+            (Some(hex), Some(hasher))
         } else {
-            None
+            (None, None)
         };
 
         let mut updated_extents = existing_extents;
@@ -944,11 +1004,7 @@ impl<B: BlockDevice> CairnStore<B> {
         let obj = &mut new_objects[idx];
         obj.extents = updated_extents;
         obj.meta.size = new_size;
-        obj.meta.generation = obj
-            .meta
-            .generation
-            .checked_add(1)
-            .ok_or(errno::ERR_OVERFLOW)?;
+        obj.meta.generation = next_gen;
         if has_updated_ns {
             upsert_single_tag(&mut obj.meta.tags, "updated_ns", format!("{now_ns}"));
         }
@@ -956,7 +1012,11 @@ impl<B: BlockDevice> CairnStore<B> {
             upsert_single_tag(&mut obj.meta.tags, "sha256", d);
         }
 
-        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)
+        self.commit_catalog(new_objects, self.sb.next_obj_id, &mut tx_used, &mut cursor)?;
+        if let Some(h) = next_hasher {
+            self.append_sha_cache = Some((id, next_gen, h));
+        }
+        Ok(())
     }
 
     /// Atomically applies a batch of tag additions and removals to object `id` in a single
@@ -969,7 +1029,11 @@ impl<B: BlockDevice> CairnStore<B> {
     ) -> Result<(), i64> {
         for &(k, v) in adds {
             validate_tag_kv(k, v)?;
-            if matches!(k, "sealed" | "encrypted") || k == AUDIT_UNSEALED_KEY {
+            if matches!(
+                k,
+                "sealed" | "encrypted" | "enc_gen" | "sha256" | "created_ns" | "updated_ns"
+            ) || k == AUDIT_UNSEALED_KEY
+            {
                 return Err(errno::ERR_PERM);
             }
             if k == "space" && !is_valid_space(v) {
@@ -980,12 +1044,17 @@ impl<B: BlockDevice> CairnStore<B> {
             }
         }
         for &(k, _) in removes {
-            if matches!(k, "sealed" | "encrypted") || k == AUDIT_UNSEALED_KEY {
+            if matches!(
+                k,
+                "sealed" | "encrypted" | "enc_gen" | "sha256" | "created_ns" | "updated_ns"
+            ) || k == AUDIT_UNSEALED_KEY
+            {
                 return Err(errno::ERR_PERM);
             }
         }
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
 
@@ -1060,17 +1129,25 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Attaches tag `(key, val)` to object `id` (idempotent if already present).
-    /// Rejects sealed objects and direct mutations of `"sealed"` with `errno::ERR_PERM`.
+    /// Rejects sealed objects, audit-protected objects, and internal integrity tags with `ERR_PERM`.
     pub fn add_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
         validate_tag_kv(key, val)?;
-        if key == "sealed" || key == AUDIT_UNSEALED_KEY {
+        if matches!(
+            key,
+            "sealed" | "encrypted" | "enc_gen" | "sha256" | "created_ns" | "updated_ns"
+        ) || key == AUDIT_UNSEALED_KEY
+        {
             return Err(errno::ERR_PERM);
         }
         if key == "space" && !is_valid_space(val) {
             return Err(errno::ERR_INVAL);
         }
+        if key == "name" && val.is_empty() {
+            return Err(errno::ERR_INVAL);
+        }
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
         if self.objects[idx].meta.has_tag(key, val) {
@@ -1082,11 +1159,27 @@ impl<B: BlockDevice> CairnStore<B> {
 
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
-        if key == "space" {
-            upsert_single_tag(&mut obj.meta.tags, "space", val);
+        if key == "space" || key == "name" {
+            upsert_single_tag(&mut obj.meta.tags, key, val);
         } else {
             obj.meta.tags.push(Tag::new(key, val));
         }
+        if let Some(new_name) = new_objects[idx].meta.name() {
+            let new_owner = new_objects[idx].meta.owner();
+            let new_space = new_objects[idx].meta.space();
+            let new_kind = new_objects[idx].meta.kind();
+            let collides = new_objects.iter().enumerate().any(|(i, other)| {
+                i != idx
+                    && other.meta.name() == Some(new_name)
+                    && other.meta.owner() == new_owner
+                    && other.meta.space() == new_space
+                    && other.meta.kind() == new_kind
+            });
+            if collides {
+                return Err(errno::ERR_DUP_SLOT);
+            }
+        }
+        let obj = &mut new_objects[idx];
         obj.meta.generation = obj
             .meta
             .generation
@@ -1097,13 +1190,18 @@ impl<B: BlockDevice> CairnStore<B> {
     }
 
     /// Removes tag `(key, val)` from object `id` (idempotent if absent).
-    /// Rejects sealed objects and direct mutations of `"sealed"` with `errno::ERR_PERM`.
+    /// Rejects sealed objects, audit-protected objects, and internal integrity tags with `ERR_PERM`.
     pub fn remove_tag(&mut self, id: ObjId, key: &str, val: &str) -> Result<(), i64> {
-        if key == "sealed" || key == AUDIT_UNSEALED_KEY {
+        if matches!(
+            key,
+            "sealed" | "encrypted" | "enc_gen" | "sha256" | "created_ns" | "updated_ns"
+        ) || key == AUDIT_UNSEALED_KEY
+        {
             return Err(errno::ERR_PERM);
         }
         let idx = self.find_record_index(id)?;
-        if self.objects[idx].meta.sealed {
+        if self.objects[idx].meta.sealed || Self::is_audit_mutation_blocked(&self.objects[idx].meta)
+        {
             return Err(errno::ERR_PERM);
         }
         if !self.objects[idx].meta.has_tag(key, val) {
@@ -1509,10 +1607,10 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut new_objects = self.objects.clone();
         let obj = &mut new_objects[idx];
         for &(k, v) in extra_tags {
-            if k == "name" {
+            if k == "name" || k == "sealed" || k == AUDIT_UNSEALED_KEY {
                 continue;
             }
-            if is_reserved_sys_key(k) || matches!(k, "space" | "schema" | "encrypted") {
+            if is_reserved_sys_key(k) || matches!(k, "space" | "schema" | "encrypted" | "enc_gen") {
                 upsert_single_tag(&mut obj.meta.tags, k, v);
             } else if !obj.meta.has_tag(k, v) {
                 obj.meta.tags.push(Tag::new(k, v));
@@ -1579,9 +1677,13 @@ impl<B: BlockDevice> CairnStore<B> {
         let mut pos = 0usize;
         let total_blocks = self.sb.total_blocks;
 
+        // Cap each single extent strictly below 4 GiB so `Extent::block_count` and
+        // `Extent::byte_len` (`u32`) can never silently truncate on multi-GiB objects.
+        const MAX_EXTENT_BLOCKS: u64 = (u32::MAX as usize / BLOCK_SIZE) as u64;
+
         while pos < data.len() {
             let remaining_bytes = data.len() - pos;
-            let needed_blocks = remaining_bytes.div_ceil(BLOCK_SIZE) as u64;
+            let needed_blocks = (remaining_bytes.div_ceil(BLOCK_SIZE) as u64).min(MAX_EXTENT_BLOCKS);
             let (start_block, run_blocks) =
                 alloc_run(tx_used, cursor, total_blocks, needed_blocks)?;
 
@@ -1663,6 +1765,9 @@ impl<B: BlockDevice> CairnStore<B> {
 
         self.sb = new_sb;
         self.objects = new_objects;
+        // Invalidate incremental append SHA cache on any catalog commit (append_with_ts re-populates it
+        // immediately after commit_catalog succeeds, so rollback/write_all/delete can never go stale).
+        self.append_sha_cache = None;
         Ok(())
     }
 }
@@ -1945,6 +2050,7 @@ fn write_blocks<B: BlockDevice>(blk: &mut B, start_block: u64, data: &[u8]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::sha256_prefix16;
     use cairn_fs::BlockReader;
 
     /// In-memory 512-byte sector block device for host unit tests.
@@ -2078,7 +2184,7 @@ mod tests {
         assert_eq!(store.read_at(id, 0, &mut buf), Err(errno::ERR_INVAL));
 
         // Also test superblock corruption recovery: corrupt the latest superblock, verify
-        // mount transparently falls back to the previous valid txg superblock!
+        // mount falls back to the previous valid txg superblock.
         let latest_slot = (store.sb.txg % 2) as usize;
         let mut dev = store.into_inner();
         dev.flip_bit(latest_slot * BLOCK_SIZE + 20, 0);
@@ -2240,7 +2346,7 @@ mod tests {
         assert_eq!(store.read_all(data).unwrap(), vec![0xAB; 6000]);
         assert!(store.meta(extra).is_err());
 
-        // Verify rollback survives remount and snapshot remains intact for future rollbacks!
+        // Verify rollback survives remount and snapshot remains intact for future rollbacks.
         let dev = store.into_inner();
         let mut store = CairnStore::mount(dev).expect("remount after rollback");
         assert_eq!(store.read_to_string(cfg).unwrap(), "mode = safe");
@@ -2270,7 +2376,7 @@ mod tests {
         store.delete(pinned_id).expect("delete golden from live");
 
         // Repeatedly allocate, overwrite, and delete 16-block (64 KiB) objects for 40 cycles
-        // (total written = 2.5 MiB on a 256 KiB disk!). Must never run out of space.
+        // (total written = 2.5 MiB on a 256 KiB disk). Must not run out of space.
         for round in 0u8..40 {
             let blob = vec![round.wrapping_add(1); 16 * BLOCK_SIZE];
             let id = store
@@ -2280,7 +2386,7 @@ mod tests {
             store.delete(id).expect("delete ephemeral");
         }
 
-        // Roll back to "golden" and verify every single byte & CRC32C is untouched!
+        // Roll back to "golden" and verify every byte and CRC32C is untouched.
         store.rollback("golden").expect("rollback golden");
         assert_eq!(store.read_all(pinned_id).unwrap(), pinned_payload);
 
@@ -2334,7 +2440,7 @@ mod tests {
 
     #[test]
     fn delete_snapshot_mark_and_sweep_gc_reclaims_unreferenced_blocks() {
-        // 64-block (256 KiB) volume makes reclaimed capacity immediately observable!
+        // 64-block (256 KiB) volume makes reclaimed capacity immediately observable.
         let dev = MemBlockDevice::with_blocks(64);
         let mut store = CairnStore::format(dev).expect("format");
 
@@ -2371,7 +2477,7 @@ mod tests {
         assert_eq!(store.delete_snapshot("nonexistent"), Err(errno::ERR_INVAL));
 
         // Delete snap1: MUST reclaim ephemeral_v1 (12) + mutated_v1 (10) + snap1 catalog (1) = 23 blocks,
-        // while keeping shared_data (live + snap2), mutated_v2 (snap2), and mutated_v3 (live)!
+        // while keeping shared_data (live + snap2), mutated_v2 (snap2), and mutated_v3 (live).
         let reclaimed = store.delete_snapshot("snap1").expect("delete snap1");
         assert_eq!(reclaimed, 23);
         assert_eq!(store.stats().used_blocks, used_before - 23);
@@ -2382,7 +2488,7 @@ mod tests {
         assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
         assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
 
-        // Allocate a large 20-block object that ONLY fits because snap1's 23 blocks were reclaimed!
+        // Allocate a 20-block object that only fits because snap1's 23 blocks were reclaimed.
         let big_new: Vec<u8> = (0..(20 * BLOCK_SIZE)).map(|i| ((i * 29 + 4) & 0xFF) as u8).collect();
         let big_id = store
             .put_named("reused.bin", &[], &big_new)
@@ -2391,7 +2497,7 @@ mod tests {
         assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
         assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
 
-        // Remount and verify both live state and remaining snapshot "snap2" survive bit-for-bit!
+        // Remount and verify both live state and remaining snapshot "snap2" survive bit-for-bit.
         let dev = store.into_inner();
         let mut store = CairnStore::mount(dev).expect("remount after delete_snapshot");
         assert_eq!(store.list_snapshots().len(), 1);
@@ -2400,7 +2506,7 @@ mod tests {
         assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v3);
         assert_eq!(store.read_all(big_id).unwrap(), big_new);
 
-        // Roll back to snap2: shared_data and mutated_v2 MUST be bit-for-bit untouched!
+        // Roll back to snap2: shared_data and mutated_v2 must be bit-for-bit untouched.
         store.rollback("snap2").expect("rollback snap2");
         assert_eq!(store.read_all(shared_id).unwrap(), shared_data);
         assert_eq!(store.read_all(mutated_id).unwrap(), mutated_v2);
@@ -2408,7 +2514,7 @@ mod tests {
 
         // Delete snap2 right after rolling back to it: live catalog is freshly persisted and
         // live objects remain intact while snap2 is removed (0 data blocks reclaimed because
-        // all of snap2's data blocks are currently live!).
+        // all of snap2's data blocks are currently live).
         let reclaimed_after_rb = store.delete_snapshot("snap2").expect("delete snap2");
         assert_eq!(reclaimed_after_rb, 0);
         assert!(store.list_snapshots().is_empty());
@@ -2447,7 +2553,7 @@ mod tests {
         store.delete(id).expect("delete after unseal");
         assert!(store.meta(id).is_err());
 
-        // Rolling back to the pre-unseal snapshot restores the original sealed state!
+        // Rolling back to the pre-unseal snapshot restores the original sealed state.
         store.rollback("while-sealed").expect("rollback");
         let restored = store.meta(id).unwrap();
         assert!(restored.sealed);
@@ -2560,7 +2666,7 @@ mod tests {
         assert_eq!(store.get_by_id(proj_id).unwrap(), b"project v2");
         assert_eq!(store.get_by_id(other_id).unwrap(), b"other notes");
 
-        // Ambiguity candidates include the `space` label!
+        // Ambiguity candidates include the `space` label.
         let cands = store.find_candidates_by_name("notes");
         assert_eq!(cands.len(), 3);
         assert!(cands.iter().any(|c| c.id == proj_id && c.space == "myproject"));
@@ -2628,7 +2734,7 @@ mod tests {
         let videos = store.query(&[("kind", "video")]);
         assert_eq!(videos.len(), 2);
 
-        // Custom open kind (e.g. `font` / `save`) accepted seamlessly.
+        // Custom open kind (e.g. `font` / `save`) is accepted.
         let save_id = store
             .put_scoped("alice", "save", "slot1", &[], &[0x00, 0x01, 0x02], 300)
             .expect("custom open kind");
@@ -2673,7 +2779,7 @@ mod tests {
         assert!(!m1.sealed);
         assert!(m1.has_tag("topic", "rust"));
 
-        // Update advances updated_ns & sha256 while preserving created_ns!
+        // Update advances updated_ns & sha256 while preserving created_ns.
         let payload2 = b"version two with more bytes";
         let id2 = store
             .put_scoped("alice", "doc", "readme", &spoof_tags, payload2, 2_500_000)
@@ -2737,7 +2843,7 @@ mod tests {
             )
             .expect("config with schema");
         let cfg_meta = store.meta(cfg_id).unwrap();
-        assert_eq!(cfg_meta.tier(), Some("admin")); // non-admin cannot downgrade!
+        assert_eq!(cfg_meta.tier(), Some("admin")); // non-admin cannot downgrade
         assert_eq!(cfg_meta.schema(), Some("sshd.v1"));
 
         // PolicyMode::Strict via `put_with_context` also rejects `kind:config` without `schema`.
@@ -2789,7 +2895,7 @@ mod tests {
             store.put_scoped("auditd", "audit", "boot.log", &[], b"wiped\n", 50),
             Err(errno::ERR_PERM)
         );
-        // Append succeeds!
+        // Append succeeds.
         store.append_with_ts(audit_id, b"ev2\n", 55).expect("append audit");
         assert_eq!(store.get_by_id(audit_id).unwrap(), b"ev1\nev2\n");
 
@@ -2822,5 +2928,64 @@ mod tests {
         assert_eq!(store.meta(bin_id).unwrap().tier(), Some("admin"));
         assert_eq!(store.meta(pkg_id).unwrap().kind(), Some("pkg"));
         assert_eq!(store.meta(pkg_id).unwrap().tier(), Some("admin"));
+    }
+
+    #[test]
+    fn encrypted_object_survives_tag_edit_and_seal_and_audit_blocks_mutations() {
+        let dev = MemBlockDevice::with_blocks(256);
+        let mut store = CairnStore::format(dev).expect("format");
+        let dek = Dek::from_bytes([0x5Au8; 32]);
+
+        let id = store
+            .put_named_encrypted(
+                "vault.bin",
+                &[("tag", "v1")],
+                &dek,
+                &[0x11u8; NONCE_LEN],
+                b"top-secret-payload",
+            )
+            .expect("put encrypted");
+        assert_eq!(store.read_encrypted(&dek, id).unwrap(), b"top-secret-payload");
+
+        // Tag edits, seal, and unseal bump `meta.generation`, but `enc_gen` preserves AAD.
+        store.add_tag(id, "env", "prod").expect("add_tag");
+        assert_eq!(store.read_encrypted(&dek, id).unwrap(), b"top-secret-payload");
+        store.remove_tag(id, "tag", "v1").expect("remove_tag");
+        assert_eq!(store.read_encrypted(&dek, id).unwrap(), b"top-secret-payload");
+        store.seal(id).expect("seal");
+        assert_eq!(store.read_encrypted(&dek, id).unwrap(), b"top-secret-payload");
+        store.unseal(id).expect("unseal");
+        assert_eq!(store.read_encrypted(&dek, id).unwrap(), b"top-secret-payload");
+
+        // Internal engine integrity tags cannot be tampered via direct tag mutation helpers.
+        assert_eq!(
+            store.add_tag(id, "unsealed_by", "admin"),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(store.add_tag(id, "sha256", "deadbeef"), Err(errno::ERR_PERM));
+        assert_eq!(store.add_tag(id, "enc_gen", "999"), Err(errno::ERR_PERM));
+        assert_eq!(store.add_tag(id, "sealed", "false"), Err(errno::ERR_PERM));
+
+        // Audit objects must reject tag mutation, overwrite, write_at, update, and delete.
+        let audit_id = store
+            .put_scoped("auditd", "audit", "immutable.log", &[], b"line1\n", 10)
+            .expect("create audit");
+        assert_eq!(store.add_tag(audit_id, "tag", "x"), Err(errno::ERR_PERM));
+        assert_eq!(store.remove_tag(audit_id, "kind", "audit"), Err(errno::ERR_PERM));
+        assert_eq!(
+            store.edit_tags(audit_id, &[("tag", "x")], &[]),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(store.write_at(audit_id, 0, b"nope"), Err(errno::ERR_PERM));
+        assert_eq!(
+            store.update(audit_id, |b| {
+                b.clear();
+                Ok(())
+            }),
+            Err(errno::ERR_PERM)
+        );
+        assert_eq!(store.delete(audit_id), Err(errno::ERR_PERM));
+        store.append(audit_id, b"line2\n").expect("audit append");
+        assert_eq!(store.read_all(audit_id).unwrap(), b"line1\nline2\n");
     }
 }

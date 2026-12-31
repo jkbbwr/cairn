@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Cairn OS bounded rotating userspace log engine over `cairn-store`.
 //!
-//! Zero external dependencies, `#![no_std]` + `alloc`, stable Rust 2024:
+//! `#![no_std]` + `alloc` design:
 //! - Writes formatted log lines to tag-indexed `#log service=<service> seq=<N>` objects.
 //! - Automatically rotates segments on byte threshold and prunes oldest segments to enforce
 //!   a strict `<= max_segments * max_segment_bytes` disk usage cap per service.

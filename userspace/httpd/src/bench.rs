@@ -1,5 +1,4 @@
-//! Built-in native loopback benchmark (`--bench-local`) and nanosecond profiler (`--profile`)
-//! for `httpd`, built cleanly on `cairn::task::io` without polluting the HTTP server itself.
+//! Built-in native loopback benchmark (`--bench-local`) and profiler (`--profile`) for `httpd`.
 
 use alloc::rc::Rc;
 use alloc::sync::Arc;
@@ -20,13 +19,17 @@ async fn recv_http_response(
     stream: &mut AsyncTcpStream,
     buf: &mut Vec<u8>,
 ) -> cairn::Result<usize> {
-    buf.clear();
+    if buf.len() < 20 * 1024 {
+        buf.resize(20 * 1024, 0);
+    }
+    let mut filled = 0usize;
     let mut header_end: Option<usize> = None;
     let mut content_len = 0usize;
 
     loop {
         if header_end.is_none()
-            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            && filled >= 4
+            && let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n")
         {
             let hend = pos + 4;
             header_end = Some(hend);
@@ -42,32 +45,30 @@ async fn recv_http_response(
             }
         }
         if let Some(hend) = header_end
-            && buf.len() >= hend + content_len
+            && filled >= hend + content_len
         {
             return Ok(hend + content_len);
         }
 
-        let old_len = buf.len();
         let read_chunk = match header_end {
             Some(hend) => (hend + content_len)
-                .saturating_sub(old_len)
+                .saturating_sub(filled)
                 .clamp(4096, 32 * 1024),
             None => 20 * 1024,
         };
-        buf.resize(old_len + read_chunk, 0);
-        match stream.read(&mut buf[old_len..]).await {
+        let need = filled + read_chunk;
+        if buf.len() < need {
+            buf.resize(need, 0);
+        }
+        match stream.read(&mut buf[filled..need]).await {
             Ok(0) => {
-                buf.truncate(old_len);
                 return match header_end {
-                    Some(hend) => Ok(buf.len().saturating_sub(hend)),
+                    Some(hend) => Ok(filled.saturating_sub(hend)),
                     None => Err(Error::Errno(errno::ERR_AGAIN)),
                 };
             }
-            Ok(n) => buf.truncate(old_len + n),
-            Err(e) => {
-                buf.truncate(old_len);
-                return Err(e);
-            }
+            Ok(n) => filled += n,
+            Err(e) => return Err(e),
         }
     }
 }

@@ -338,7 +338,7 @@ impl File {
 }
 
 /// Read a file at `path` (e.g. `"/ext4/notes.txt"` or `"/boot/README.TXT"`), streaming
-/// seamlessly across multiple slab chunks for files larger than 4 KiB.
+/// across multiple slab chunks for files larger than 4 KiB.
 pub fn read(path: &str) -> Result<Vec<u8>> {
     #[cfg(not(target_os = "none"))]
     if let Some(res) = crate::mock::with_active_mock(|m| m.fs_read(path)) {

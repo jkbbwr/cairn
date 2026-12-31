@@ -1,7 +1,7 @@
 //! Capability-attenuated Virtual Filesystem (VFS), [`DirCap`] path confinement,
 //! multi-mount routing ([`MountTable`]), and an in-memory [`TmpFs`] backend.
 //!
-//! Pure `#![no_std]` + `alloc`, zero external dependencies.
+//! `#![no_std]` + `alloc` implementation.
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -982,7 +982,7 @@ mod tests {
             .attenuate("www", DirRights::READ | DirRights::LIST)
             .unwrap();
         assert_eq!(www_cap.root_path(), "/ext4/var/www");
-        // LIST was NOT in var_cap, so monotonic attenuation MUST NOT grant LIST!
+        // LIST was not in var_cap, so monotonic attenuation must not grant LIST.
         assert_eq!(www_cap.rights(), DirRights::READ);
 
         // Even requesting DirRights::ALL cannot escalate beyond READ.

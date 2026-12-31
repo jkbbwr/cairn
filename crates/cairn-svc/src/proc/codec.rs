@@ -225,6 +225,121 @@ pub mod proc_op {
     ///
     /// `args[0] = mode` (`0` = Ring-0 `OP_DEBUG_TOPPLE`, `1` = root supervisor `init` panic).
     pub const DEBUG_TOPPLE: u16 = 33;
+
+    /// Spawn a concurrent isolated child domain paired with a direct zero-copy SPSC IPC ring
+    /// (`BufferSlab` + `Doorbell`), mapping the producer side into the caller at `args[0]`.
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `(name: str16, argc: u16, args: [str16],
+    ///   env_count: u16, env: [(str16, str16)])` (see [`super::encode_proc_spawn_req`]).
+    /// - `args[0] = parent_ring_va` (page-aligned VA in caller where producer ring + slab are mapped).
+    /// - `args[1] = PROC_DATA_SLOT_IDX (1)` (destination slab slot for [`super::ProcSpawnIpcReply`]).
+    /// - `args[2] = flags` (`0` = default).
+    ///
+    /// Completion: `Cqe::slab(ud, reply_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, child_handle)`.
+    pub const PROC_SPAWN_IPC: u16 = 34;
+
+    /// Wait for (or terminate) a concurrent IPC child domain created by [`PROC_SPAWN_IPC`].
+    ///
+    /// - `args[0] = child_handle` (`1..=4`).
+    /// - `args[1] = flags` (`bit 0 = KILL`, `bit 1 = NONBLOCK`).
+    ///
+    /// Completion: `Cqe::simple(ud, exit_code_or_errno, aux32 = faulted_bit)`.
+    pub const PROC_WAIT_IPC: u16 = 35;
+
+    /// Submit a capability/attestation request to `init`'s SAK Inbox (non-blocking).
+    ///
+    /// - Request in `PROC_REQ_SLOT_IDX` (slot 0): `(target: str16, reason: str16, sha256: [u8; 32])`
+    ///   encoded via [`crate::perm::encode_perm_req`].
+    /// - `args[0] = cap_kind` (`perm_cap::*`), `args[1] = scope` (`perm_scope::ONCE | THIS_RUN`).
+    ///
+    /// Completion: `Cqe { result: req_id as i64, aux32: perm_state as u32, aux64: 0 }`
+    /// (or negative errno such as `ERR_AGAIN` during deny cooldown / `ERR_BUSY` if inbox full).
+    pub const PERM_REQUEST: u16 = 36;
+
+    /// Poll decision status for an in-flight SAK Inbox request (`args[0] = req_id`).
+    ///
+    /// Completion: `Cqe { result: perm_state as i64, aux32: scope as u32, aux64: receipt_id }`.
+    pub const PERM_POLL: u16 = 37;
+
+    /// List pending SAK Inbox capability requests (requires `TrustTier::System` + `SYS_INSPECT`).
+    ///
+    /// - `args[0] = PROC_DATA_SLOT_IDX (1)`, `args[1] = dst_max_len`.
+    /// - Response in `PROC_DATA_SLOT_IDX` (slot 1): `count: u16`, followed by `count` records
+    ///   encoded via [`super::encode_sak_inbox_entry`].
+    ///
+    /// Completion: `Cqe::slab(ud, byte_len, 0, slab_slot, slab_gen, PROC_DATA_SLOT_IDX, 0)`
+    /// (or `ERR_PERM` for non-System callers).
+    pub const SAK_INBOX_LIST: u16 = 38;
+
+    /// Approve or deny a pending SAK Inbox capability request (requires `TrustTier::System` + `SYS_INSPECT`).
+    ///
+    /// - `args[0] = req_id`, `args[1] = approve` (`1` = approve, `0` = deny),
+    ///   `args[2] = scope` (`perm_scope::ONCE | THIS_RUN`, or `0` for default/deny).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or negative errno such as `ERR_PERM` / `ERR_INVAL`).
+    pub const SAK_INBOX_DECIDE: u16 = 39;
+
+    /// Request a clean OS shutdown with exit code `args[0]` (requires `TrustTier::System` + `SYS_INSPECT`).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)` (or `ERR_PERM` for unprivileged callers).
+    pub const SHUTDOWN: u16 = 40;
+}
+
+/// Default virtual address for a direct parent<->child SPSC IPC ring + 16-slot `BufferSlab`.
+pub const IPC_CHANNEL_DEFAULT_VA: u64 = 0x0000_0000_0D80_0000;
+
+/// [`proc_op::PROC_WAIT_IPC`] flag: revoke/kill the child domain immediately before reaping.
+pub const PROC_WAIT_FLAG_KILL: u64 = 1 << 0;
+
+/// [`proc_op::PROC_WAIT_IPC`] flag: return `ERR_AGAIN` immediately if the child is still running.
+pub const PROC_WAIT_FLAG_NONBLOCK: u64 = 1 << 1;
+
+/// Fixed-size wire reply written into `PROC_DATA_SLOT_IDX` by [`proc_op::PROC_SPAWN_IPC`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcSpawnIpcReply {
+    pub child_handle: u32,
+    pub child_domain_id: u32,
+    pub parent_db_cap: u32,
+    pub ring_len: u32,
+    pub slot_size: u32,
+    pub slab_slot: u16,
+    pub slab_gen: u16,
+}
+
+impl ProcSpawnIpcReply {
+    /// Wire size of [`ProcSpawnIpcReply`] in bytes (`24`).
+    pub const WIRE_LEN: usize = 24;
+
+    /// Encodes this reply into `dst` (little-endian).
+    pub fn encode(&self, dst: &mut [u8]) -> Option<usize> {
+        let mut w = WireWriter::new(dst);
+        if !w.write_u32(self.child_handle)
+            || !w.write_u32(self.child_domain_id)
+            || !w.write_u32(self.parent_db_cap)
+            || !w.write_u32(self.ring_len)
+            || !w.write_u32(self.slot_size)
+            || !w.write_u16(self.slab_slot)
+            || !w.write_u16(self.slab_gen)
+        {
+            return None;
+        }
+        Some(w.finish())
+    }
+
+    /// Decodes a [`ProcSpawnIpcReply`] from `src`.
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        let mut r = WireReader::new(src);
+        Some(Self {
+            child_handle: r.read_u32()?,
+            child_domain_id: r.read_u32()?,
+            parent_db_cap: r.read_u32()?,
+            ring_len: r.read_u32()?,
+            slot_size: r.read_u32()?,
+            slab_slot: r.read_u16()?,
+            slab_gen: r.read_u16()?,
+        })
+    }
 }
 
 /// Borrowed summary header for one [`proc_op::STORE_QUERY`] object record.
@@ -650,4 +765,146 @@ impl ProcDomainRecord {
 }
 
 const _: () = assert!(size_of::<ProcDomainRecord>() == 96);
+
+/// Borrowed wire record for one pending entry returned by [`proc_op::SAK_INBOX_LIST`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SakInboxEntrySummary<'a> {
+    pub req_id: u64,
+    pub dom_id: u32,
+    pub prog_name: &'a str,
+    pub cap_kind: u16,
+    pub scope: u8,
+    pub target: &'a str,
+    pub reason: &'a str,
+}
+
+/// Encodes one [`proc_op::SAK_INBOX_LIST`] pending request record into `w`, rewinding cleanly on overflow.
+///
+/// Wire layout: `(req_id: u64, dom_id: u32, prog_name: str16, cap_kind: u16, scope: u8, target: str16, reason: str16)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_sak_inbox_entry(
+    w: &mut WireWriter<'_>,
+    req_id: u64,
+    dom_id: u32,
+    prog_name: &str,
+    cap_kind: u16,
+    scope: u8,
+    target: &str,
+    reason: &str,
+) -> bool {
+    let mark = w.checkpoint();
+    if !w.write_u64(req_id)
+        || !w.write_u32(dom_id)
+        || !w.write_str16(prog_name)
+        || !w.write_u16(cap_kind)
+        || !w.write_u8(scope)
+        || !w.write_str16(target)
+        || !w.write_str16(reason)
+    {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes one [`proc_op::SAK_INBOX_LIST`] pending request record from `r`.
+pub fn decode_sak_inbox_entry<'a>(r: &mut WireReader<'a>) -> Option<SakInboxEntrySummary<'a>> {
+    let req_id = r.read_u64()?;
+    let dom_id = r.read_u32()?;
+    let prog_name = r.read_str16()?;
+    let cap_kind = r.read_u16()?;
+    let scope = r.read_u8()?;
+    let target = r.read_str16()?;
+    let reason = r.read_str16()?;
+    Some(SakInboxEntrySummary {
+        req_id,
+        dom_id,
+        prog_name,
+        cap_kind,
+        scope,
+        target,
+        reason,
+    })
+}
+
+#[cfg(test)]
+mod sak_inbox_codec_tests {
+    use super::*;
+    use crate::perm::{perm_cap, perm_scope};
+
+    #[test]
+    fn sak_inbox_entry_wire_roundtrip_and_overflow_rewind() {
+        let mut buf = [0u8; 256];
+        let mut w = WireWriter::new(&mut buf);
+        assert!(w.write_u16(2));
+        assert!(encode_sak_inbox_entry(
+            &mut w,
+            42,
+            7,
+            "cairn-files",
+            perm_cap::FS_WRITE,
+            perm_scope::THIS_RUN,
+            "/ext4/etc/net.conf",
+            "Save updated network config",
+        ));
+        assert!(encode_sak_inbox_entry(
+            &mut w,
+            43,
+            9,
+            "curl",
+            perm_cap::NET_OUTBOUND,
+            perm_scope::ONCE,
+            "https://example.com",
+            "",
+        ));
+        let len = w.finish();
+
+        let mut r = WireReader::new(&buf[..len]);
+        assert_eq!(r.read_u16(), Some(2));
+        let e0 = decode_sak_inbox_entry(&mut r).expect("first entry");
+        assert_eq!(
+            e0,
+            SakInboxEntrySummary {
+                req_id: 42,
+                dom_id: 7,
+                prog_name: "cairn-files",
+                cap_kind: perm_cap::FS_WRITE,
+                scope: perm_scope::THIS_RUN,
+                target: "/ext4/etc/net.conf",
+                reason: "Save updated network config",
+            }
+        );
+        let e1 = decode_sak_inbox_entry(&mut r).expect("second entry");
+        assert_eq!(
+            e1,
+            SakInboxEntrySummary {
+                req_id: 43,
+                dom_id: 9,
+                prog_name: "curl",
+                cap_kind: perm_cap::NET_OUTBOUND,
+                scope: perm_scope::ONCE,
+                target: "https://example.com",
+                reason: "",
+            }
+        );
+        assert_eq!(r.remaining(), 0);
+
+        // Overflow must rewind cleanly without leaving partial bytes.
+        let mut tiny = [0u8; 20];
+        let mut tw = WireWriter::new(&mut tiny);
+        assert!(tw.write_u16(0));
+        let before = tw.checkpoint();
+        assert!(!encode_sak_inbox_entry(
+            &mut tw,
+            1,
+            2,
+            "very-long-program-name",
+            perm_cap::STORE_WRITE,
+            perm_scope::ONCE,
+            "store:system",
+            "reason",
+        ));
+        assert_eq!(tw.checkpoint(), before);
+    }
+}
 

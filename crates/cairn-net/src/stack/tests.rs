@@ -126,7 +126,7 @@ fn tcp_out_of_order_segments_reassemble_cleanly() {
         assert_eq!(conn.ooo_bytes, 21);
     }
 
-    // Process seg1: triggers immediate contiguous drain of seg1 + seg2 + seg3 in exact order!
+    // Process seg1: triggers immediate contiguous drain of seg1 + seg2 + seg3 in order.
     assert_eq!(server.poll_once(), Ok(true));
     {
         let conn = server.tcp_conns[srv_conn].as_ref().expect("srv conn");
@@ -145,7 +145,7 @@ fn tcp_dropped_data_segment_is_automatically_retransmitted() {
     assert_eq!(client.tcp_send(cli_conn, b"seg-two-dropped/"), Ok(16));
     assert_eq!(client.tcp_send(cli_conn, b"seg-three!"), Ok(10));
 
-    // Simulate packet loss: drop the 2nd data segment in flight!
+    // Simulate packet loss: drop the 2nd data segment in flight.
     {
         let mut q = c_to_s.borrow_mut();
         assert_eq!(q.len(), 3);
@@ -157,7 +157,7 @@ fn tcp_dropped_data_segment_is_automatically_retransmitted() {
     }
 
     // Pump both stacks: seg1 arrives, seg3 is buffered OOO, client RTO fires and
-    // retransmits seg2, server reassembles all 34 bytes intact, and client drains tx_unacked!
+    // retransmits seg2, server reassembles all 34 bytes intact, and client drains tx_unacked.
     let mut received = Vec::new();
     for _ in 0..48 {
         let _ = server.poll_once();
@@ -202,7 +202,7 @@ fn tcp_isn_is_non_linear_and_mixes_runtime_entropy() {
     let isn2 = s1.next_isn(50000, Ipv4Addr::QEMU_GATEWAY, 443);
     let isn3 = s1.next_isn(50000, Ipv4Addr::QEMU_GATEWAY, 443);
 
-    // Must not use constant linear increment (e.g. old `mac + 0x0001_0001`).
+    // Must not use a constant linear increment.
     assert_ne!(isn2.wrapping_sub(isn1), 0x0001_0001);
     assert_ne!(isn3.wrapping_sub(isn2), isn2.wrapping_sub(isn1));
 
@@ -237,7 +237,7 @@ fn tcp_rst_validates_seq_and_does_not_overwrite_remote_mac() {
     };
     let rogue_mac = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01];
 
-    // 1. Spoofed out-of-window RST from a rogue MAC -> MUST be ignored AND must NOT overwrite remote_mac!
+    // 1. Spoofed out-of-window RST from a rogue MAC must be ignored and must not overwrite remote_mac.
     let bad_rst_oob = encode_tcp(
         Ipv4Addr::QEMU_GUEST,
         Ipv4Addr::QEMU_GATEWAY,
@@ -268,7 +268,7 @@ fn tcp_rst_validates_seq_and_does_not_overwrite_remote_mac() {
     assert!(s_to_c.borrow().is_empty());
 
     // 2. Spoofed in-window non-exact RST from rogue MAC -> RFC 5961 challenge ACK to orig_remote_mac,
-    //    connection remains Established, remote_mac untouched!
+    //    connection remains Established, remote_mac untouched.
     let bad_rst_inwin = encode_tcp(
         Ipv4Addr::QEMU_GUEST,
         Ipv4Addr::QEMU_GATEWAY,
@@ -351,7 +351,7 @@ fn arp_table_bounded_eviction_and_unsolicited_reply_rejection() {
     );
     let mut stack = NetStack::new(dev_a, NetConfig::qemu_slirp());
 
-    // 1. Unsolicited ARP reply (not in arp_pending) MUST be ignored!
+    // 1. Unsolicited ARP reply (not in arp_pending) must be ignored.
     let unsolicited_ip = Ipv4Addr::new(10, 0, 2, 99);
     let rogue_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
     let arp_reply = ArpPacket {
@@ -367,7 +367,7 @@ fn arp_table_bounded_eviction_and_unsolicited_reply_rejection() {
     assert_eq!(stack.arp_lookup(unsolicited_ip), None);
     assert_eq!(stack.arp_len(), 0);
 
-    // 2. Spoofed on-subnet IPv4 frame MUST NOT passively populate arp_table!
+    // 2. Spoofed on-subnet IPv4 frame must not passively populate arp_table.
     let spoof_ip = Ipv4Addr::new(10, 0, 2, 88);
     let udp = encode_udp(spoof_ip, stack.config().ip, 1234, 5678, b"spoof");
     let ip_pkt = encode_ipv4(spoof_ip, stack.config().ip, IP_PROTO_UDP, 1, &udp);
@@ -574,7 +574,7 @@ fn tcp_receive_window_advertisement_and_rx_bound() {
         pushed += chunk_len;
     }
 
-    // rx_buf is now completely full (65_536 bytes) and advertises zero window!
+    // rx_buf is now full (65_536 bytes) and advertises zero window.
     assert_eq!(
         server.tcp_conns[srv_conn].as_ref().unwrap().rx_buf.len(),
         TCP_MAX_RX_WINDOW
@@ -676,7 +676,7 @@ fn tcp_peer_window_throttles_inflight_and_allows_zero_window_probe() {
     assert_eq!(client.poll_once(), Ok(true));
     assert_eq!(client.tcp_peer_window(cli_conn), Some(1000));
 
-    // Attempt to send 3000 bytes -> throttled strictly to 1000 bytes!
+    // Attempt to send 3000 bytes -> throttled strictly to 1000 bytes.
     let big = alloc::vec![0xABu8; 3000];
     assert_eq!(client.tcp_send(cli_conn, &big), Ok(1000));
     assert_eq!(c_to_s.borrow().len(), 1);
@@ -766,7 +766,7 @@ fn tcp_jacobson_karels_rto_adaptation_and_backoff() {
     }
     let srv_conn = server.tcp_accept(7000).expect("accept");
 
-    // Measure a 100 ms RTT sample on a real data segment -> SRTT/RTTVAR adapt RTO cleanly!
+    // Measure a 100 ms RTT sample on a real data segment -> SRTT/RTTVAR adapt RTO.
     assert_eq!(client.tcp_send(cli_conn, b"probe"), Ok(5));
     assert_eq!(server.poll_once(), Ok(true));
     assert_eq!(server.tcp_recv(srv_conn, 0, || {}).expect("probe"), b"probe");
@@ -788,7 +788,7 @@ fn tcp_jacobson_karels_rto_adaptation_and_backoff() {
     let _ = client.poll_once();
     assert!(c_to_s.borrow().is_empty());
 
-    // Advance 1 more ms -> RTO fires and retransmits!
+    // Advance 1 more ms -> RTO fires and retransmits.
     now_ms += 1;
     client.set_monotonic_ms(now_ms);
     let _ = client.poll_once();
@@ -821,7 +821,7 @@ fn tcp_closed_and_time_wait_slots_are_reused_across_many_connections() {
     );
     server.tcp_listen(80);
 
-    // Run 80 sequential connections (> 64!) alternating active-closer roles so BOTH
+    // Run 80 sequential connections (> 64) alternating active-closer roles so both
     // `Closed` (passive closer) and expired `TimeWait` (active closer) slots are exercised.
     for i in 0..80usize {
         let cli_conn = client
@@ -881,7 +881,7 @@ fn tcp_closed_and_time_wait_slots_are_reused_across_many_connections() {
         }
     }
 
-    // Across 80 sequential connections, slot tables MUST NOT grow linearly!
+    // Across 80 sequential connections, slot tables must not grow linearly.
     assert!(
         server.tcp_slot_count() <= 4,
         "server leaked tcp_conns slots: {}",
@@ -1151,13 +1151,13 @@ fn ipv6_tcp_wire_handshake_transfer_retransmit_and_loopback() {
     assert_eq!(client.tcp_state(cli_conn), Some(TcpState::Established));
     assert_eq!(server.tcp_state(srv_conn), Some(TcpState::Established));
 
-    // 2. Multi-MSS (>1440B) transfer + dropped-segment retransmission over IPv6!
+    // 2. Multi-MSS (>1440B) transfer + dropped-segment retransmission over IPv6.
     let mut big_payload = Vec::with_capacity(2600);
     for i in 0usize..2600 {
         big_payload.push((i.wrapping_mul(13) & 0xFF) as u8);
     }
     assert_eq!(client.tcp_send(cli_conn, &big_payload), Ok(2600));
-    // Verify IPv6 MSS = 1440 split 2600 bytes into 2 segments, then drop the 1st to force RTO!
+    // Verify IPv6 MSS = 1440 splits 2600 bytes into 2 segments, then drop the 1st to force RTO.
     {
         let mut q = c_to_s.borrow_mut();
         assert_eq!(q.len(), 2);
@@ -1321,7 +1321,7 @@ fn ipv6_dns_aaaa_and_http_bracketed_url_parsing() {
         .expect("dns_resolve_aaaa over IPv6");
     assert_eq!(resolved_v6, srv_v6);
 
-    // HTTP GET over IPv6 TCP to the resolved AAAA address (verifying bracketed Host header!).
+    // HTTP GET over IPv6 TCP to the resolved AAAA address (verifying bracketed Host header).
     server.tcp_listen(80);
     let mut srv_cid = None;
     let mut served = false;

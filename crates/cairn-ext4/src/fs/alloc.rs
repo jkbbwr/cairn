@@ -355,8 +355,36 @@ fn bitmap_find_free(bitmap: &[u8], limit: usize) -> Option<usize> {
 
 fn bitmap_find_free_from(bitmap: &[u8], start: usize, limit: usize) -> Option<usize> {
     let mut bit = start;
+    // Align to 64-bit word boundary.
+    while bit < limit && (bit & 63) != 0 {
+        if (bit & 7) == 0 && bit + 8 <= limit && bitmap[bit / 8] == 0xFF {
+            bit += 8;
+            continue;
+        }
+        if !bitmap_test(bitmap, bit) {
+            return Some(bit);
+        }
+        bit += 1;
+    }
+    // Scan 64 bits per iteration using `(!word).trailing_zeros()`.
+    while bit + 64 <= limit {
+        let byte_idx = bit / 8;
+        let word = u64::from_le_bytes([
+            bitmap[byte_idx],
+            bitmap[byte_idx + 1],
+            bitmap[byte_idx + 2],
+            bitmap[byte_idx + 3],
+            bitmap[byte_idx + 4],
+            bitmap[byte_idx + 5],
+            bitmap[byte_idx + 6],
+            bitmap[byte_idx + 7],
+        ]);
+        if word != u64::MAX {
+            return Some(bit + (!word).trailing_zeros() as usize);
+        }
+        bit += 64;
+    }
     while bit < limit {
-        // Fast skip full bytes when byte-aligned.
         if (bit & 7) == 0 && bit + 8 <= limit && bitmap[bit / 8] == 0xFF {
             bit += 8;
             continue;

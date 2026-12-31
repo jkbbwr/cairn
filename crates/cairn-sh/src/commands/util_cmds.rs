@@ -1647,6 +1647,8 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "initrd", usage: "initrd", summary: "List raw files bundled in boot initrd.tar.", details: "Shows byte sizes." },
     CmdDoc { name: "programs", usage: "programs (alias: apps)", summary: "List installed user programs, system services, and shell built-ins.", details: "Programs can be invoked directly without '.elf'." },
     CmdDoc { name: "apps", usage: "apps", summary: "Alias for 'programs'.", details: "Lists user programs, system services, and built-ins." },
+    CmdDoc { name: "run", usage: "run [--untrusted] [--ro] [--no-net] <program> [args...]", summary: "Execute a Cairn binary, GUI app, or Linux ELF with strictly attenuating sandbox flags.", details: "--untrusted forces TrustTier::Untrusted, --ro strips FS/store write rights, --no-net strips ProcCaps::NET." },
+    CmdDoc { name: "vouch", usage: "vouch [--once|--this-run] [--cap <caps>] <program> [args...]", summary: "Request ephemeral SAK capability approval for a program and run it once approved.", details: "Submits a SAK Inbox request (lighting [SAK:N]); approve via sak-ui or Ctrl+] -> approve <id>. Example: vouch shutdown" },
     CmdDoc { name: "spawn", usage: "spawn <elf> [--tier system|user|untrusted] [--quota 4M] [--as alias] [&]", summary: "Spawn an isolated ELF domain from initrd (Admin Console).", details: "Append '&' to track as a background job." },
     CmdDoc { name: "revoke", usage: "revoke <alias|@cap>", summary: "Revoke a local capability and tear down its CDT subtree (Admin Console).", details: "Example: revoke ping0" },
     CmdDoc { name: "net", usage: "net", summary: "Show VirtIO-net MAC, IPv4, netmask, gateway, and IOMMU status.", details: "Read-only network interface summary." },
@@ -1670,7 +1672,7 @@ const CMD_DOCS: &[CmdDoc] = &[
     CmdDoc { name: "reboot", usage: "reboot", summary: "Cleanly reboot the OS (Admin Console).", details: "Requires Trusted Admin Console." },
     CmdDoc { name: "topple", usage: "topple [--init]", summary: "Trigger CAIRN TOPPLED fatal screen test (Admin Console).", details: "Submits OP_DEBUG_TOPPLE to Ring 0 (or panics init with --init) to test the CAIRN TOPPLED diagnostic screen." },
     CmdDoc { name: "audio", usage: "audio [info|vol|mute|unmute|tone|chord|chime|melody|play|record|streams]", summary: "Control Intel HDA audio-svc playback, mixer & capture.", details: "Examples: audio melody, audio tone 440 500, audio play cairn-boot-jingle, audio record 500 rec.wav." },
-    CmdDoc { name: "shutdown", usage: "shutdown [code]", summary: "Power off the OS with optional exit code (Admin Console).", details: "Requires Trusted Admin Console." },
+    CmdDoc { name: "shutdown", usage: "shutdown [code]", summary: "Power off the OS with optional exit code (requires `sys` capability).", details: "Standalone cap-gated binary. From a normal console, run: vouch shutdown [code]" },
 ];
 
 pub(super) fn cmd_help_topic<H: ShellHost>(

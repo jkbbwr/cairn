@@ -73,6 +73,11 @@ pub(crate) struct TrackedDomain {
     pub(crate) doorbell_cap: Option<CapId>,
     /// `true` for core supervised `boot.tree` service domains owned by `InitShellHost` service slots.
     pub(crate) is_core_service: bool,
+    /// Last observed kernel `ring_enters` counter (for liveness watchdog on services without
+    /// an `init`-mapped heartbeat mailbox, such as `hid-svc`).
+    pub(crate) last_ring_enters: u64,
+    /// Monotonic timestamp (`ns`) when `last_ring_enters` last advanced (`0` = uninitialized).
+    pub(crate) last_liveness_ns: u64,
 }
 
 impl TrackedDomain {

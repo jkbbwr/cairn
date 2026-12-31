@@ -1,4 +1,4 @@
-//! Bounded graceful DMA drain manager (§6).
+//! Bounded graceful DMA drain manager.
 //!
 //! When a capability backing an IOMMU-mapped DMA region is revoked, the kernel
 //! notifies the owning driver domain (`cqe_flags::REVOKED`) and grants a bounded

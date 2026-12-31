@@ -33,6 +33,8 @@ pub const GUEST_STACK_MIN: u64 = GUEST_STACK_TOP - 8 * 1024 * 1024;
 pub const CLONE_TRAMPOLINE_VA: u64 = 0x0000_0000_7E00_0000;
 /// Dedicated 1-page RW per-thread init block array for `clone(CLONE_THREAD)` (`32 * 128` bytes).
 pub const CLONE_DATA_VA: u64 = 0x0000_0000_7E00_1000;
+/// Dedicated 1-page RX Linux vDSO (`AT_SYSINFO_EHDR`) for zero-trap `clock_gettime`.
+pub const GUEST_VDSO_VA: u64 = 0x0000_0000_7E01_0000;
 /// Byte stride of each `ThreadInitBlock` slot in `CLONE_DATA_VA`.
 pub const CLONE_SLOT_STRIDE: u64 = 128;
 /// Maximum concurrent clone thread init slots in `CLONE_DATA_VA`.
@@ -220,6 +222,11 @@ pub fn split_interval(
 /// Submit a single System SQE synchronously via the global `cairn` runtime,
 /// preserving any interleaved `SYSCALL_TRAP` / `FAULT` CQEs in `pending_events`.
 pub fn submit_sys_sqe(sqe: Sqe, pending_events: &mut VecDeque<Cqe>) -> Result<Cqe, i64> {
+    #[cfg(test)]
+    if let Some(res) = test_mock_kernel::try_submit(sqe) {
+        return res;
+    }
+
     let mut sqe = sqe;
     cairn::__rt::with_runtime(|rt| {
         let target_ud = rt.alloc_ud();
@@ -301,11 +308,19 @@ struct ReservedRange {
 
 /// Threshold above which anonymous RW `mmap` / `mprotect` regions eagerly map their top
 /// 64 KiB (for TLS / TSD / initial thread stack frames) and demand-page the lower region on fault.
-const LAZY_ANON_THRESHOLD: u64 = 256 * 1024;
+const LAZY_ANON_THRESHOLD: u64 = 1024 * 1024;
 /// Eagerly mapped tail window (64 KiB) for large anonymous RW regions (e.g. 8 MiB thread stacks).
 const LAZY_EAGER_TAIL_BYTES: u64 = 64 * 1024;
-/// Granularity (16 KiB = 4 pages) for demand-faulting pages inside a `lazy_rw` region.
-const LAZY_FAULT_CHUNK_BYTES: u64 = 16 * 1024;
+/// Initial granularity (64 KiB = 16 pages) for demand-faulting pages inside a `lazy_rw` region.
+const LAZY_FAULT_INIT_BYTES: u64 = 64 * 1024;
+/// Maximum adaptive fault-ahead granularity (2 MiB = 512 pages, hitting kernel 2 MiB huge pages).
+const LAZY_FAULT_MAX_BYTES: u64 = (MAX_ALLOC_PAGES * PAGE_SIZE) as u64;
+/// Maximum size (16 pages = 64 KiB) eligible for the small-region `MemoryObject` recycle pool.
+const RECYCLE_MAX_PAGES: usize = 16;
+/// Maximum total pages cached in `recycle_pool` (256 pages = 1 MiB).
+const RECYCLE_POOL_BUDGET_PAGES: usize = 256;
+/// Maximum recently freed mmap VA holes retained for O(1) reuse.
+const MAX_FREE_VA_HOLES: usize = 64;
 
 /// Tracks all dual-mapped regions, `brk` heap, `mmap` cursor, stack bounds, and clone trampoline.
 pub struct GuestMem {
@@ -314,6 +329,16 @@ pub struct GuestMem {
     regions: Vec<GuestRegion>,
     reserved: Vec<ReservedRange>,
     lazy_rw: Vec<ReservedRange>,
+    /// Small exclusively-owned `MemoryObject`s (`<= 16` pages) kept mapped in `linux-emu`
+    /// after guest `munmap` and zeroed on reuse so musl `mallocng` churn costs 1 SQE instead of 6.
+    recycle_pool: Vec<Arc<MemCapBacking>>,
+    recycle_pool_pages: usize,
+    /// Recently freed `[start, len)` intervals inside `[GUEST_MMAP_BASE, GUEST_MMAP_LIMIT)`.
+    free_va_holes: Vec<(u64, u64)>,
+    /// Sequential fault-ahead tracker for `fault_lazy_rw`.
+    last_lazy_start: u64,
+    last_lazy_end: u64,
+    lazy_fault_chunk: u64,
     pub brk_start: u64,
     pub brk_cur: u64,
     pub brk_mapped_end: u64,
@@ -333,6 +358,12 @@ impl GuestMem {
             regions: Vec::new(),
             reserved: Vec::new(),
             lazy_rw: Vec::new(),
+            recycle_pool: Vec::new(),
+            recycle_pool_pages: 0,
+            free_va_holes: Vec::new(),
+            last_lazy_start: 0,
+            last_lazy_end: 0,
+            lazy_fault_chunk: LAZY_FAULT_INIT_BYTES,
             brk_start: 0,
             brk_cur: 0,
             brk_mapped_end: 0,
@@ -408,7 +439,16 @@ impl GuestMem {
         }
     }
 
-    /// Demand-fault a page (and up to `LAZY_FAULT_CHUNK_BYTES` aligned around it) if `far`
+    /// Releases all cached small `MemoryObject`s back to the kernel (called on `ENOMEM` and `cleanup`).
+    fn flush_recycle_pool(&mut self, pending: &mut VecDeque<Cqe>) {
+        for backing in self.recycle_pool.drain(..) {
+            Self::release_backing_if_last(backing, pending);
+        }
+        self.recycle_pool_pages = 0;
+    }
+
+    /// Demand-fault a page with adaptive sequential fault-ahead (`64 KiB -> 256 KiB -> 1 MiB -> 2 MiB`,
+    /// hitting kernel hardware 2 MiB huge pages on bulk sequential allocations) if `far`
     /// falls within a `lazy_rw` anonymous RW reservation.
     pub fn fault_lazy_rw(&mut self, far: u64, pending: &mut VecDeque<Cqe>) -> Result<bool, i64> {
         let page_va = align_down(far, PAGE_SIZE as u64);
@@ -421,18 +461,55 @@ impl GuestMem {
         };
         let r = self.lazy_rw[idx];
         let r_end = r.start.saturating_add(r.len);
-        let chunk_start = align_down(page_va, LAZY_FAULT_CHUNK_BYTES).max(r.start);
-        let chunk_end = chunk_start
-            .saturating_add(LAZY_FAULT_CHUNK_BYTES)
-            .min(r_end);
-        let chunk_len = chunk_end - chunk_start;
 
-        self.alloc_and_map(
-            chunk_start,
-            chunk_len,
-            cap_rights::READ | cap_rights::WRITE,
-            pending,
-        )?;
+        let is_forward_seq = page_va == self.last_lazy_end;
+        let is_backward_seq = page_va.saturating_add(PAGE_SIZE as u64) == self.last_lazy_start;
+        let target_chunk = if is_forward_seq || is_backward_seq {
+            (self.lazy_fault_chunk.saturating_mul(4)).min(LAZY_FAULT_MAX_BYTES)
+        } else {
+            LAZY_FAULT_INIT_BYTES
+        };
+
+        let (mut chunk_start, mut chunk_end) = if is_forward_seq {
+            let cs = page_va;
+            let ce = cs.saturating_add(target_chunk).min(r_end);
+            (cs, ce)
+        } else if is_backward_seq {
+            let ce = self.last_lazy_start.min(r_end);
+            let cs = ce.saturating_sub(target_chunk).max(r.start);
+            (cs, ce)
+        } else {
+            let cs = align_down(page_va, target_chunk).max(r.start);
+            let ce = cs.saturating_add(target_chunk).min(r_end);
+            (cs, ce)
+        };
+        let mut chunk_len = chunk_end - chunk_start;
+
+        if self
+            .alloc_and_map(
+                chunk_start,
+                chunk_len,
+                cap_rights::READ | cap_rights::WRITE,
+                pending,
+            )
+            .is_err()
+        {
+            // Fallback to single 4 KiB page under tight quota or fragmentation.
+            chunk_start = page_va;
+            chunk_end = page_va.saturating_add(PAGE_SIZE as u64).min(r_end);
+            chunk_len = chunk_end - chunk_start;
+            self.alloc_and_map(
+                chunk_start,
+                chunk_len,
+                cap_rights::READ | cap_rights::WRITE,
+                pending,
+            )?;
+            self.lazy_fault_chunk = LAZY_FAULT_INIT_BYTES;
+        } else {
+            self.lazy_fault_chunk = target_chunk;
+        }
+        self.last_lazy_start = chunk_start;
+        self.last_lazy_end = chunk_end;
 
         self.lazy_rw.remove(idx);
         let (left, right) = subtract_interval(r.start, r.len, chunk_start, chunk_end);
@@ -451,6 +528,15 @@ impl GuestMem {
         self.regions
             .iter()
             .any(|r| r.guest_va < page_end && page_va < r.guest_end())
+    }
+
+    /// Return the current child-domain rights for the mapped page containing `page_va`, if any.
+    pub fn page_child_rights(&self, page_va: u64) -> Option<u32> {
+        let page_end = page_va.saturating_add(PAGE_SIZE as u64);
+        self.regions
+            .iter()
+            .find(|r| r.mapped_in_child && r.guest_va < page_end && page_va < r.guest_end())
+            .map(|r| r.child_rights)
     }
 
     /// Lazily map the arch-specific `clone(CLONE_THREAD)` RX trampoline and RW init-block page.
@@ -495,7 +581,7 @@ impl GuestMem {
 
     /// Allocate backing `MemoryObject`(s) billed to `quota_cap`, map RW mirror(s) into
     /// `linux-emu`, run `init_chunk(byte_offset_in_region, host_rw_slice)` before mapping
-    /// into the child (ensuring instruction cache coherency on `EXEC` mappings!), and map
+    /// into the child (ensuring instruction cache coherency on `EXEC` mappings), and map
     /// `[guest_va, guest_va + aligned_len)` into the child with `child_rights`.
     pub fn alloc_and_map_with_init<F>(
         &mut self,
@@ -514,6 +600,55 @@ impl GuestMem {
         let aligned_len = align_up(len, PAGE_SIZE as u64).ok_or(EINVAL)?;
         let total_pages = (aligned_len as usize) / PAGE_SIZE;
 
+        // Fast path: reuse a cached small `MemoryObject` from `recycle_pool` (zeroed before
+        // mapping into the child, paying 1 `OP_MEM_MAP` SQE instead of 3).
+        if total_pages <= RECYCLE_MAX_PAGES
+            && let Some(pos) = self
+                .recycle_pool
+                .iter()
+                .position(|b| b.total_len == aligned_len)
+        {
+            let backing = self.recycle_pool.swap_remove(pos);
+            self.recycle_pool_pages = self.recycle_pool_pages.saturating_sub(total_pages);
+            let host_va = backing.host_base;
+            let mem_cap = backing.mem_cap;
+            {
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(host_va as *mut u8, aligned_len as usize)
+                };
+                slice.fill(0);
+                init_chunk(0, slice);
+            }
+            let child_map_cqe = submit_sys_sqe(
+                Sqe {
+                    opcode: opcode::OP_MEM_MAP,
+                    cap_or_grant: mem_cap.raw(),
+                    args: [
+                        self.child_cap.raw() as u64,
+                        guest_va,
+                        child_rights as u64,
+                        0,
+                    ],
+                    ..Sqe::default()
+                },
+                pending,
+            );
+            if matches!(child_map_cqe, Ok(cqe) if cqe.result >= 0) {
+                self.regions.push(GuestRegion {
+                    guest_va,
+                    host_va,
+                    len: aligned_len,
+                    mem_page_offset: 0,
+                    backing,
+                    child_rights,
+                    mapped_in_child: true,
+                });
+                return Ok(host_va);
+            }
+            Self::release_backing_if_last(backing, pending);
+            return Err(ENOMEM);
+        }
+
         let mut remaining_pages = total_pages;
         let mut done_bytes = 0usize;
         let initial_regions = self.regions.len();
@@ -523,8 +658,8 @@ impl GuestMem {
             let chunk_bytes = (chunk_pages * PAGE_SIZE) as u64;
             let chunk_guest_va = guest_va.checked_add(done_bytes as u64).ok_or(EINVAL)?;
 
-            // 1. Allocate zeroed physical frames via OP_MEM_ALLOC.
-            let alloc_cqe = submit_sys_sqe(
+            // 1. Allocate zeroed physical frames via OP_MEM_ALLOC (flushing recycle_pool on ENOMEM).
+            let mut alloc_cqe = submit_sys_sqe(
                 Sqe {
                     opcode: opcode::OP_MEM_ALLOC,
                     cap_or_grant: self.quota_cap.raw(),
@@ -533,6 +668,18 @@ impl GuestMem {
                 },
                 pending,
             );
+            if !matches!(alloc_cqe, Ok(cqe) if cqe.result >= 0) && !self.recycle_pool.is_empty() {
+                self.flush_recycle_pool(pending);
+                alloc_cqe = submit_sys_sqe(
+                    Sqe {
+                        opcode: opcode::OP_MEM_ALLOC,
+                        cap_or_grant: self.quota_cap.raw(),
+                        args: [chunk_pages as u64, 0, 0, 0],
+                        ..Sqe::default()
+                    },
+                    pending,
+                );
+            }
             let mem_cap = match alloc_cqe {
                 Ok(cqe) if cqe.result >= 0 => CapId(cqe.result as u32),
                 _ => {
@@ -1029,7 +1176,19 @@ impl GuestMem {
             return Ok(addr_hint);
         }
 
-        // First scan from `mmap_cursor` upwards, then wrap around from `GUEST_MMAP_BASE`.
+        // First check recently freed mmap VA holes (reuses guest L3 page tables cleanly).
+        if let Some(hidx) = self.free_va_holes.iter().position(|&(h_va, h_len)| {
+            h_len >= aligned_len && !self.overlaps(h_va, aligned_len)
+        }) {
+            let (h_va, h_len) = self.free_va_holes.swap_remove(hidx);
+            if h_len > aligned_len && self.free_va_holes.len() < MAX_FREE_VA_HOLES {
+                self.free_va_holes
+                    .push((h_va.saturating_add(aligned_len), h_len - aligned_len));
+            }
+            return Ok(h_va);
+        }
+
+        // Scan from `mmap_cursor` upwards, then wrap around from `GUEST_MMAP_BASE`.
         let mut cand = self.mmap_cursor;
         while cand.saturating_add(aligned_len) <= GUEST_MMAP_LIMIT {
             if !self.overlaps(cand, aligned_len) {
@@ -1181,7 +1340,7 @@ impl GuestMem {
 
         let copy_len = old_len.min(new_len);
         let copy_end = old_addr.saturating_add(copy_len);
-        let mut src_slices: Vec<(u64, u64, u64)> = Vec::new();
+        let mut src_slices: Vec<(u64, u64, u64, bool, u32)> = Vec::new();
         for r in &self.regions {
             if r.guest_end() <= old_addr || r.guest_va >= copy_end {
                 continue;
@@ -1190,34 +1349,77 @@ impl GuestMem {
             let ov_end = r.guest_end().min(copy_end);
             let off_in_copy = ov_start - old_addr;
             let src_host_va = r.host_va + (ov_start - r.guest_va);
-            src_slices.push((off_in_copy, src_host_va, ov_end - ov_start));
+            src_slices.push((
+                off_in_copy,
+                src_host_va,
+                ov_end - ov_start,
+                r.mapped_in_child,
+                r.child_rights,
+            ));
         }
-        src_slices.sort_unstable_by_key(|&(off, _, _)| off);
+        src_slices.sort_unstable_by_key(|&(off, _, _, _, _)| off);
 
         let initial_regions = self.regions.len();
         let initial_lazy = self.lazy_rw.len();
+        let initial_reserved = self.reserved.len();
         let mut cur_off = 0u64;
 
-        for (s_off, src_host_va, s_len) in src_slices {
+        for (s_off, src_host_va, s_len, r_mapped, r_rights) in src_slices {
             if s_off > cur_off {
-                let gap_va = dst_va.checked_add(cur_off).ok_or(ENOMEM)?;
-                let gap_len = s_off - cur_off;
-                if rights == (cap_rights::READ | cap_rights::WRITE) {
-                    self.lazy_rw.push(ReservedRange {
-                        start: gap_va,
-                        len: gap_len,
-                    });
-                } else if let Err(e) = self.alloc_and_map(gap_va, gap_len, rights, pending) {
-                    self.rollback_regions(initial_regions, pending);
-                    self.lazy_rw.truncate(initial_lazy);
-                    return Err(e);
+                let gap_src_start = old_addr.saturating_add(cur_off);
+                let gap_src_end = old_addr.saturating_add(s_off);
+                let mut gcur = gap_src_start;
+                while gcur < gap_src_end {
+                    if let Some(res) = self
+                        .reserved
+                        .iter()
+                        .find(|r| gcur >= r.start && gcur < r.start.saturating_add(r.len))
+                        .copied()
+                    {
+                        let seg_end = res.start.saturating_add(res.len).min(gap_src_end);
+                        let seg_len = seg_end - gcur;
+                        let dst_seg = dst_va.checked_add(gcur - old_addr).ok_or(ENOMEM)?;
+                        self.reserved.push(ReservedRange {
+                            start: dst_seg,
+                            len: seg_len,
+                        });
+                        gcur = seg_end;
+                        continue;
+                    }
+                    let next_res = self
+                        .reserved
+                        .iter()
+                        .filter(|r| r.start > gcur && r.start < gap_src_end)
+                        .map(|r| r.start)
+                        .min()
+                        .unwrap_or(gap_src_end);
+                    let seg_len = next_res - gcur;
+                    let dst_seg = dst_va.checked_add(gcur - old_addr).ok_or(ENOMEM)?;
+                    if rights == (cap_rights::READ | cap_rights::WRITE) {
+                        self.lazy_rw.push(ReservedRange {
+                            start: dst_seg,
+                            len: seg_len,
+                        });
+                    } else if let Err(e) = self.alloc_and_map(dst_seg, seg_len, rights, pending) {
+                        self.rollback_regions(initial_regions, pending);
+                        self.lazy_rw.truncate(initial_lazy);
+                        self.reserved.truncate(initial_reserved);
+                        return Err(e);
+                    }
+                    gcur = next_res;
                 }
             }
             let piece_va = dst_va.checked_add(s_off).ok_or(ENOMEM)?;
+            let map_rights = if r_mapped && r_rights != 0 {
+                r_rights
+            } else {
+                cap_rights::READ | cap_rights::WRITE
+            };
+            let before_len = self.regions.len();
             if let Err(e) = self.alloc_and_map_with_init(
                 piece_va,
                 s_len,
-                rights,
+                map_rights,
                 pending,
                 |chunk_off, host_buf| {
                     // SAFETY: `src_host_va` remains live until the caller unmaps `old_addr`,
@@ -1233,9 +1435,71 @@ impl GuestMem {
             ) {
                 self.rollback_regions(initial_regions, pending);
                 self.lazy_rw.truncate(initial_lazy);
+                self.reserved.truncate(initial_reserved);
                 return Err(e);
             }
+            if !r_mapped {
+                let _ = submit_sys_sqe(
+                    Sqe {
+                        opcode: opcode::OP_MEM_UNMAP,
+                        cap_or_grant: self.child_cap.raw(),
+                        args: [piece_va, s_len, 0, 0],
+                        ..Sqe::default()
+                    },
+                    pending,
+                );
+                for reg in &mut self.regions[before_len..] {
+                    reg.mapped_in_child = false;
+                    reg.child_rights = 0;
+                }
+            }
             cur_off = s_off + s_len;
+        }
+
+        if cur_off < copy_len {
+            let gap_src_start = old_addr.saturating_add(cur_off);
+            let gap_src_end = old_addr.saturating_add(copy_len);
+            let mut gcur = gap_src_start;
+            while gcur < gap_src_end {
+                if let Some(res) = self
+                    .reserved
+                    .iter()
+                    .find(|r| gcur >= r.start && gcur < r.start.saturating_add(r.len))
+                    .copied()
+                {
+                    let seg_end = res.start.saturating_add(res.len).min(gap_src_end);
+                    let seg_len = seg_end - gcur;
+                    let dst_seg = dst_va.checked_add(gcur - old_addr).ok_or(ENOMEM)?;
+                    self.reserved.push(ReservedRange {
+                        start: dst_seg,
+                        len: seg_len,
+                    });
+                    gcur = seg_end;
+                    continue;
+                }
+                let next_res = self
+                    .reserved
+                    .iter()
+                    .filter(|r| r.start > gcur && r.start < gap_src_end)
+                    .map(|r| r.start)
+                    .min()
+                    .unwrap_or(gap_src_end);
+                let seg_len = next_res - gcur;
+                let dst_seg = dst_va.checked_add(gcur - old_addr).ok_or(ENOMEM)?;
+                if rights == (cap_rights::READ | cap_rights::WRITE) {
+                    self.lazy_rw.push(ReservedRange {
+                        start: dst_seg,
+                        len: seg_len,
+                    });
+                } else if let Err(e) = self.alloc_and_map(dst_seg, seg_len, rights, pending) {
+                    self.rollback_regions(initial_regions, pending);
+                    self.lazy_rw.truncate(initial_lazy);
+                    self.reserved.truncate(initial_reserved);
+                    return Err(e);
+                }
+                gcur = next_res;
+            }
+            cur_off = copy_len;
         }
 
         if cur_off < new_len {
@@ -1244,6 +1508,7 @@ impl GuestMem {
             if let Err(e) = self.alloc_anon_rw_or_lazy(tail_va, tail_len, rights, pending) {
                 self.rollback_regions(initial_regions, pending);
                 self.lazy_rw.truncate(initial_lazy);
+                self.reserved.truncate(initial_reserved);
                 return Err(e);
             }
         }
@@ -1379,6 +1644,10 @@ impl GuestMem {
             return EINVAL;
         };
         let end = addr.saturating_add(aligned_len);
+        let tramp_end = CLONE_TRAMPOLINE_VA.saturating_add(2 * PAGE_SIZE as u64);
+        if addr < tramp_end && end > CLONE_TRAMPOLINE_VA {
+            self.clone_trampoline_mapped = false;
+        }
 
         // Trim or drop reserved `PROT_NONE` and lazy-RW ranges overlapping `[addr, end)`.
         let mut new_reserved = Vec::with_capacity(self.reserved.len());
@@ -1432,7 +1701,24 @@ impl GuestMem {
 
             if overlap_start == r_start && overlap_end == r_end {
                 let removed = self.regions.remove(i);
-                Self::release_backing_if_last(removed.backing, pending);
+                if r_start >= GUEST_MMAP_BASE
+                    && r_end <= GUEST_MMAP_LIMIT
+                    && self.free_va_holes.len() < MAX_FREE_VA_HOLES
+                {
+                    self.free_va_holes.push((r_start, r_end - r_start));
+                }
+                let backing_pages = (removed.backing.total_len as usize) / PAGE_SIZE;
+                if removed.child_rights == (cap_rights::READ | cap_rights::WRITE)
+                    && backing_pages > 0
+                    && backing_pages <= RECYCLE_MAX_PAGES
+                    && self.recycle_pool_pages + backing_pages <= RECYCLE_POOL_BUDGET_PAGES
+                    && Arc::strong_count(&removed.backing) == 1
+                {
+                    self.recycle_pool_pages += backing_pages;
+                    self.recycle_pool.push(removed.backing);
+                } else {
+                    Self::release_backing_if_last(removed.backing, pending);
+                }
             } else {
                 let old = self.regions[i].clone();
                 let mut pieces: [(u64, u64, u64, u32); 2] = [(0, 0, 0, 0); 2];
@@ -1460,7 +1746,11 @@ impl GuestMem {
                 // `MemoryObject`(s) to return quota immediately. When sibling VCores are active
                 // or backing is shared, use the metadata-split path so surviving pages are never
                 // unmapped out from under executing sibling VCores.
-                let exclusive = self.active_vcores <= 1 && Arc::strong_count(&old.backing) == 2;
+                // Only compact partial unmaps when reclaiming >= 64 KiB; small trims use the
+                // zero-copy metadata-split path instead of 7+ alloc/copy/remap SQEs.
+                let exclusive = self.active_vcores <= 1
+                    && overlap_len >= 64 * 1024
+                    && Arc::strong_count(&old.backing) == 2;
                 if exclusive {
                     let mut new_regs: Vec<GuestRegion> = Vec::with_capacity(piece_count);
                     let mut clone_ok = true;
@@ -1635,6 +1925,10 @@ impl GuestMem {
             Err(e) => return e,
         };
         let end = addr.saturating_add(aligned_len);
+        let tramp_end = CLONE_TRAMPOLINE_VA.saturating_add(2 * PAGE_SIZE as u64);
+        if addr < tramp_end && end > CLONE_TRAMPOLINE_VA {
+            self.clone_trampoline_mapped = false;
+        }
 
         // 1. Upgrade any reserved `PROT_NONE` sub-ranges overlapping `[addr, end)`.
         if let Some(rights) = maybe_rights {
@@ -1729,7 +2023,11 @@ impl GuestMem {
                             && ((want_x && (o.child_rights & cap_rights::WRITE) != 0)
                                 || (want_w && (o.child_rights & cap_rights::EXEC) != 0))
                     });
-                    conflict_with_split_siblings || conflict_with_other_regions
+                    let shared_backing_write =
+                        want_w && Arc::strong_count(&self.regions[i].backing) > 1;
+                    conflict_with_split_siblings
+                        || conflict_with_other_regions
+                        || shared_backing_write
                 }
             } else {
                 false
@@ -1807,6 +2105,82 @@ impl GuestMem {
                             pending,
                         );
                         if !matches!(res, Ok(cqe) if cqe.result >= 0) {
+                            // Restore the previous mapping if we already unmapped it; if restoration
+                            // also fails, sync region metadata to unmapped so our state stays exact.
+                            let restored = if old_mapped {
+                                matches!(
+                                    submit_sys_sqe(
+                                        Sqe {
+                                            opcode: opcode::OP_MEM_MAP,
+                                            cap_or_grant: self.regions[i].mem_cap().raw(),
+                                            args: [
+                                                self.child_cap.raw() as u64,
+                                                ov_start,
+                                                old_rights as u64,
+                                                packed,
+                                            ],
+                                            ..Sqe::default()
+                                        },
+                                        pending,
+                                    ),
+                                    Ok(cqe) if cqe.result >= 0
+                                )
+                            } else {
+                                true
+                            };
+                            if !restored {
+                                if !is_partial {
+                                    self.regions[i].mapped_in_child = false;
+                                    self.regions[i].child_rights = 0;
+                                } else {
+                                    let orig = self.regions.remove(i);
+                                    let mut inserted = 0usize;
+                                    if let Some((ps, pl)) = prefix {
+                                        self.regions.insert(
+                                            i + inserted,
+                                            GuestRegion {
+                                                guest_va: ps,
+                                                host_va: orig.host_va,
+                                                len: pl,
+                                                mem_page_offset: orig.mem_page_offset,
+                                                backing: Arc::clone(&orig.backing),
+                                                child_rights: orig.child_rights,
+                                                mapped_in_child: orig.mapped_in_child,
+                                            },
+                                        );
+                                        inserted += 1;
+                                    }
+                                    self.regions.insert(
+                                        i + inserted,
+                                        GuestRegion {
+                                            guest_va: ov_start,
+                                            host_va: orig.host_va + (ov_start - orig.guest_va),
+                                            len: ov_len,
+                                            mem_page_offset: ov_page_off,
+                                            backing: Arc::clone(&orig.backing),
+                                            child_rights: 0,
+                                            mapped_in_child: false,
+                                        },
+                                    );
+                                    inserted += 1;
+                                    if let Some((ss, sl)) = suffix {
+                                        let s_off = ss - orig.guest_va;
+                                        self.regions.insert(
+                                            i + inserted,
+                                            GuestRegion {
+                                                guest_va: ss,
+                                                host_va: orig.host_va + s_off,
+                                                len: sl,
+                                                mem_page_offset: orig.mem_page_offset
+                                                    + (s_off / PAGE_SIZE as u64) as u32,
+                                                backing: orig.backing,
+                                                child_rights: orig.child_rights,
+                                                mapped_in_child: orig.mapped_in_child,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             return ENOMEM;
                         }
                     }
@@ -1873,14 +2247,370 @@ impl GuestMem {
         0
     }
 
+    /// Clone this guest address space into a fresh `Created` child domain for `fork()` / `vfork()`.
+    ///
+    /// Read-only / executable whole-object mappings (`RX` / `RO`, e.g. ELF `.text` and `.rodata`)
+    /// share the underlying `MemoryObject` via `Arc<MemCapBacking>` (zero frames allocated,
+    /// zero bytes copied). Writable or split mappings are eagerly deep-copied into fresh frames.
+    pub fn clone_for_fork(
+        &self,
+        dst_child_cap: CapId,
+        pending: &mut VecDeque<Cqe>,
+    ) -> Result<Self, i64> {
+        let mut dst = Self::new(dst_child_cap, self.quota_cap);
+        dst.reserved = self.reserved.clone();
+        dst.lazy_rw = self.lazy_rw.clone();
+        dst.free_va_holes = self.free_va_holes.clone();
+        dst.brk_start = self.brk_start;
+        dst.brk_cur = self.brk_cur;
+        dst.brk_mapped_end = self.brk_mapped_end;
+        dst.mmap_cursor = self.mmap_cursor;
+        dst.stack_bottom = self.stack_bottom;
+        dst.stack_top = self.stack_top;
+
+        for r in &self.regions {
+            if !r.mapped_in_child {
+                // `PROT_NONE` region: preserve as a reserved VA range so child can re-`mprotect` it.
+                dst.reserved.push(ReservedRange {
+                    start: r.guest_va,
+                    len: r.len,
+                });
+                continue;
+            }
+            let can_share_ro = (r.child_rights & cap_rights::WRITE) == 0
+                && r.mem_page_offset == 0
+                && r.len == r.backing.total_len;
+            if can_share_ro {
+                let map_cqe = submit_sys_sqe(
+                    Sqe {
+                        opcode: opcode::OP_MEM_MAP,
+                        cap_or_grant: r.backing.mem_cap.raw(),
+                        args: [
+                            dst_child_cap.raw() as u64,
+                            r.guest_va,
+                            r.child_rights as u64,
+                            0,
+                        ],
+                        ..Sqe::default()
+                    },
+                    pending,
+                );
+                if matches!(map_cqe, Ok(cqe) if cqe.result >= 0) {
+                    dst.regions.push(GuestRegion {
+                        guest_va: r.guest_va,
+                        host_va: r.host_va,
+                        len: r.len,
+                        mem_page_offset: 0,
+                        backing: Arc::clone(&r.backing),
+                        child_rights: r.child_rights,
+                        mapped_in_child: true,
+                    });
+                    continue;
+                }
+            }
+
+            // Writable, split, or non-shareable region: allocate fresh frames and copy bytes.
+            let src_ptr = r.host_va as *const u8;
+            let total_len = r.len as usize;
+            if let Err(e) = dst.alloc_and_map_with_init(
+                r.guest_va,
+                r.len,
+                r.child_rights,
+                pending,
+                |chunk_off, host_buf| {
+                    let take = total_len.saturating_sub(chunk_off).min(host_buf.len());
+                    if take > 0 {
+                        // SAFETY: `r.host_va` is mapped RW in `linux-emu` for `r.len` bytes.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                src_ptr.add(chunk_off),
+                                host_buf.as_mut_ptr(),
+                                take,
+                            );
+                        }
+                    }
+                },
+            ) {
+                dst.cleanup(pending);
+                return Err(e);
+            }
+        }
+        Ok(dst)
+    }
+
     /// Release all dual-mapped mirrors and capability handles on guest teardown.
     pub fn cleanup(&mut self, pending: &mut VecDeque<Cqe>) {
+        self.flush_recycle_pool(pending);
         self.rollback_regions(0, pending);
         self.reserved.clear();
         self.lazy_rw.clear();
+        self.free_va_holes.clear();
         self.deferred_cqes.clear();
         self.active_vcores = 1;
         self.clone_trampoline_mapped = false;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_mock_kernel {
+    extern crate std;
+
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    use cairn_abi::{CapId, Cqe, PAGE_SIZE, Sqe, cap_rights, errno, futex_op, opcode};
+
+    use super::subtract_interval;
+
+    struct MockMemObj {
+        ptr: *mut u8,
+        bytes: usize,
+    }
+
+    impl Drop for MockMemObj {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.bytes > 0 {
+                let layout = Layout::from_size_align(self.bytes, PAGE_SIZE).unwrap();
+                unsafe { dealloc(self.ptr, layout) };
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct ChildMapping {
+        guest_va: u64,
+        len: u64,
+        mem_cap: u32,
+        rights: u32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct SpawnedVCore {
+        pub cap: CapId,
+        pub vcore_id: u32,
+        pub entry_va: u64,
+        pub sp: u64,
+        pub arg0: u64,
+        pub tls: u64,
+        pub stopped: bool,
+    }
+
+    pub(crate) struct MockKernelState {
+        next_cap: u32,
+        next_vcore_id: u32,
+        mem_objs: BTreeMap<u32, MockMemObj>,
+        child_mappings: Vec<ChildMapping>,
+        pub spawned_vcores: Vec<SpawnedVCore>,
+        pub futex_wakes: Vec<(u64, u32)>,
+    }
+
+    impl MockKernelState {
+        fn new() -> Self {
+            Self {
+                next_cap: 100,
+                next_vcore_id: 1,
+                mem_objs: BTreeMap::new(),
+                child_mappings: Vec::new(),
+                spawned_vcores: Vec::new(),
+                futex_wakes: Vec::new(),
+            }
+        }
+
+        fn submit(&mut self, sqe: Sqe) -> Result<Cqe, i64> {
+            match sqe.opcode {
+                opcode::OP_MEM_ALLOC => {
+                    let pages = sqe.args[0] as usize;
+                    if pages == 0 || pages > super::MAX_ALLOC_PAGES {
+                        return Ok(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+                    }
+                    let bytes = pages * PAGE_SIZE;
+                    let layout = Layout::from_size_align(bytes, PAGE_SIZE).unwrap();
+                    let ptr = unsafe { alloc_zeroed(layout) };
+                    if ptr.is_null() {
+                        return Ok(Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0));
+                    }
+                    let cap = self.next_cap;
+                    self.next_cap += 1;
+                    self.mem_objs.insert(cap, MockMemObj { ptr, bytes });
+                    Ok(Cqe::simple(sqe.user_data, cap as i64, 0))
+                }
+                opcode::OP_MEM_MAP => {
+                    let mem_cap = sqe.cap_or_grant;
+                    let target_dom = sqe.args[0] as u32;
+                    let dst_va = sqe.args[1];
+                    let rights = sqe.args[2] as u32;
+                    let packed = sqe.args[3];
+                    let Some(obj) = self.mem_objs.get(&mem_cap) else {
+                        return Ok(Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0));
+                    };
+                    if target_dom == CapId::SELF_DOMAIN.raw() {
+                        return Ok(Cqe {
+                            user_data: sqe.user_data,
+                            result: 0,
+                            flags: 0,
+                            aux32: 0,
+                            aux64: obj.ptr as usize as u64,
+                        });
+                    }
+                    let want_w = (rights & cap_rights::WRITE) != 0;
+                    let want_x = (rights & cap_rights::EXEC) != 0;
+                    if want_w && want_x {
+                        return Ok(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+                    }
+                    // Enforce Ring-0 per-MemoryObject W^X dual-aliasing invariant.
+                    for m in &self.child_mappings {
+                        if m.mem_cap == mem_cap
+                            && ((want_w && (m.rights & cap_rights::EXEC) != 0)
+                                || (want_x && (m.rights & cap_rights::WRITE) != 0))
+                        {
+                            return Ok(Cqe::simple(sqe.user_data, errno::ERR_PERM, 0));
+                        }
+                    }
+                    let page_cnt = (packed >> 32) as usize;
+                    let map_len = if page_cnt == 0 {
+                        obj.bytes as u64
+                    } else {
+                        (page_cnt * PAGE_SIZE) as u64
+                    };
+                    self.child_mappings.push(ChildMapping {
+                        guest_va: dst_va,
+                        len: map_len,
+                        mem_cap,
+                        rights,
+                    });
+                    Ok(Cqe {
+                        user_data: sqe.user_data,
+                        result: 0,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: dst_va,
+                    })
+                }
+                opcode::OP_MEM_UNMAP => {
+                    let target_dom = sqe.cap_or_grant;
+                    if target_dom != CapId::SELF_DOMAIN.raw() {
+                        let va = sqe.args[0];
+                        let len = sqe.args[1];
+                        let end = va.saturating_add(len);
+                        let mut next = Vec::with_capacity(self.child_mappings.len());
+                        for m in self.child_mappings.drain(..) {
+                            let (left, right) = subtract_interval(m.guest_va, m.len, va, end);
+                            if let Some((s, l)) = left {
+                                next.push(ChildMapping {
+                                    guest_va: s,
+                                    len: l,
+                                    ..m
+                                });
+                            }
+                            if let Some((s, l)) = right {
+                                next.push(ChildMapping {
+                                    guest_va: s,
+                                    len: l,
+                                    ..m
+                                });
+                            }
+                        }
+                        self.child_mappings = next;
+                    }
+                    Ok(Cqe::simple(sqe.user_data, 0, 0))
+                }
+                opcode::OP_CAP_REVOKE => {
+                    let cap = sqe.cap_or_grant;
+                    self.mem_objs.remove(&cap);
+                    Ok(Cqe::simple(sqe.user_data, 0, 0))
+                }
+                opcode::OP_VCORE_CREATE => {
+                    let cap = CapId(self.next_cap);
+                    self.next_cap += 1;
+                    let vcore_id = self.next_vcore_id;
+                    self.next_vcore_id += 1;
+                    self.spawned_vcores.push(SpawnedVCore {
+                        cap,
+                        vcore_id,
+                        entry_va: sqe.args[0],
+                        sp: sqe.args[1],
+                        arg0: sqe.args[2],
+                        tls: sqe.args[3],
+                        stopped: false,
+                    });
+                    Ok(Cqe {
+                        user_data: sqe.user_data,
+                        result: cap.raw() as i64,
+                        flags: 0,
+                        aux32: vcore_id,
+                        aux64: 0,
+                    })
+                }
+                opcode::OP_VCORE_STOP => {
+                    let cap = CapId(sqe.cap_or_grant);
+                    for vc in &mut self.spawned_vcores {
+                        if vc.cap == cap {
+                            vc.stopped = true;
+                        }
+                    }
+                    Ok(Cqe::simple(sqe.user_data, 0, 0))
+                }
+                opcode::OP_FUTEX => {
+                    let host_va = sqe.args[0];
+                    let op = sqe.args[1];
+                    let count = sqe.args[2] as u32;
+                    if op == futex_op::WAKE {
+                        self.futex_wakes.push((host_va, count));
+                        Ok(Cqe::simple(sqe.user_data, 0, 0))
+                    } else {
+                        Ok(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0))
+                    }
+                }
+                _ => Ok(Cqe::simple(sqe.user_data, errno::ERR_NOSYS, 0)),
+            }
+        }
+    }
+
+    std::thread_local! {
+        static ACTIVE: RefCell<Option<MockKernelState>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn try_submit(sqe: Sqe) -> Option<Result<Cqe, i64>> {
+        ACTIVE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            borrow.as_mut().map(|st| st.submit(sqe))
+        })
+    }
+
+    pub(crate) fn spawned_vcores() -> Vec<SpawnedVCore> {
+        ACTIVE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|st| st.spawned_vcores.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn futex_wakes() -> Vec<(u64, u32)> {
+        ACTIVE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|st| st.futex_wakes.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub(crate) fn with_mock_guest_kernel<R>(f: impl FnOnce() -> R) -> R {
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                ACTIVE.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+            }
+        }
+        ACTIVE.with(|cell| {
+            *cell.borrow_mut() = Some(MockKernelState::new());
+        });
+        let _guard = Guard;
+        f()
     }
 }
 

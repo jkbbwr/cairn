@@ -57,6 +57,7 @@ pub mod fs;
 #[cfg(feature = "alloc")]
 pub mod log_svc;
 pub mod net;
+pub mod perm;
 pub mod proc;
 pub mod pty;
 pub mod rpc;
@@ -121,7 +122,7 @@ pub use proc::{
     decode_store_tag_pair, decode_store_tag_req, encode_launch_block,
     encode_launch_block_with_props, encode_store_name_req, encode_store_obj_summary,
     encode_store_query_req, encode_store_snap_summary, encode_store_tag_req, lifecycle_flag,
-    lifecycle_mailbox_from_slab, lifecycle_mailbox_offset, proc_op, prop_kind,
+    init_lifecycle_mailbox_in_slab, lifecycle_mailbox_from_slab, lifecycle_mailbox_offset, proc_op, prop_kind,
 };
 pub use rpc::{
     DEFAULT_CLIENT_DOORBELL_TAG, DEFAULT_DESCRIBE_MAX_LEN, DEFAULT_MAX_BATCH,

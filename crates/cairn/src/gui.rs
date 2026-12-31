@@ -1,9 +1,9 @@
 //! Shared native GUI windowing & zero-copy `MemoryObject` pixel surface helpers
 //! (`cairn::gui`) over `cairn.fb.v1` + `cairn-gpu`.
 //!
-//! Eliminates duplicated `fb-svc` connection, `OP_MEM_ALLOC`/`OP_MEM_MAP` backbuffer
+//! Provides `fb-svc` connection setup, `OP_MEM_ALLOC`/`OP_MEM_MAP` backbuffer
 //! management, 4 MiB quota resize fallback, lifecycle cancellation polling, and teardown
-//! logic across graphical Cairn applications (`clock`, `top`, `tracker`, `term`).
+//! for graphical Cairn applications.
 
 use core::ptr::NonNull;
 use core::slice;
@@ -16,7 +16,7 @@ use cairn_rt::{SlabView, SystemRing};
 use cairn_svc::fb::FbServiceClient;
 
 pub use cairn_gpu::{Canvas, DirtyRect, canvas::Rect};
-pub use cairn_svc::fb::{FbInputEvent, fb_input_kind};
+pub use cairn_svc::fb::{FbInputEvent, MAX_CLIPBOARD_BYTES, fb_input_kind};
 
 use crate::error::{Error, Result};
 use crate::lifecycle::{self, LifecycleEvent, LifecycleState};
@@ -729,6 +729,50 @@ impl GuiWindow {
         }
     }
 
+    /// Writes `data` (up to [`MAX_CLIPBOARD_BYTES`]) into the compositor-owned capability
+    /// clipboard. Only permitted while this window holds compositor focus.
+    pub fn clipboard_set(&mut self, data: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::NotAvailable("window closed"));
+        }
+        let sid = self.surface_id;
+        match crate::__rt::with_runtime(|rt| self.fb.clipboard_set(rt.sys, sid, data)) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(Error::Errno(e)),
+            None => Err(Error::NotAvailable("runtime unavailable")),
+        }
+    }
+
+    /// Reads the compositor-owned capability clipboard into `out`, returning the number of
+    /// bytes read. Strictly gated to the currently focused window.
+    pub fn clipboard_get(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.closed {
+            return Err(Error::NotAvailable("window closed"));
+        }
+        let sid = self.surface_id;
+        match crate::__rt::with_runtime(|rt| self.fb.clipboard_get(rt.sys, sid, out)) {
+            Some(Ok(n)) => Ok(n),
+            Some(Err(e)) => Err(Error::Errno(e)),
+            None => Err(Error::NotAvailable("runtime unavailable")),
+        }
+    }
+
+    /// Requests the compositor to spawn the Trusted Path SAK Admin Shell (`term --sak`).
+    /// Strictly gated by `fb-svc` to `TrustTier::System` GUI surfaces (e.g. `sak-ui`).
+    pub fn request_sak_shell(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(Error::NotAvailable("window closed"));
+        }
+        match crate::__rt::with_runtime(|rt| {
+            self.fb
+                .request_spawn_app(rt.sys, cairn_svc::fb::fb_spawn_app::SAK_ADMIN)
+        }) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(e)) => Err(Error::Errno(e)),
+            None => Err(Error::NotAvailable("runtime unavailable")),
+        }
+    }
+
     /// Polls the next queued [`FbInputEvent`] (fetching a fresh batch from `fb-svc` only when
     /// the local queue is empty).
     ///
@@ -823,7 +867,7 @@ mod tests {
     #[test]
     fn validate_map_result_rejects_short_and_null_mappings() {
         let byte_len = 760 * 540 * 4;
-        // Exact bug previously present in `tracker`: result >= 0 but smaller than byte_len!
+        // Result >= 0 but smaller than byte_len must be rejected.
         assert!(!validate_map_result(0, 0x1000_0000, byte_len));
         assert!(!validate_map_result((byte_len - 4096) as i64, 0x1000_0000, byte_len));
         assert!(!validate_map_result(-5, 0x1000_0000, byte_len));

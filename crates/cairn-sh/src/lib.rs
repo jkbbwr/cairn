@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 //! Cairn OS fish-like interactive capability-native shell and live inspector suite.
 //!
-//! `cairn-sh` is `#![no_std]` + `alloc` with zero external dependencies and communicates
-//! with the surrounding runtime strictly through [`ShellHost`], making the entire shell,
-//! line editor, syntax highlighter, and every command 100% host-testable.
+//! `cairn-sh` is `#![no_std]` + `alloc` and communicates with the surrounding runtime
+//! through [`ShellHost`], making the shell, line editor, syntax highlighter, and
+//! commands host-testable.
 
 extern crate alloc;
 
@@ -225,6 +225,11 @@ pub trait ShellHost {
     /// Returns `true` when stdout is attached to an interactive terminal (not piped/captured).
     fn is_interactive(&self) -> bool {
         true
+    }
+
+    /// Query the live terminal width in columns (e.g. from `pty-svc`), if available.
+    fn terminal_cols(&mut self) -> Option<usize> {
+        None
     }
 
     /// Park the calling VCore cleanly until console input arrives or `timeout_ms` elapses.
@@ -780,6 +785,60 @@ pub trait ShellHost {
     fn last_error_detail(&mut self) -> Option<ErrorDetail> {
         None
     }
+
+    // --- SAK Trusted-Path Inbox & Launch CapAttestation (Admin-only) ---
+
+    fn sak_inbox_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn sak_inbox_decide(
+        &mut self,
+        _req_id: u64,
+        _approve: bool,
+        _scope: u8,
+    ) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn sak_grants_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn sak_cap_list(&mut self) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn sak_cap_set(&mut self, _path: &str, _caps_spec: &str) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    fn sak_cap_revoke(&mut self, _target: &str) -> Result<String, i64> {
+        Err(errno::ERR_PERM)
+    }
+
+    // --- Capability-Native Elevation (`vouch`) ---
+
+    /// Submits a non-blocking SAK Inbox capability elevation request for `(prog, args, extra_caps)`.
+    /// Returns `Ok((req_id, state, missing_caps_summary))` where `req_id == 0` means no
+    /// capabilities are missing and the command can run directly without SAK approval.
+    fn vouch_request(
+        &mut self,
+        _prog: &str,
+        _args: &[&str],
+        _scope: u8,
+        _extra_caps: &str,
+    ) -> Result<(u64, u8, String), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Non-blocking poll for an in-flight `vouch` SAK Inbox request, returning `(perm_state, scope)`.
+    fn vouch_poll(&mut self, _req_id: u64) -> Result<(u8, u8), i64> {
+        Err(errno::ERR_NOSYS)
+    }
+
+    /// Cancels a pending `vouch` SAK Inbox request (e.g. when the user presses `Ctrl+C`).
+    fn vouch_cancel(&mut self, _req_id: u64) {}
 }
 
 /// Human-readable hardware IOMMU backend name.

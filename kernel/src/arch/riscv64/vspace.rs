@@ -291,14 +291,47 @@ impl PtConfig for RiscvPtConfig {
     }
 }
 
-/// Allocates the next non-zero 16-bit ASID, flushing all TLBs on generation rollover.
+/// Cached maximum hardware ASID width (`(1 << ASIDLEN) - 1`) probed once from `satp`.
+/// `u32::MAX` means not yet probed.
+static MAX_HW_ASID: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Probes `satp.ASIDLEN` per RISC-V Privileged Spec §4.1.11 by writing all-1s to the
+/// `satp.ASID` field while keeping the current root PPN/mode intact, reading back the
+/// writable bits, and immediately restoring the original `satp`.
+pub fn max_hw_asid() -> u16 {
+    let cached = MAX_HW_ASID.load(Ordering::Acquire);
+    if cached != u32::MAX {
+        return cached as u16;
+    }
+    let saved_irq = crate::arch::irq_save_disable();
+    let orig_satp = read_satp();
+    let probe_satp = orig_satp | (0xFFFFu64 << 44);
+    let max_asid = unsafe {
+        asm!("csrw satp, {0}", in(reg) probe_satp, options(nostack));
+        let readback = read_satp();
+        asm!("csrw satp, {0}", in(reg) orig_satp, options(nostack));
+        asm!("sfence.vma zero, zero", options(nostack));
+        ((readback >> 44) & 0xFFFF) as u16
+    };
+    crate::arch::irq_restore(saved_irq);
+    MAX_HW_ASID.store(max_asid as u32, Ordering::Release);
+    max_asid
+}
+
+/// Allocates the next non-zero ASID within hardware `satp.ASIDLEN`, flushing all TLBs on rollover.
+#[allow(dead_code)]
 pub fn alloc_asid(next_asid: &mut u16) -> u16 {
-    if *next_asid == 0 {
+    let max_asid = max_hw_asid();
+    if max_asid == 0 {
+        return 0;
+    }
+    if *next_asid == 0 || *next_asid > max_asid {
         super::smp::tlb_shootdown_all();
         *next_asid = 1;
     }
     let asid = *next_asid;
-    *next_asid = asid.wrapping_add(1);
+    *next_asid = if asid >= max_asid { 0 } else { asid + 1 };
     asid
 }
 
@@ -395,6 +428,95 @@ impl VSpace {
                 options(nomem, nostack),
             );
         }
+    }
+
+    /// False on RISC-V because cross-hart TLB shootdowns require SBI RFNC via `shootdown_domain_tlb`.
+    pub const UNMAP_RANGE_BROADCASTS_TLB: bool = false;
+
+    /// Returns `true` iff the 2 MiB L1 slot covering 2 MiB-aligned `va` is completely unmapped.
+    pub fn is_2m_slot_empty(&self, va: u64) -> bool {
+        let mode = active_mode();
+        if (va & HUGE_PAGE_MASK) != 0 || va >= mode.user_va_limit() {
+            return false;
+        }
+        let mem = KernelPtMem;
+        let mut table_pa = self.root_phys.0;
+        for level in (2..mode.levels()).rev() {
+            let entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, level));
+            if !RiscvPtConfig::is_branch(entry, level) {
+                return (entry & PTE_V) == 0;
+            }
+            table_pa = RiscvPtConfig::entry_addr(entry, level);
+        }
+        let l1_entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, 1));
+        (l1_entry & PTE_V) == 0
+    }
+
+    /// Maps up to `count` contiguous 4 KiB pages starting at `(base_va, base_pa)` within a
+    /// single L0 page table, stopping before any already-valid PTE.
+    pub fn map_4k_batch_unmapped(
+        &mut self,
+        base_va: u64,
+        base_pa: PhysAddr,
+        count: usize,
+        flags: MapFlags,
+    ) -> Result<usize, i64> {
+        let mode = active_mode();
+        if count == 0
+            || (base_va & PAGE_OFFSET_MASK) != 0
+            || !base_pa.is_aligned()
+            || base_va
+                .checked_add((count * PAGE_SIZE) as u64)
+                .is_none_or(|e| e > mode.user_va_limit())
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let pte_flags = Self::encode_leaf_flags(flags)?;
+        let start_idx = pt_walk::va_level_index(base_va, 0);
+        let max_in_l0 = (512 - start_idx).min(count);
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l0_pa = pt_walk::walk_to_l0_alloc::<RiscvPtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            mode.levels(),
+            base_va,
+            false,
+            || Self::sfence_asid(asid),
+        )?;
+        let mut mapped = 0usize;
+        while mapped < max_in_l0 {
+            let idx = start_idx + mapped;
+            if (mem.read_entry(l0_pa, idx) & PTE_V) != 0 {
+                break;
+            }
+            let pa = PhysAddr(base_pa.0 + (mapped * PAGE_SIZE) as u64);
+            mem.write_entry(l0_pa, idx, pa_to_pte_ppn(pa) | pte_flags);
+            mapped += 1;
+        }
+        if mapped > 0 {
+            if mapped <= 4 {
+                for m in 0..mapped {
+                    let va = base_va + (m * PAGE_SIZE) as u64;
+                    unsafe {
+                        asm!(
+                            "sfence.vma {va}, {asid}",
+                            va = in(reg) va,
+                            asid = in(reg) asid as u64,
+                            options(nomem, nostack),
+                        );
+                    }
+                }
+            } else {
+                Self::sfence_asid(asid);
+            }
+            if flags.contains(MapFlags::EXEC) {
+                unsafe {
+                    asm!("fence.i", options(nomem, nostack));
+                }
+            }
+        }
+        Ok(mapped)
     }
 
     /// Maps a single 4 KiB physical frame `pa` at virtual address `va` with `flags`.
@@ -620,19 +742,27 @@ impl VSpace {
         Some((PhysAddr(pa), Self::decode_leaf_flags(entry)))
     }
 
-    /// Activates this `VSpace` on the current hart by loading `satp` and issuing `sfence.vma`.
+    /// Activates this `VSpace` on the current hart by loading `satp`.
+    /// When hardware ASIDs are supported and `self.asid != 0`, skips the full `sfence.vma`
+    /// because ASID rollover and unmaps already issue targeted `sfence.vma` / SBI RFNC flushes.
     pub fn activate(&self) {
         let mode = active_mode().satp_mode_bits();
         let satp = (mode << 60)
             | ((self.asid as u64) << 44)
             | ((self.root_phys.0 >> 12) & SATP_PPN_MASK);
-        unsafe {
-            asm!(
-                "csrw satp, {0}",
-                "sfence.vma",
-                in(reg) satp,
-                options(nomem, nostack),
-            );
+        if max_hw_asid() > 0 && self.asid != 0 {
+            unsafe {
+                asm!("csrw satp, {0}", in(reg) satp, options(nomem, nostack));
+            }
+        } else {
+            unsafe {
+                asm!(
+                    "csrw satp, {0}",
+                    "sfence.vma",
+                    in(reg) satp,
+                    options(nomem, nostack),
+                );
+            }
         }
     }
 
@@ -647,13 +777,19 @@ impl VSpace {
         if cur_pa != kroot.0 {
             let mode = active_mode().satp_mode_bits();
             let satp = (mode << 60) | ((kroot.0 >> 12) & SATP_PPN_MASK);
-            unsafe {
-                asm!(
-                    "csrw satp, {0}",
-                    "sfence.vma",
-                    in(reg) satp,
-                    options(nomem, nostack),
-                );
+            if max_hw_asid() > 0 {
+                unsafe {
+                    asm!("csrw satp, {0}", in(reg) satp, options(nomem, nostack));
+                }
+            } else {
+                unsafe {
+                    asm!(
+                        "csrw satp, {0}",
+                        "sfence.vma",
+                        in(reg) satp,
+                        options(nomem, nostack),
+                    );
+                }
             }
         }
     }

@@ -170,6 +170,49 @@ pub fn cairn_abi_layer(elf_bytes: &[u8]) -> CairnAbiLayer {
     CairnAbiLayer::Native
 }
 
+/// Returns `true` if `elf_bytes` is a foreign Linux ELF64 executable (either a static/non-PIE
+/// `ET_EXEC` binary or a dynamically-linked `ET_DYN` PIE binary carrying a `PT_INTERP`
+/// program header) rather than a native Cairn PIE binary.
+pub fn is_foreign_linux_elf(elf_bytes: &[u8]) -> bool {
+    if elf_bytes.len() < 64
+        || &elf_bytes[0..4] != b"\x7fELF"
+        || elf_bytes[4] != 2
+        || elf_bytes[5] != 1
+    {
+        return false;
+    }
+    let e_type = u16::from_le_bytes([elf_bytes[16], elf_bytes[17]]);
+    if e_type == 2 {
+        return true;
+    }
+    if e_type != 3 {
+        return false;
+    }
+    let e_phoff = u64::from_le_bytes(elf_bytes[32..40].try_into().unwrap_or([0; 8])) as usize;
+    let e_phentsize = u16::from_le_bytes([elf_bytes[54], elf_bytes[55]]) as usize;
+    let e_phnum = u16::from_le_bytes([elf_bytes[56], elf_bytes[57]]) as usize;
+    if e_phentsize < 56 || e_phnum == 0 {
+        return false;
+    }
+    for i in 0..e_phnum.min(64) {
+        let Some(off) = e_phoff.checked_add(i.saturating_mul(e_phentsize)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(4) else {
+            break;
+        };
+        if end > elf_bytes.len() {
+            break;
+        }
+        let p_type = u32::from_le_bytes(elf_bytes[off..end].try_into().unwrap_or([0; 4]));
+        if p_type == 3 {
+            // `PT_INTERP` (dynamic linker path, e.g. `/lib/ld-linux-aarch64.so.1`)
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolve a virtual instruction pointer `pc` against an ELF64 image's `.symtab`/`.strtab`
 /// sections, returning `(symbol_name, offset_within_symbol)` for crash diagnostics.
 ///
@@ -202,7 +245,7 @@ pub fn resolve_elf_symbol_with_bias<'a>(
         return None;
     }
 
-    let mut best: Option<(&'a str, u64)> = None;
+    let mut best: Option<(&'a str, u64, bool)> = None;
     for i in 0..shnum {
         let sh_base = shoff.checked_add(i.checked_mul(shentsize)?)?;
         if sh_base.checked_add(ELF64_SHDR_SIZE)? > elf_bytes.len() {
@@ -258,17 +301,22 @@ pub fn resolve_elf_symbol_with_bias<'a>(
             if st_size == 0 && delta >= 0x1_0000 {
                 continue;
             }
+            let is_func = sym_type == 2;
             if let Some(tail) = strtab.get(st_name..)
                 && let Some(nul) = tail.iter().position(|&b| b == 0)
                 && let Ok(name) = core::str::from_utf8(&tail[..nul])
                 && !name.is_empty()
-                && best.is_none_or(|(_, best_delta)| delta < best_delta)
+                && !name.starts_with('$')
+                && !name.starts_with(".L")
+                && best.is_none_or(|(_, best_delta, best_is_func)| {
+                    delta < best_delta || (delta == best_delta && is_func && !best_is_func)
+                })
             {
-                best = Some((name, delta));
+                best = Some((name, delta, is_func));
             }
         }
     }
-    best
+    best.map(|(name, delta, _)| (name, delta))
 }
 
 /// Default page-aligned virtual address window in the loader domain used as temporary
@@ -971,14 +1019,12 @@ fn load_segments_and_start(
                 .checked_add(chunk_len_usize)
                 .ok_or(errno::ERR_INVAL)?;
 
-            // 1. Allocate zeroed physical frames billed to the child's quota.
             let alloc_cqe = submit_checked(
                 sys,
                 sqe_mem_alloc(cfg.quota_cap, chunk_pages, next_user_data(next_ud)),
             )?;
             let mem_cap = CapId(alloc_cqe.result as u32);
 
-            // 2. Temporarily map RW into our own loader scratch VA window.
             let map_self_res = submit_checked(
                 sys,
                 sqe_mem_map(
@@ -994,10 +1040,10 @@ fn load_segments_and_start(
                 return Err(e);
             }
 
-            // 3. Copy overlapping initialized file bytes into the scratch mapping
-            //    (fresh frames are already zeroed by the kernel for `.bss`), then apply
-            //    any PIE `R_*_RELATIVE` relocations directly in the RW scratch window
-            //    so the child mapping preserves 100% strict W^X.
+            // Copy overlapping initialized file bytes into the scratch mapping
+            // (fresh frames are already zeroed by the kernel for `.bss`), then apply
+            // any PIE `R_*_RELATIVE` relocations directly in the RW scratch window
+            // so the child mapping preserves strict W^X.
             {
                 // SAFETY: `OP_MEM_MAP` succeeded for
                 // `[loader_scratch_va, loader_scratch_va + chunk_len)` with RW rights.
@@ -1025,7 +1071,6 @@ fn load_segments_and_start(
                 }
             }
 
-            // 4. Unmap the temporary scratch mapping from our own address space.
             let unmap_res = submit_checked(
                 sys,
                 sqe_mem_unmap(
@@ -1040,7 +1085,6 @@ fn load_segments_and_start(
                 return Err(e);
             }
 
-            // 5. Map the populated frames into the child domain with strict W^X rights.
             let map_child_res = submit_checked(
                 sys,
                 sqe_mem_map(
@@ -1051,8 +1095,8 @@ fn load_segments_and_start(
                     next_user_data(next_ud),
                 ),
             );
-            // 6. Close our local `mem_cap` handle so loader CSpace slots never leak
-            //    (OP_CAP_CLOSE only drops our slot; child page tables keep the frames live).
+            // Close our local `mem_cap` handle so loader CSpace slots never leak
+            // (OP_CAP_CLOSE only drops our slot; child page tables keep the frames live).
             close_cap_best_effort(sys, mem_cap, next_ud);
             map_child_res?;
 
@@ -1061,7 +1105,6 @@ fn load_segments_and_start(
         }
     }
 
-    // 7. Start the child domain's initial VCore at `e_entry + load_bias`.
     let _ = submit_checked(
         sys,
         sqe_vcore_start(child_dom_cap, entry_va, next_user_data(next_ud)),
@@ -1100,11 +1143,10 @@ pub fn spawn_elf_from_bytes_with_hook(
         return Err(errno::ERR_INVAL);
     }
 
-    // Step 1: Parse & pre-validate all PT_LOAD segments and DT_RELA entries before
+    // Parse and pre-validate all PT_LOAD segments and DT_RELA entries before
     // creating any kernel objects.
     let parsed = parse_elf64(elf_bytes)?;
 
-    // Step 2: Select per-domain randomized load bias for ET_DYN PIE images (0 for ET_EXEC).
     let load_bias = if parsed.is_pie() {
         let clock_entropy = sys
             .submit_sync(crate::app::sqe_sys_info(
@@ -1121,12 +1163,10 @@ pub fn spawn_elf_from_bytes_with_hook(
         0
     };
 
-    // Step 3: Create the suspended child domain.
     let create_cqe = submit_checked(sys, sqe_domain_create(cfg, next_user_data(next_ud)))?;
     let child_dom_cap = CapId(create_cqe.result as u32);
     let child_dom_id = create_cqe.aux32;
 
-    // Step 3b: Optional supervisor pre-start hook (e.g., mapping direct service rings).
     if let Err(e) = pre_start(sys, next_ud, child_dom_cap) {
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_REVOKE,
@@ -1138,7 +1178,6 @@ pub fn spawn_elf_from_bytes_with_hook(
         return Err(e);
     }
 
-    // Steps 4-5: Load & relocate all PT_LOAD segments and start the child VCore; revoke on failure.
     if let Err(e) = load_segments_and_start(sys, &parsed, cfg, child_dom_cap, load_bias, next_ud) {
         let _ = sys.submit_sync(Sqe {
             opcode: opcode::OP_CAP_REVOKE,
@@ -1449,6 +1488,29 @@ mod tests {
         assert_eq!(cairn_abi_layer(&native_elf), CairnAbiLayer::Native);
     }
 
+    #[test]
+    fn is_foreign_linux_elf_detects_et_exec_and_pt_interp_pie() {
+        let mut et_exec = vec![0u8; 64];
+        et_exec[0..4].copy_from_slice(b"\x7fELF");
+        et_exec[4] = 2;
+        et_exec[5] = 1;
+        et_exec[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        assert!(is_foreign_linux_elf(&et_exec));
+
+        let mut dyn_pie = vec![0u8; 64 + 56];
+        dyn_pie[0..4].copy_from_slice(b"\x7fELF");
+        dyn_pie[4] = 2;
+        dyn_pie[5] = 1;
+        dyn_pie[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        dyn_pie[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        dyn_pie[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        dyn_pie[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        dyn_pie[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD only -> Cairn native PIE
+        assert!(!is_foreign_linux_elf(&dyn_pie));
+        dyn_pie[64..68].copy_from_slice(&3u32.to_le_bytes()); // PT_INTERP -> foreign Linux PIE
+        assert!(is_foreign_linux_elf(&dyn_pie));
+    }
+
     fn build_elf64_typed(e_type: u16, entry: u64, phdrs: &[TestPhdr], payload: &[u8]) -> Vec<u8> {
         let mut out = build_elf64(entry, phdrs, payload);
         out[16..18].copy_from_slice(&e_type.to_le_bytes());
@@ -1740,7 +1802,7 @@ mod tests {
             seen.insert(cur);
             prev = cur;
         }
-        // Should spread widely across the 8,192-slot window.
+        // Should spread widely across the ASLR slot window.
         assert!(seen.len() > 50);
     }
 

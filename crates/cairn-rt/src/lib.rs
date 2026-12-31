@@ -5,7 +5,7 @@
 //! Provides the single-trap `ring_enter` ABI, the initial `UserBootstrap` descriptor,
 //! high-level `SystemRing` submission/completion helpers, safe `SlabView` slicing over
 //! mapped `BufferSlab` memory, and a private `InflightSlotSet` bitset for consumer-side
-//! anti-duplicate-slot enforcement (§3.3).
+//! anti-duplicate-slot enforcement.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::NonNull;
@@ -65,7 +65,7 @@ pub use cairn_abi::{
 /// if not passed dynamically in `_start`'s first argument register (`x0`/`rdi`/`a0`).
 pub const USER_BOOTSTRAP_VA: usize = 0x0000_0000_0020_0000;
 
-/// Single-trap syscall into the Cairn microkernel (§4).
+/// Single-trap syscall into the Cairn microkernel.
 ///
 /// Kicks the calling VCore's System SQ (when `enter_flags::SUBMIT` is set) and/or
 /// parks the VCore until `min_complete` CQEs arrive or `deadline_ns` expires
@@ -273,6 +273,7 @@ impl UserBootstrap {
 pub struct SystemRing {
     ring: RingProducer,
     active_bitmap: Option<&'static ActiveBitmap>,
+    trap_cqe_hook: Option<fn(Cqe)>,
 }
 
 impl SystemRing {
@@ -281,6 +282,7 @@ impl SystemRing {
         Self {
             ring,
             active_bitmap: None,
+            trap_cqe_hook: None,
         }
     }
 
@@ -292,7 +294,16 @@ impl SystemRing {
         Self {
             ring,
             active_bitmap: Some(active_bitmap),
+            trap_cqe_hook: None,
         }
+    }
+
+    /// Registers a callback invoked whenever [`drain_cq`] or [`submit_sync`] encounters
+    /// an asynchronous `SYSCALL_TRAP` or `FAULT` CQE while performing unrelated ring I/O
+    /// (such as IPC waits inside a supervisor/pager domain), preventing lost child traps.
+    #[inline]
+    pub fn set_trap_cqe_hook(&mut self, hook: Option<fn(Cqe)>) {
+        self.trap_cqe_hook = hook;
     }
 
     /// Returns the attached VCore `ActiveBitmap`, if constructed from [`UserBootstrap`].
@@ -475,6 +486,13 @@ impl SystemRing {
     pub fn drain_cq(&mut self, mut f: impl FnMut(Cqe)) -> usize {
         let mut count = 0usize;
         while let Some(cqe) = self.ring.pop_cqe() {
+            if (cqe.flags & (cqe_flags::SYSCALL_TRAP | cqe_flags::FAULT)) != 0 {
+                if let Some(hook) = self.trap_cqe_hook {
+                    hook(cqe);
+                    count += 1;
+                    continue;
+                }
+            }
             f(cqe);
             count += 1;
         }
@@ -502,6 +520,12 @@ impl SystemRing {
             let mut popped = false;
             while let Some(cqe) = self.ring.pop_cqe() {
                 popped = true;
+                if (cqe.flags & (cqe_flags::SYSCALL_TRAP | cqe_flags::FAULT)) != 0 {
+                    if let Some(hook) = self.trap_cqe_hook {
+                        hook(cqe);
+                        continue;
+                    }
+                }
                 if (cqe.flags & cqe_flags::WATCH) == 0 && cqe.user_data == target_ud {
                     found = Some(cqe);
                     break;
@@ -556,7 +580,7 @@ impl SystemRing {
 
     /// Pure kernel timer sleep for `timeout_ns` nanoseconds via async `OP_TIMER_ARM`.
     ///
-    /// Physically immune to stale doorbell `watch_cqe`s or `ActiveBitmap` bits — the kernel
+    /// Immune to stale doorbell `watch_cqe`s or `ActiveBitmap` bits; the kernel
     /// defers the completion CQE until the tickless deadline expires.
     #[inline]
     pub fn sleep_ns(&mut self, timeout_ns: u64, user_data: u64) {
@@ -886,6 +910,27 @@ pub const fn sqe_vcore_wake(target_vcore_idx: u32, user_data: u64) -> Sqe {
     }
 }
 
+/// Builds an `OP_DOMAIN_SET_NAME` SQE setting a domain's kernel debug name (up to 24 ASCII bytes).
+///
+/// Packs the name inline across `args[0..3]` as 3 little-endian `u64` words with the byte
+/// length in both `len` and `args[3]` (zero pointer dereference, zero slab copy).
+#[inline]
+pub const fn sqe_domain_set_name(dom_cap: CapId, name: &str, user_data: u64) -> Sqe {
+    let (words, name_len) = cairn_abi::pack_domain_debug_name(name);
+    Sqe {
+        opcode: opcode::OP_DOMAIN_SET_NAME,
+        flags: 0,
+        cap_or_grant: dom_cap.raw(),
+        user_data,
+        slab_slot: 0,
+        slab_gen: 0,
+        slot_idx: 0,
+        slab_offset: 0,
+        len: name_len as u32,
+        args: [words[0], words[1], words[2], name_len as u64],
+    }
+}
+
 /// Extracts the non-zero escrow `grant_id` from a successful `OP_CAP_SEND` completion `Cqe`.
 #[inline]
 pub fn extract_grant_id(cqe: &Cqe) -> Result<u32, i64> {
@@ -1029,7 +1074,7 @@ impl SlabView {
     }
 }
 
-/// Private consumer-side bitset tracking in-flight `BufferSlab` slots (§3.3).
+/// Private consumer-side bitset tracking in-flight `BufferSlab` slots.
 ///
 /// Rejects duplicate concurrent submissions referencing the same `slot_idx`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1096,8 +1141,7 @@ pub const RING_VA_POOL_STRIDE: u64 = 0x0000_0000_0010_0000;
 /// Fixed-overhead, pure `#![no_std]` O(1) reusable virtual address pool for SPSC ring mappings.
 ///
 /// Tracks `1024` disjoint `stride`-aligned virtual windows (`1 GiB` total VA span by default)
-/// using a 128-byte bitset with zero heap allocation, eliminating hand-partitioned magic VA
-/// tables across supervisors and services.
+/// using a 128-byte bitset with zero heap allocation.
 #[derive(Clone, Copy, Debug)]
 pub struct RingVaPool {
     base: u64,

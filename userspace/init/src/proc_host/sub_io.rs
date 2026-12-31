@@ -30,7 +30,10 @@ impl Drop for SubExecGuard {
     }
 }
 
-fn cached_initrd_archive(sys: &mut SystemRing, next_ud: &mut u64) -> Option<TarArchive<'static>> {
+pub(super) fn cached_initrd_archive(
+    sys: &mut SystemRing,
+    next_ud: &mut u64,
+) -> Option<TarArchive<'static>> {
     let mut len = INITRD_LEN_CACHE.load(Ordering::Acquire);
     if len == 0 {
         for idx in 0..MAX_BOOT_MODULES {
@@ -54,7 +57,7 @@ fn cached_initrd_archive(sys: &mut SystemRing, next_ud: &mut u64) -> Option<TarA
     Some(TarArchive::new(slice))
 }
 
-fn find_initrd_elf(archive: TarArchive<'static>, name: &str) -> Option<&'static [u8]> {
+pub(super) fn find_initrd_elf(archive: TarArchive<'static>, name: &str) -> Option<&'static [u8]> {
     if let Some(bytes) = archive.find(name) {
         return Some(bytes);
     }
@@ -68,6 +71,7 @@ fn find_initrd_elf(archive: TarArchive<'static>, name: &str) -> Option<&'static 
 
 struct SubCaptureProcIo<'a, IO: ProcIo> {
     inner: &'a mut IO,
+    prog_name: &'a str,
     captured: &'a mut Vec<u8>,
 }
 
@@ -175,11 +179,11 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
 
     fn store_rollback(
         &mut self,
-        sys: &mut SystemRing,
-        next_ud: &mut u64,
-        label: &str,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        _label: &str,
     ) -> Result<(), i64> {
-        self.inner.store_rollback(sys, next_ud, label)
+        Err(errno::ERR_PERM)
     }
 
     fn fs_read(
@@ -379,15 +383,19 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
         self.inner.on_cap_denied(sys, next_ud, opcode, required);
     }
 
+    fn prog_name(&self) -> Option<&str> {
+        Some(self.prog_name)
+    }
+
     fn on_domain_fault(
         &mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
         dom_cap: CapId,
         dom_id: u32,
-        fault_pc: u64,
-        fault_far: u64,
+        fault: &super::io_trait::DomainFaultSnapshot,
         load_bias: u64,
+        symbols: &cairn_svc::crash::CrashSymbols,
         flight_tail: &[u8],
     ) {
         self.inner.on_domain_fault(
@@ -395,9 +403,9 @@ impl<IO: ProcIo> ProcIo for SubCaptureProcIo<'_, IO> {
             next_ud,
             dom_cap,
             dom_id,
-            fault_pc,
-            fault_far,
+            fault,
             load_bias,
+            symbols,
             flight_tail,
         );
     }
@@ -445,7 +453,7 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
                 .and_then(|objs| {
                     if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "sys")) {
                         Some((o.name.clone(), o.tags.clone(), true, false))
-                    } else if let Some(o) = objs.iter().find(|o| has_owner(o, "stone")) {
+                    } else if let Some(o) = objs.iter().find(|o| o.sealed && has_owner(o, "stone")) {
                         Some((o.name.clone(), o.tags.clone(), false, true))
                     } else {
                         objs.first()
@@ -466,8 +474,8 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
             (&owned_elf, tags, t_sys, t_pkg)
         };
 
-    // Detect static non-PIE foreign Linux ELFs (ET_EXEC, e.g. `hello-linux`) before attempting
-    // native Cairn PIE execution so the user gets an immediate actionable Layer-2 hint instead
+    // Detect static non-PIE foreign Linux ELFs (ET_EXEC) before attempting
+    // native Cairn PIE execution so the user gets a Layer-2 hint instead
     // of a raw page fault on Linux's stack-based `argc`/`argv` entry convention.
     if elf_slice.len() >= 18 && u16::from_le_bytes([elf_slice[16], elf_slice[17]]) == 2 {
         let msg = format!(
@@ -493,24 +501,30 @@ pub(super) fn spawn_nested_child<IO: ProcIo>(
         .without(ProcCaps::PROC_SPAWN | ProcCaps::SYS_INSPECT);
 
     let mut captured = Vec::new();
-    let mut sub_io = SubCaptureProcIo {
-        inner: io,
-        captured: &mut captured,
+    io.push_nested_child_scope();
+    let res = {
+        let mut sub_io = SubCaptureProcIo {
+            inner: io,
+            prog_name: name,
+            captured: &mut captured,
+        };
+        run_proc_program_on_channel(
+            sys,
+            next_ud,
+            elf_slice,
+            &arg_refs,
+            &prop_refs,
+            &[],
+            CapId::INVALID,
+            TrustTier::User,
+            false,
+            child_caps,
+            SUB_EXEC_RING_VA,
+            &mut sub_io,
+        )
     };
-    let res = run_proc_program_on_channel(
-        sys,
-        next_ud,
-        elf_slice,
-        &arg_refs,
-        &prop_refs,
-        &[],
-        CapId::INVALID,
-        TrustTier::User,
-        false,
-        child_caps,
-        SUB_EXEC_RING_VA,
-        &mut sub_io,
-    )?;
+    io.pop_nested_child_scope();
+    let res = res?;
     if res.faulted {
         let summary = super::format_crash_summary(name, elf_slice, &res);
         if !captured.is_empty() && !captured.ends_with(b"\n") {

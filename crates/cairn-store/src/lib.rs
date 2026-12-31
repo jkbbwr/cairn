@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Cairn OS native, pathless, Copy-on-Write (CoW) Object / Tag / Snapshot storage engine.
 //!
-//! Zero external dependencies, `#![no_std]` + `alloc`, stable Rust 2024:
+//! `#![no_std]` + `alloc` design:
 //! - 4 KiB Copy-on-Write blocks over any [`cairn_fs::BlockDevice`].
 //! - Dual atomic superblock ring (`txg % 2`) with automatic crash recovery.
 //! - End-to-end Castagnoli CRC32C checksums on superblocks, catalogs, snapshot tables, and data extents.

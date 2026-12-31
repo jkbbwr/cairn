@@ -1,5 +1,5 @@
 #![no_std]
-//! Cairn OS native userspace VirtIO-PCI 1.0 network driver and zero-dependency
+//! Cairn OS native userspace VirtIO-PCI 1.0 network driver and
 //! Ethernet / ARP / IPv4 / ICMP / UDP / TCP stack.
 
 extern crate alloc;
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(client.tcp_state(cli_conn), Some(TcpState::Established));
         assert_eq!(server.tcp_state(srv_conn), Some(TcpState::Established));
 
-        // 2. Client -> Server payload transfer (including >1 MSS chunking!).
+        // 2. Client -> Server payload transfer (including >1 MSS chunking).
         let mut big_msg = Vec::with_capacity(2000);
         for i in 0..2000 {
             big_msg.push((i & 0xFF) as u8);

@@ -164,6 +164,7 @@ pub(super) struct ReverseSearch {
     pub(super) match_idx: Option<usize>,
     pub(super) saved_buf: String,
     pub(super) saved_cursor: usize,
+    pub(super) failed: bool,
 }
 
 /// Interactive VT100 line editor with UTF-8 editing, history, kill-ring, undo,
@@ -414,6 +415,27 @@ impl LineEditor {
                 match ev {
                     EditEvent::Continue => {}
                     other => return other,
+                }
+            } else if self.search.is_some() && self.esc == EscState::GotEsc {
+                // Distinguish standalone Esc (cancel reverse search) from CSI/SS3 arrow keys
+                // (`\x1b[A`..`\x1b[D`) whose remaining bytes arrive immediately.
+                host.wait_for_input_or_timeout(15);
+                if let Some(next_byte) = host.read_byte() {
+                    out.clear();
+                    let ev = self.handle_byte(next_byte, ctx, &mut out);
+                    if !out.is_empty() {
+                        host.write_str(&out);
+                    }
+                    match ev {
+                        EditEvent::Continue => {}
+                        other => return other,
+                    }
+                } else {
+                    out.clear();
+                    self.flush_pending_esc(ctx, &mut out);
+                    if !out.is_empty() {
+                        host.write_str(&out);
+                    }
                 }
             } else {
                 host.wait_for_input_or_timeout(50);

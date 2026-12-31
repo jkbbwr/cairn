@@ -8,8 +8,7 @@
 //! surface over `cairn.fb.v1` and bridges keyboard input, window resize (`SIGWINCH`), and
 //! live byte output directly to a capability-scoped `pty-svc` (`cairn.pty.v1`) master handle.
 //!
-//! All shell logic lives in Cairn's real shell (`cairn-sh` / `sh`) on the slave side of the
-//! PTY — zero duplicated shell code inside `term`.
+//! Shell execution runs in `cairn-sh` / `sh` on the slave side of the PTY.
 
 extern crate alloc;
 
@@ -21,7 +20,8 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 
 use cairn::gui::{
-    Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, SurfaceMemory, fb_input_kind,
+    Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, MAX_CLIPBOARD_BYTES, SurfaceMemory,
+    fb_input_kind,
 };
 use cairn::prelude::*;
 use cairn::std::{env, time};
@@ -33,10 +33,12 @@ use cairn_svc::pty::PtyClient;
 
 use crate::grid::{CELL_H, CELL_W, TERM_COLS, TERM_PIXEL_H, TERM_PIXEL_W, TERM_ROWS, TermGrid};
 
-// Evdev keycodes used for VT100 escape sequence translation & scrollback.
+// Evdev keycodes used for VT100 escape sequence translation, clipboard, & scrollback.
 const KEY_BACKSPACE: u32 = 14;
 const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
+const KEY_C: u32 = 46;
+const KEY_V: u32 = 47;
 const KEY_KPENTER: u32 = 96;
 const KEY_HOME: u32 = 102;
 const KEY_UP: u32 = 103;
@@ -48,6 +50,9 @@ const KEY_DOWN: u32 = 108;
 const KEY_PAGEDOWN: u32 = 109;
 const KEY_INSERT: u32 = 110;
 const KEY_DELETE: u32 = 111;
+
+const DOUBLE_CLICK_NS: u64 = 400_000_000;
+const PASTE_CHUNK_BYTES: usize = 256;
 
 const MAX_SURFACE_W: u32 = 1920;
 const MAX_SURFACE_H: u32 = 1200;
@@ -267,6 +272,121 @@ fn encode_key_to_vt100(ev: &FbInputEvent, out: &mut [u8; 8]) -> usize {
     0
 }
 
+struct PointerSelection {
+    dragging: bool,
+    drag_moved: bool,
+    drag_start: (usize, usize),
+    last_click_ns: Option<u64>,
+    last_click_cell: (usize, usize),
+}
+
+impl PointerSelection {
+    const fn new() -> Self {
+        Self {
+            dragging: false,
+            drag_moved: false,
+            drag_start: (0, 0),
+            last_click_ns: None,
+            last_click_cell: (0, 0),
+        }
+    }
+
+    fn reset_drag(&mut self) {
+        self.dragging = false;
+        self.drag_moved = false;
+    }
+
+    fn handle_button(&mut self, grid: &mut TermGrid, ev: &FbInputEvent, now_ns: u64) {
+        if ev.ascii_or_btn != 0 {
+            return;
+        }
+        let cell = grid.pixel_to_cell(ev.x, ev.y);
+        if ev.pressed() {
+            let is_double = self
+                .last_click_ns
+                .is_some_and(|prev| now_ns.saturating_sub(prev) <= DOUBLE_CLICK_NS)
+                && self.last_click_cell == cell;
+            if is_double {
+                grid.select_word_at(cell.0, cell.1);
+                self.dragging = false;
+                self.drag_moved = false;
+                self.last_click_ns = None;
+            } else {
+                self.last_click_ns = Some(now_ns);
+                self.last_click_cell = cell;
+                self.dragging = true;
+                self.drag_moved = false;
+                self.drag_start = cell;
+                grid.start_selection(cell.0, cell.1);
+            }
+        } else if self.dragging {
+            self.dragging = false;
+            if self.drag_moved || cell != self.drag_start {
+                grid.update_selection(cell.0, cell.1);
+            } else {
+                grid.clear_selection();
+            }
+            self.drag_moved = false;
+        }
+    }
+
+    fn handle_move(&mut self, grid: &mut TermGrid, ev: &FbInputEvent) {
+        if !self.dragging {
+            return;
+        }
+        let cell = grid.pixel_to_cell(ev.x, ev.y);
+        if cell != self.drag_start {
+            self.drag_moved = true;
+        }
+        grid.update_selection(cell.0, cell.1);
+    }
+}
+
+/// Converts clipboard `\n` / `\r\n` newlines to `\r` for PTY input.
+fn normalize_paste_bytes(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut prev_cr = false;
+    for &b in src {
+        if b == b'\n' {
+            if !prev_cr {
+                out.push(b'\r');
+            }
+            prev_cr = false;
+        } else {
+            out.push(b);
+            prev_cr = b == b'\r';
+        }
+    }
+    out
+}
+
+fn write_paste_to_pty(ch: &mut PtyMasterChannel, raw: &[u8]) {
+    let payload = normalize_paste_bytes(raw);
+    let mut offset = 0usize;
+    let mut retries = 0u32;
+    while offset < payload.len() {
+        let end = (offset + PASTE_CHUNK_BYTES).min(payload.len());
+        let res = cairn::__rt::with_runtime(|rt| {
+            ch.client
+                .master_write(rt.sys, ch.pty_id, ch.master_token, &payload[offset..end])
+        });
+        match res {
+            Some(Ok(n)) if n > 0 => {
+                offset += n;
+                retries = 0;
+            }
+            Some(Ok(_)) | Some(Err(cairn_abi::errno::ERR_AGAIN)) => {
+                retries = retries.saturating_add(1);
+                if retries >= 50 {
+                    break;
+                }
+                time::sleep_ms(4);
+            }
+            _ => break,
+        }
+    }
+}
+
 fn sync_grid_to_window(
     win: &mut GuiWindow,
     grid: &mut TermGrid,
@@ -327,6 +447,8 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
 
     let mut events = [FbInputEvent::default(); 32];
     let mut rx_buf = [0u8; 2048];
+    let mut clip_buf = [0u8; MAX_CLIPBOARD_BYTES];
+    let mut pointer_sel = PointerSelection::new();
     let mut idle_ticks: u32 = 0;
 
     loop {
@@ -336,7 +458,7 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
 
         let mut had_activity = false;
 
-        // 1. Drain output bytes from the slave shell (`cairn-sh` / `edit` / `python`) via `pty-svc`.
+        // 1. Drain output bytes from the slave process via `pty-svc`.
         if let Some(ch) = pty.as_mut() {
             let mut slave_eof = false;
             for _ in 0..8 {
@@ -408,11 +530,22 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
         for ev in &events[..n] {
             if ev.kind == fb_input_kind::RESIZE {
                 if ev.x > 0 && ev.y > 0 {
+                    pointer_sel.reset_drag();
                     handle_resize_event(&mut win, grid, pty.as_mut(), ev.x as u32, ev.y as u32);
                 }
                 continue;
             }
+            if ev.kind == fb_input_kind::POINTER_BUTTON {
+                pointer_sel.handle_button(grid, ev, time::now_ns());
+                continue;
+            }
+            if ev.kind == fb_input_kind::POINTER_MOVE {
+                pointer_sel.handle_move(grid, ev);
+                continue;
+            }
             if ev.kind == fb_input_kind::POINTER_SCROLL {
+                pointer_sel.reset_drag();
+                grid.clear_selection();
                 if ev.y > 0 {
                     grid.scroll_up((ev.y as usize).saturating_mul(3).max(1));
                 } else if ev.y < 0 {
@@ -423,30 +556,61 @@ fn run_interactive(grid: &mut TermGrid, title: &str, sak_mode: bool) -> Result<(
             if ev.kind != fb_input_kind::KEY || !ev.pressed() {
                 continue;
             }
+            if ev.ctrl() && ev.shift() && ev.code == KEY_C {
+                if grid.has_selection() {
+                    let text = grid.selected_text();
+                    if !text.is_empty() {
+                        let bytes = text.as_bytes();
+                        let len = bytes.len().min(MAX_CLIPBOARD_BYTES);
+                        let _ = win.clipboard_set(&bytes[..len]);
+                    }
+                }
+                continue;
+            }
+            if ev.ctrl() && ev.shift() && ev.code == KEY_V {
+                pointer_sel.reset_drag();
+                grid.clear_selection();
+                grid.scroll_reset();
+                if let Ok(len) = win.clipboard_get(&mut clip_buf)
+                    && len > 0
+                    && let Some(ch) = pty.as_mut()
+                {
+                    write_paste_to_pty(ch, &clip_buf[..len]);
+                }
+                continue;
+            }
             if ev.code == KEY_PAGEUP {
+                pointer_sel.reset_drag();
+                grid.clear_selection();
                 grid.scroll_up(5);
                 continue;
             }
             if ev.code == KEY_PAGEDOWN {
+                pointer_sel.reset_drag();
+                grid.clear_selection();
                 grid.scroll_down(5);
                 continue;
             }
 
-            grid.scroll_reset();
-
             let mut seq = [0u8; 8];
             let len = encode_key_to_vt100(ev, &mut seq);
-            if len > 0
-                && let Some(ch) = pty.as_mut()
-            {
-                let _ = cairn::__rt::with_runtime(|rt| {
-                    if len == 1 && seq[0] == 0x03 {
-                        let _ = ch.client.post_interrupt(rt.sys, ch.pty_id, ch.master_token);
-                    }
-                    let _ =
-                        ch.client
-                            .master_write(rt.sys, ch.pty_id, ch.master_token, &seq[..len]);
-                });
+            if len > 0 {
+                pointer_sel.reset_drag();
+                grid.clear_selection();
+                grid.scroll_reset();
+                if let Some(ch) = pty.as_mut() {
+                    let _ = cairn::__rt::with_runtime(|rt| {
+                        if len == 1 && seq[0] == 0x03 {
+                            let _ = ch.client.post_interrupt(rt.sys, ch.pty_id, ch.master_token);
+                        }
+                        let _ = ch.client.master_write(
+                            rt.sys,
+                            ch.pty_id,
+                            ch.master_token,
+                            &seq[..len],
+                        );
+                    });
+                }
             }
         }
 
@@ -614,5 +778,72 @@ mod tests {
         let bs = FbInputEvent::key(KEY_BACKSPACE as u16, Some(0x08), true, false, false, false);
         let n = encode_key_to_vt100(&bs, &mut buf);
         assert_eq!(&buf[..n], b"\x7f");
+    }
+
+    #[test]
+    fn normalizes_paste_newlines_and_pointer_selection_gestures() {
+        assert_eq!(
+            normalize_paste_bytes(b"echo hi\nls -la\r\npwd\n"),
+            b"echo hi\rls -la\rpwd\r"
+        );
+
+        let mut grid = TermGrid::with_size(30, 5);
+        grid.write_str("echo hello_world test\r\n");
+        let mut sel = PointerSelection::new();
+
+        // Drag from col 5 to col 15 ("hello_world")
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, true, (5 * CELL_W) as i32, 0),
+            1_000_000,
+        );
+        sel.handle_move(
+            &mut grid,
+            &FbInputEvent::pointer_move((15 * CELL_W) as i32, 0, true),
+        );
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, false, (15 * CELL_W) as i32, 0),
+            1_050_000,
+        );
+        assert!(grid.has_selection());
+        assert_eq!(grid.selected_text(), "hello_world");
+
+        // Single click without drag clears selection
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, true, (2 * CELL_W) as i32, 0),
+            1_000_000_000,
+        );
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, false, (2 * CELL_W) as i32, 0),
+            1_010_000_000,
+        );
+        assert!(!grid.has_selection());
+
+        // Double-click selects word and release preserves it
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, true, (7 * CELL_W) as i32, 0),
+            2_000_000_000,
+        );
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, false, (7 * CELL_W) as i32, 0),
+            2_050_000_000,
+        );
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, true, (7 * CELL_W) as i32, 0),
+            2_200_000_000,
+        );
+        sel.handle_button(
+            &mut grid,
+            &FbInputEvent::pointer_button_at(0, false, (7 * CELL_W) as i32, 0),
+            2_250_000_000,
+        );
+        assert!(grid.has_selection());
+        assert_eq!(grid.selected_text(), "hello_world");
     }
 }

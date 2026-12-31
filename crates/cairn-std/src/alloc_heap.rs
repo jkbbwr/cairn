@@ -618,10 +618,9 @@ impl DemandZeroHeap {
         }
     }
 
-    /// Registers Cairn's canonical lazy demand-zero virtual address reservation
+    /// Registers Cairn's default lazy demand-zero virtual address reservation
     /// (`[DEFAULT_HEAP_BASE_VA .. +DEFAULT_HEAP_VA_SIZE)`) via `OP_ANON_RANGE_ADD` and
-    /// activates this heap — no per-service `HEAP_BASE_VA` or `HEAP_SIZE_BYTES` constants
-    /// required. Physical memory remains strictly governed by the domain's `MemoryQuota`.
+    /// activates this heap. Physical memory remains governed by the domain's `MemoryQuota`.
     pub fn init_default(&self, sys: &mut SystemRing) -> Result<(), i64> {
         self.init_via_system_ring(
             sys,
@@ -772,10 +771,23 @@ unsafe impl GlobalAlloc for DemandZeroHeap {
             return ptr::null_mut();
         };
 
-        // Fast path: same segregated size class requires zero copy or pointer movement.
-        if let (Some((old_idx, _)), Some((new_idx, _))) =
-            (size_class_for(layout), size_class_for(new_layout))
+        // Fast path 1: same segregated size class requires zero copy or pointer movement.
+        let old_sc = size_class_for(layout);
+        let new_sc = size_class_for(new_layout);
+        if let (Some((old_idx, _)), Some((new_idx, _))) = (old_sc, new_sc)
             && old_idx == new_idx
+        {
+            return ptr;
+        }
+
+        // Fast path 2: oversized (> 64 KiB) allocation whose page-rounded block size and
+        // alignment requirement did not change — no copy or lock needed.
+        if old_sc.is_none()
+            && new_sc.is_none()
+            && let (Some((old_sz, old_align)), Some((new_sz, new_align))) =
+                (large_alloc_params(layout), large_alloc_params(new_layout))
+            && old_sz == new_sz
+            && new_align <= old_align
         {
             return ptr;
         }
@@ -947,7 +959,7 @@ mod tests {
         assert_eq!(heap.bytes_used(), 0);
 
         // Re-allocate the exact same layouts multiple rounds: every block must be reused
-        // from the segregated free-lists / magazines with zero additional bump commitment!
+        // from the segregated free-lists / magazines with zero additional bump commitment.
         for _round in 0..8 {
             let mut round_ptrs = Vec::new();
             for &layout in &layouts {
@@ -1022,7 +1034,7 @@ mod tests {
     #[test]
     fn oversized_non_lifo_128k_cycles_reuse_without_bumping_cursor() {
         let _hl = HOOK_LOCK.read().unwrap();
-        // Heap is only 512 KiB; 24 cycles of 128 KiB would be 3 MiB if leaking!
+        // Heap is only 512 KiB; 24 cycles of 128 KiB would be 3 MiB if leaking.
         let (_backing, heap) = make_heap::<{ 512 * 1024 }>();
         let l128 = Layout::from_size_align(128 * 1024, 1).unwrap();
 
@@ -1035,7 +1047,7 @@ mod tests {
         let committed = heap.bytes_committed();
         assert_eq!(committed, 256 * 1024);
 
-        // Repeatedly free the OLDER block first (non-LIFO!) and re-allocate 128 KiB.
+        // Repeatedly free the older block first (non-LIFO) and re-allocate 128 KiB.
         for round in 0u8..24 {
             unsafe {
                 ptr::write_bytes(a, round.wrapping_add(1), 128 * 1024);
@@ -1060,7 +1072,7 @@ mod tests {
             b = c;
         }
 
-        // Free both out of order (older first, then tip) -> coalescing must rewind cursor to 0!
+        // Free both out of order (older first, then tip) -> coalescing must rewind cursor to 0.
         unsafe {
             heap.dealloc(a, l128);
             heap.dealloc(b, l128);
@@ -1430,7 +1442,7 @@ mod tests {
             let s = Arc::clone(&shared);
             let b = Arc::clone(&barrier);
             handles.push(thread::spawn(move || {
-                // Force all 8 threads to return `>= MAX_CACHE_SLOTS` and collide on slots 0 & 1!
+                // Force all 8 threads to return `>= MAX_CACHE_SLOTS` and collide on slots 0 & 1.
                 let colliding_slot = MAX_CACHE_SLOTS * (tid + 1) + (tid & 1);
                 TEST_VCORE_SLOT.with(|c| c.set(colliding_slot));
                 b.wait();
@@ -1474,7 +1486,7 @@ mod tests {
         set_contention_yield_fn(thread::yield_now);
 
         // Tight 256 KiB heap; we transfer > 4 MiB of cumulative small allocations
-        // from Producer (slot 0) to Consumer (slot 1) -> 16x heap size!
+        // from Producer (slot 0) to Consumer (slot 1) (16x heap size).
         // Without high-water flush & OOM scavenging this would exhaust immediately.
         let shared = make_shared_heap(256 * 1024);
         let (tx, rx) = mpsc::sync_channel::<(usize, Layout, u8)>(32);

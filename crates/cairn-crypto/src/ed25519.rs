@@ -14,23 +14,58 @@ const ED25519_L: [u64; 4] = [
     0x1000_0000_0000_0000,
 ];
 
-/// `sqrt(-1) = 2^((p - 1) / 4) mod p` in little-endian bytes (RFC 8032 §5.1).
-const ED25519_SQRT_M1_BYTES: [u8; 32] = [
-    0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43, 0x2f,
-    0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24, 0x83, 0x2b,
-];
+/// Precomputed `d = -121665 / 121666 mod p` in 5×51-bit limbs.
+const ED25519_D: Fe = Fe([
+    0x34dca135978a3,
+    0x1a8283b156ebd,
+    0x5e7a26001c029,
+    0x739c663a03cbb,
+    0x52036cee2b6ff,
+]);
 
-/// Compressed RFC 8032 basepoint `B` (`y = 4/5 mod p`, even `x`).
-const ED25519_B_BYTES: [u8; 32] = [
-    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
-];
+/// Precomputed `2*d mod p` in 5×51-bit limbs.
+const ED25519_2D: Fe = Fe([
+    0x69b9426b2f159,
+    0x35050762add7a,
+    0x3cf44c0038052,
+    0x6738cc7407977,
+    0x2406d9dc56dff,
+]);
 
-fn ed25519_d() -> Fe {
-    Fe::ZERO
-        .sub(Fe([121_665, 0, 0, 0, 0]))
-        .mul(Fe([121_666, 0, 0, 0, 0]).invert())
-}
+/// Precomputed `sqrt(-1) = 2^((p - 1) / 4) mod p` in 5×51-bit limbs.
+const ED25519_SQRT_M1: Fe = Fe([
+    0x61b274a0ea0b0,
+    0x0d5a5fc8f189d,
+    0x7ef5e9cbd0c60,
+    0x78595a6804c9e,
+    0x2b8324804fc1d,
+]);
+
+/// Precomputed RFC 8032 extended basepoint `B = (X : Y : 1 : X*Y)`.
+const ED25519_BASEPOINT: EdPoint = EdPoint {
+    x: Fe([
+        0x62d608f25d51a,
+        0x412a4b4f6592a,
+        0x75b7171a4b31d,
+        0x1ff60527118fe,
+        0x216936d3cd6e5,
+    ]),
+    y: Fe([
+        0x6666666666658,
+        0x4cccccccccccc,
+        0x1999999999999,
+        0x3333333333333,
+        0x6666666666666,
+    ]),
+    z: Fe::ONE,
+    t: Fe([
+        0x68ab3a5b7dda3,
+        0x00eea2a5eadbb,
+        0x2af8df483c27e,
+        0x332b375274732,
+        0x67875f0fd78b7,
+    ]),
+};
 
 /// Extended twisted Edwards point `(X : Y : Z : T)` on `edwards25519`.
 #[derive(Clone, Copy)]
@@ -49,8 +84,19 @@ impl EdPoint {
         t: Fe::ZERO,
     };
 
-    fn basepoint() -> Self {
-        Self::decompress(&ED25519_B_BYTES).expect("valid RFC 8032 basepoint")
+    #[inline]
+    const fn basepoint() -> Self {
+        ED25519_BASEPOINT
+    }
+
+    #[inline]
+    fn neg(self) -> Self {
+        Self {
+            x: self.x.neg(),
+            y: self.y,
+            z: self.z,
+            t: self.t.neg(),
+        }
     }
 
     fn decompress(bytes: &[u8; 32]) -> Option<Self> {
@@ -59,10 +105,9 @@ impl EdPoint {
         y_bytes[31] &= 0x7F;
         let y = Fe::from_bytes_canonical(&y_bytes)?;
 
-        let d = ed25519_d();
         let y2 = y.sq();
         let u = y2.sub(Fe::ONE);
-        let v = d.mul(y2).add(Fe::ONE);
+        let v = ED25519_D.mul(y2).add(Fe::ONE);
 
         // Candidate x = u * v^3 * (u * v^7)^((p-5)/8) mod p.
         let v2 = v.sq();
@@ -73,8 +118,7 @@ impl EdPoint {
         let vx2 = v.mul(x.sq());
         if !vx2.eq_ct(u) {
             if vx2.eq_ct(u.neg()) {
-                let sqrt_m1 = Fe::from_bytes(&ED25519_SQRT_M1_BYTES);
-                x = x.mul(sqrt_m1);
+                x = x.mul(ED25519_SQRT_M1);
             } else {
                 return None;
             }
@@ -150,20 +194,122 @@ impl EdPoint {
     }
 
     fn scalar_mul(self, scalar_le: &[u8; 32]) -> Self {
-        let d = ed25519_d();
-        let d2 = d.add(d);
         let mut acc = Self::IDENTITY;
         for bit_idx in (0..256).rev() {
             acc = acc.double();
-            let sum = acc.add(self, d2);
+            let sum = acc.add(self, ED25519_2D);
             let bit = ((scalar_le[bit_idx / 8] >> (bit_idx % 8)) & 1) as u64;
             Self::cmov(bit, &mut acc, sum);
         }
         acc
     }
 
-    fn eq_point(self, rhs: Self) -> bool {
-        self.x.mul(rhs.z).eq_ct(rhs.x.mul(self.z)) && self.y.mul(rhs.z).eq_ct(rhs.y.mul(self.z))
+    /// Computes `[s]P + [k]Q` in variable time using width-5 wNAF (all inputs are public
+    /// during Ed25519 signature verification — NEVER call with secret scalars).
+    fn double_scalar_mul_vartime(
+        s_le: &[u8; 32],
+        p: Self,
+        k_le: &[u8; 32],
+        q: Self,
+    ) -> Self {
+        fn build_odd_table(base: EdPoint) -> [EdPoint; 8] {
+            let p2 = base.double();
+            let mut tbl = [EdPoint::IDENTITY; 8];
+            tbl[0] = base; // 1*P
+            for i in 1..8 {
+                tbl[i] = tbl[i - 1].add(p2, ED25519_2D); // (2i+1)*P
+            }
+            tbl
+        }
+
+        fn to_wnaf5(scalar_le: &[u8; 32]) -> [i8; 257] {
+            // Convert little-endian 256-bit scalar into signed 5-bit non-adjacent form
+            // with digits in `{-15, -13, ..., -1, 0, 1, ..., 13, 15}`.
+            let mut words = [0u64; 5];
+            for i in 0..4 {
+                words[i] = u64::from_le_bytes([
+                    scalar_le[i * 8],
+                    scalar_le[i * 8 + 1],
+                    scalar_le[i * 8 + 2],
+                    scalar_le[i * 8 + 3],
+                    scalar_le[i * 8 + 4],
+                    scalar_le[i * 8 + 5],
+                    scalar_le[i * 8 + 6],
+                    scalar_le[i * 8 + 7],
+                ]);
+            }
+            let mut naf = [0i8; 257];
+            let mut pos = 0usize;
+            while pos < 257 {
+                if (words[0] & 1) != 0 {
+                    let mut digit = (words[0] & 31) as i8;
+                    if digit >= 16 {
+                        digit -= 32;
+                    }
+                    naf[pos] = digit;
+                    if digit > 0 {
+                        let d = digit as u64;
+                        let (v0, mut borrow) = words[0].overflowing_sub(d);
+                        words[0] = v0;
+                        for w in &mut words[1..] {
+                            if !borrow {
+                                break;
+                            }
+                            let (vn, b) = w.overflowing_sub(1);
+                            *w = vn;
+                            borrow = b;
+                        }
+                    } else {
+                        let d = (-digit) as u64;
+                        let (v0, mut carry) = words[0].overflowing_add(d);
+                        words[0] = v0;
+                        for w in &mut words[1..] {
+                            if !carry {
+                                break;
+                            }
+                            let (vn, c) = w.overflowing_add(1);
+                            *w = vn;
+                            carry = c;
+                        }
+                    }
+                }
+                // Right shift 320-bit words by 1.
+                for i in 0..4 {
+                    words[i] = (words[i] >> 1) | (words[i + 1] << 63);
+                }
+                words[4] >>= 1;
+                pos += 1;
+            }
+            naf
+        }
+
+        let p_tbl = build_odd_table(p);
+        let q_tbl = build_odd_table(q);
+        let s_naf = to_wnaf5(s_le);
+        let k_naf = to_wnaf5(k_le);
+
+        let mut top = 256usize;
+        while top > 0 && s_naf[top] == 0 && k_naf[top] == 0 {
+            top -= 1;
+        }
+
+        let mut acc = Self::IDENTITY;
+        for i in (0..=top).rev() {
+            acc = acc.double();
+            let sd = s_naf[i];
+            if sd > 0 {
+                acc = acc.add(p_tbl[((sd - 1) >> 1) as usize], ED25519_2D);
+            } else if sd < 0 {
+                acc = acc.add(p_tbl[((-sd - 1) >> 1) as usize].neg(), ED25519_2D);
+            }
+            let kd = k_naf[i];
+            if kd > 0 {
+                acc = acc.add(q_tbl[((kd - 1) >> 1) as usize], ED25519_2D);
+            } else if kd < 0 {
+                acc = acc.add(q_tbl[((-kd - 1) >> 1) as usize].neg(), ED25519_2D);
+            }
+        }
+        acc
     }
 }
 
@@ -195,9 +341,6 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
     };
     let mut r_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&signature[..32]);
-    let Some(r_pt) = EdPoint::decompress(&r_bytes) else {
-        return false;
-    };
     let mut s_bytes = [0u8; 32];
     s_bytes.copy_from_slice(&signature[32..64]);
 
@@ -213,11 +356,10 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
     h.update(message);
     let k = ed25519_reduce_scalar_64(&h.finalize());
 
-    let d = ed25519_d();
-    let d2 = d.add(d);
-    let lhs = EdPoint::basepoint().scalar_mul(&s_bytes);
-    let rhs = r_pt.add(a_pt.scalar_mul(&k), d2);
-    lhs.eq_point(rhs)
+    // Straus/wNAF verification: R' = [s]B - [k]A; canonical compressed R' must equal r_bytes
+    // (simultaneously validates canonical R encoding and cofactorless [s]B == R + [k]A).
+    let r_check = EdPoint::double_scalar_mul_vartime(&s_bytes, ED25519_BASEPOINT, &k, a_pt.neg());
+    r_check.compress() == r_bytes
 }
 
 /// Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte private `seed`.

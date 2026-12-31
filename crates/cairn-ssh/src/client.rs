@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` sans-I/O SSH-2 client state machine (RFC 4251–4254, RFC 8709, RFC 8731).
+//! `#![no_std]` sans-I/O SSH-2 client state machine (RFC 4251–4254, RFC 8709, RFC 8731).
 //!
 //! Mirrors [`crate::SshServer`] symmetrically:
 //! - Version banner exchange (`SSH-2.0-CairnSSH_0.1`, skipping optional RFC 4253 §4.2 pre-banner lines).
@@ -259,6 +259,7 @@ pub struct SshClient {
     rx_buf: Vec<u8>,
     rx_pos: usize,
     tx_buf: Vec<u8>,
+    deferred_tx: Vec<Vec<u8>>,
     events: VecDeque<SshClientEvent>,
 }
 
@@ -322,6 +323,7 @@ impl SshClient {
             rx_buf: Vec::with_capacity(4096),
             rx_pos: 0,
             tx_buf,
+            deferred_tx: Vec::new(),
             events: VecDeque::new(),
         }
     }
@@ -758,9 +760,30 @@ impl SshClient {
     }
 
     fn send_packet(&mut self, payload: &[u8]) -> Result<(), SshError> {
+        let msg_type = payload.first().copied().unwrap_or(0);
+        // RFC 4253 §7.1: after sending SSH_MSG_KEXINIT for a rekey and before sending
+        // SSH_MSG_NEWKEYS, defer all non-KEX/non-transport-control packets until NEWKEYS.
+        let in_tx_rekey = self.initial_kex_complete
+            && (self.pending_rekey_kexinit.is_some()
+                || matches!(self.kex_phase, ClientKexPhase::AwaitEcdhReply { .. }));
+        if in_tx_rekey && !matches!(msg_type, 1..=4 | 20..=49) {
+            self.deferred_tx.push(payload.to_vec());
+            return Ok(());
+        }
         if let Err(e) = self.codec.encode_packet(payload, &mut self.tx_buf) {
             self.closed = true;
             return Err(e);
+        }
+        Ok(())
+    }
+
+    fn flush_deferred_tx(&mut self) -> Result<(), SshError> {
+        if self.deferred_tx.is_empty() {
+            return Ok(());
+        }
+        let queued = core::mem::take(&mut self.deferred_tx);
+        for pkt in queued {
+            self.send_packet(&pkt)?;
         }
         Ok(())
     }
@@ -1106,6 +1129,8 @@ impl SshClient {
             negotiated,
             host_pk,
         };
+        // TX rekey is now complete: flush any packets deferred during rekeying per RFC 4253 §7.1.
+        self.flush_deferred_tx()?;
         Ok(())
     }
 
@@ -1754,7 +1779,7 @@ mod tests {
         pump_loopback(&mut client, &mut server).expect("complete handshake after pre-banner");
         assert!(client.is_authenticated());
 
-        // Tampered host key signature must fail closed even under AcceptAnyInsecure!
+        // Tampered host key signature must fail closed even under AcceptAnyInsecure.
         let mut server2 = SshServer::new(host_key, AuthorizedKeys::new(), test_entropy(0xA7));
         let config2 = SshClientConfig::new(
             "bob",

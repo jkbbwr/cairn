@@ -192,10 +192,8 @@ extern "C" fn cairn_riscv64_ap_rust_entry(cpu_id: u64) -> ! {
     }
     super::cpu::enable_interrupts();
 
-    // Announce online status to BSP.
     CPUS[cpu_idx].online.store(1, Ordering::Release);
 
-    // Jump to the registered secondary-hart entry function.
     let entry_addr = AP_ENTRY_FN.load(Ordering::Acquire);
     if entry_addr != 0 {
         let entry: fn(u32) -> ! = unsafe { core::mem::transmute(entry_addr) };
@@ -433,9 +431,9 @@ pub fn tlb_shootdown_all() {
     }
 }
 
-/// Issues a remote ASID-targeted `SFENCE.VMA` via OpenSBI `RFNC` ONLY to the online remote
+/// Issues a remote ASID-targeted `SFENCE.VMA` via OpenSBI `RFNC` only to the online remote
 /// harts selected by `cpu_mask`, and always flushes the local hart's TLB for `asid`.
-/// When `cpu_mask` selects no remote harts, executes ZERO OpenSBI RFENCE ecalls.
+/// When `cpu_mask` selects no remote harts, executes no OpenSBI RFENCE ecalls.
 pub fn tlb_shootdown_asid_mask(asid: u16, cpu_mask: u64) {
     let my_cpu_id = super::cpu::current_cpu().cpu_id as usize;
     let remote_mask = if my_cpu_id < 64 {
@@ -515,9 +513,14 @@ pub fn tlb_shootdown_asid(asid: u16) {
 }
 
 /// Returns monotonic elapsed nanoseconds derived from `rdtime()` / `TIMER_FREQ_HZ`
-/// using `u128` intermediate arithmetic to avoid overflow.
+/// using compile-time fixed-point arithmetic (zero runtime 128-bit division).
 #[inline]
 pub fn monotonic_ns() -> u64 {
-    ((super::cpu::rdtime() as u128 * 1_000_000_000u128) / (super::cpu::TIMER_FREQ_HZ as u128))
-        as u64
+    const FREQ: u64 = super::cpu::TIMER_FREQ_HZ;
+    if 1_000_000_000 % FREQ == 0 {
+        super::cpu::rdtime().wrapping_mul(1_000_000_000 / FREQ)
+    } else {
+        const MULT: u128 = ((1_000_000_000u128 << 32) + ((FREQ as u128) >> 1)) / (FREQ as u128);
+        (((super::cpu::rdtime() as u128) * MULT) >> 32) as u64
+    }
 }

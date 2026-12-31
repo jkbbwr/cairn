@@ -7,13 +7,16 @@
 //! TTBR0 walk initialization.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use crate::arch::MapFlags;
 use crate::arch::pt_walk::{self, KernelPtMem, PtConfig, PtMem, Unmap4kOutcome};
 use crate::mm::frame::{self, PAGE_SIZE, PhysAddr};
 
 /// Cached hardware maximum ASID (`65535` for 16-bit ASIDs, `255` for 8-bit ASIDs).
 static MAX_HW_ASID: AtomicU16 = AtomicU16::new(0);
+/// Cached `MAIR_EL1` slot indices (`u64::MAX` until detected once at boot).
+static NORMAL_WB_MAIR_IDX: AtomicU64 = AtomicU64::new(u64::MAX);
+static DEVICE_MAIR_IDX: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Exclusive upper bound of valid 48-bit `TTBR0_EL1` user virtual addresses.
 pub const USER_VA_LIMIT: u64 = 1u64 << 48;
@@ -85,6 +88,7 @@ pub fn max_hw_asid() -> u16 {
 /// Allocates the next non-zero ASID within hardware `ID_AA64MMFR0_EL1.ASIDBits`.
 /// On generation rollover, broadcasts `tlbi vmalle1is` across all cores so 8-bit
 /// ASID hardware can never silently alias stale TLB entries.
+#[allow(dead_code)]
 pub fn alloc_asid(next_asid: &mut u16) -> u16 {
     let max_asid = max_hw_asid();
     if *next_asid == 0 || *next_asid > max_asid {
@@ -130,14 +134,21 @@ pub fn init_user_tcr() {
     }
 }
 
-/// Detects (or installs in slot 6) a Normal Write-Back RW-Allocate (`0xFF`) slot in `MAIR_EL1`.
+/// Detects (or installs in slot 6) a Normal Write-Back RW-Allocate (`0xFF`) slot in `MAIR_EL1`,
+/// caching the slot index after first lookup to avoid `mrs mair_el1` on every `map_page`.
+#[inline]
 fn normal_wb_mair_index() -> u64 {
+    let cached = NORMAL_WB_MAIR_IDX.load(Ordering::Relaxed);
+    if cached != u64::MAX {
+        return cached;
+    }
     let mair: u64;
     unsafe {
         asm!("mrs {0}, mair_el1", out(reg) mair, options(nomem, nostack));
     }
     for idx in 0..8u64 {
         if ((mair >> (idx * 8)) & 0xFF) == 0xFF {
+            NORMAL_WB_MAIR_IDX.store(idx, Ordering::Relaxed);
             return idx;
         }
     }
@@ -151,17 +162,25 @@ fn normal_wb_mair_index() -> u64 {
             options(nomem, nostack)
         );
     }
+    NORMAL_WB_MAIR_IDX.store(6, Ordering::Relaxed);
     6
 }
 
-/// Detects (or installs in slot 7) a Device-nGnRnE (`0x00`) slot in `MAIR_EL1`.
+/// Detects (or installs in slot 7) a Device-nGnRnE (`0x00`) slot in `MAIR_EL1`,
+/// caching the slot index after first lookup.
+#[inline]
 fn device_mair_index() -> u64 {
+    let cached = DEVICE_MAIR_IDX.load(Ordering::Relaxed);
+    if cached != u64::MAX {
+        return cached;
+    }
     let mair: u64;
     unsafe {
         asm!("mrs {0}, mair_el1", out(reg) mair, options(nomem, nostack));
     }
     for idx in 0..8u64 {
         if ((mair >> (idx * 8)) & 0xFF) == 0x00 {
+            DEVICE_MAIR_IDX.store(idx, Ordering::Relaxed);
             return idx;
         }
     }
@@ -174,6 +193,7 @@ fn device_mair_index() -> u64 {
             options(nomem, nostack)
         );
     }
+    DEVICE_MAIR_IDX.store(7, Ordering::Relaxed);
     7
 }
 
@@ -353,14 +373,87 @@ impl VSpace {
             flags |= MapFlags::WRITE;
         }
         let attr_idx = (entry >> 2) & 0x7;
-        let mair: u64;
-        unsafe {
-            asm!("mrs {0}, mair_el1", out(reg) mair, options(nomem, nostack));
-        }
-        if ((mair >> (attr_idx * 8)) & 0xFF) == 0x00 {
+        if attr_idx == device_mair_index() {
             flags |= MapFlags::DEVICE;
         }
         flags
+    }
+
+    /// True on AArch64 because `try_unmap_range` already broadcasts Inner-Shareable
+    /// `tlbi vae1is` / `tlbi aside1is` + `dsb ish; isb` across all CPUs.
+    pub const UNMAP_RANGE_BROADCASTS_TLB: bool = true;
+
+    /// Returns `true` iff the 2 MiB L2 slot covering 2 MiB-aligned `va` is completely unmapped
+    /// (neither a 2 MiB block nor an allocated L3 table exists there).
+    pub fn is_2m_slot_empty(&self, va: u64) -> bool {
+        if (va & HUGE_PAGE_MASK) != 0 || va >= USER_VA_LIMIT {
+            return false;
+        }
+        let mem = KernelPtMem;
+        let mut table_pa = self.root_phys.0;
+        for level in (2..4).rev() {
+            let entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, level));
+            if !AArch64PtConfig::is_branch(entry, level) {
+                return (entry & DESC_VALID) == 0;
+            }
+            table_pa = AArch64PtConfig::entry_addr(entry, level);
+        }
+        let l2_entry = mem.read_entry(table_pa, pt_walk::va_level_index(va, 1));
+        (l2_entry & DESC_VALID) == 0
+    }
+
+    /// Maps up to `count` contiguous 4 KiB pages starting at `(base_va, base_pa)` within a
+    /// single L3 page table, stopping before any already-valid PTE (so concurrent sibling
+    /// mappings are never overwritten). Returns the exact number of newly mapped pages.
+    pub fn map_4k_batch_unmapped(
+        &mut self,
+        base_va: u64,
+        base_pa: PhysAddr,
+        count: usize,
+        flags: MapFlags,
+    ) -> Result<usize, i64> {
+        if count == 0
+            || (base_va & PAGE_OFFSET_MASK) != 0
+            || !base_pa.is_aligned()
+            || base_va.checked_add((count * PAGE_SIZE) as u64).is_none_or(|e| e > USER_VA_LIMIT)
+        {
+            return Err(errno::ERR_INVAL);
+        }
+        let start_idx = pt_walk::va_level_index(base_va, 0);
+        let max_in_l3 = (512 - start_idx).min(count);
+        let asid = self.asid;
+        let mut mem = KernelPtMem;
+        let l3_pa = pt_walk::walk_to_l0_alloc::<AArch64PtConfig, _>(
+            &mut mem,
+            self.root_phys.0,
+            4,
+            base_va,
+            true,
+            || Self::flush_asid(asid),
+        )?;
+        let attrs = DESC_PAGE | Self::encode_leaf_attrs(flags);
+        let mut mapped = 0usize;
+        while mapped < max_in_l3 {
+            let idx = start_idx + mapped;
+            if (mem.read_entry(l3_pa, idx) & DESC_VALID) != 0 {
+                break;
+            }
+            let pa = base_pa.0 + (mapped * PAGE_SIZE) as u64;
+            mem.write_entry(l3_pa, idx, (pa & PHYS_ADDR_MASK) | attrs);
+            mapped += 1;
+        }
+        if mapped > 0 {
+            unsafe {
+                asm!("dsb ishst", options(nomem, nostack));
+            }
+            if flags.contains(MapFlags::EXEC) {
+                clean_dcache_to_pou(base_pa, mapped * PAGE_SIZE);
+                unsafe {
+                    asm!("ic ialluis", "dsb ish", "isb", options(nomem, nostack));
+                }
+            }
+        }
+        Ok(mapped)
     }
 
     /// Maps a single 4 KiB physical frame `pa` at user virtual address `va` with `flags`.
@@ -507,7 +600,9 @@ impl VSpace {
         self.try_unmap_page(va).ok().flatten()
     }
 
-    /// Atomically unmaps `pages` contiguous 4 KiB virtual pages starting at `va`.
+    /// Atomically unmaps `pages` contiguous 4 KiB virtual pages starting at `va`, batching
+    /// Inner-Shareable TLB invalidations (`tlbi vae1is` for `<= 16` pages, single `tlbi aside1is`
+    /// for larger ranges or 2 MiB blocks) so callers do not need a second cross-core shootdown.
     ///
     /// Pre-splits any partial start/end 2 MiB boundaries BEFORE clearing any PTEs so an
     /// out-of-memory failure (`Err(ERR_NOMEM)`) leaves all mappings intact.
@@ -550,7 +645,74 @@ impl VSpace {
                 asm!("dsb ishst", options(nomem, nostack));
             }
         }
-        pt_walk::unmap_range_2m_fast(self, va, pages, Self::unmap_2m_page, Self::unmap_page);
+
+        const MAX_VA_TLBI: usize = 16;
+        let mut cleared_vas = [0u64; MAX_VA_TLBI];
+        let mut cleared_count = 0usize;
+        let mut need_asid_flush = false;
+        let mut any_cleared = false;
+
+        let mut i = 0usize;
+        while i < pages {
+            let cur_va = va.wrapping_add((i * PAGE_SIZE) as u64);
+            if cur_va >= USER_VA_LIMIT {
+                break;
+            }
+            if (pages - i) >= 512 && (cur_va & HUGE_PAGE_MASK) == 0 {
+                if pt_walk::unmap_2m_walk::<AArch64PtConfig, _>(
+                    &mut mem,
+                    self.root_phys.0,
+                    4,
+                    cur_va,
+                )
+                .is_some()
+                {
+                    any_cleared = true;
+                    need_asid_flush = true;
+                    i += 512;
+                    continue;
+                }
+            }
+            if let Some(Unmap4kOutcome::Cleared4k(_)) =
+                pt_walk::unmap_4k_walk_fallible::<AArch64PtConfig, _>(
+                    &mut mem,
+                    self.root_phys.0,
+                    4,
+                    cur_va,
+                    true,
+                    || Self::flush_asid(asid),
+                )?
+            {
+                any_cleared = true;
+                if !need_asid_flush && cleared_count < MAX_VA_TLBI {
+                    cleared_vas[cleared_count] = cur_va;
+                    cleared_count += 1;
+                } else {
+                    need_asid_flush = true;
+                }
+            }
+            i += 1;
+        }
+
+        if any_cleared {
+            if need_asid_flush {
+                Self::flush_asid(asid);
+            } else {
+                unsafe {
+                    asm!("dsb ishst", options(nomem, nostack));
+                }
+                let asid_hi = (asid as u64) << 48;
+                for &cva in &cleared_vas[..cleared_count] {
+                    let arg = asid_hi | ((cva >> 12) & 0x0000_0FFF_FFFF_FFFF);
+                    unsafe {
+                        asm!("tlbi vae1is, {0}", in(reg) arg, options(nomem, nostack));
+                    }
+                }
+                unsafe {
+                    asm!("dsb ish", "isb", options(nomem, nostack));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -592,9 +754,9 @@ impl VSpace {
     }
 
     /// Activates this `VSpace` on the current CPU by loading `TTBR0_EL1` with
-    /// `(asid << 48) | root_phys` and ensuring `TCR_EL1` has TTBR0 walks enabled.
+    /// `(asid << 48) | root_phys` (`TCR_EL1` is initialized once at BSP/AP boot via `init_user_tcr`).
+    #[inline]
     pub fn activate(&self) {
-        init_user_tcr();
         let ttbr0 = ((self.asid as u64) << 48) | (self.root_phys.0 & PHYS_ADDR_MASK);
         unsafe {
             asm!(

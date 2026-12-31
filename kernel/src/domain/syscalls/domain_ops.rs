@@ -12,7 +12,7 @@ use cairn_rt::USER_BOOTSTRAP_VA;
 use crate::arch::user::UserContext;
 use crate::arch::{MAX_CPUS, MapFlags};
 use crate::domain::state::{
-    CORE_STATES, DOMAIN_META_STATE_NONE, IPC_STATE, QUOTAS, VCoreSchedHandle, domain_meta,
+    CORE_STATES, IPC_STATE, QUOTAS, VCoreSchedHandle, domain_meta,
 };
 use crate::domain::{
     KernelRuntime, MAX_USER_VA_END, MAX_VCORES_PER_DOMAIN, RESERVED_CTRL_CQ_HEADROOM,
@@ -321,11 +321,13 @@ impl KernelRuntime {
                     VCoreState::Runnable,
                 ));
                 let slot = VCoreSlot {
-                    sched,
+                    sched: Arc::clone(&sched),
                     cap_revoked: false,
                     generation: next_gen,
                     sys_ring,
                 };
+                self.domains[tidx].mem.set_vcore_handle(vcore_idx, sched);
+                crate::domain::state::ACTIVE_VCORES_COUNT.fetch_add(1, Ordering::AcqRel);
                 if reuse_slot.is_some() {
                     self.domains[tidx].vcores[vcore_idx] = slot;
                 } else {
@@ -439,7 +441,33 @@ impl KernelRuntime {
         if self.domains[tidx].vcores[vcore_idx].generation != cap_gen {
             return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
         }
+        let target_sched = Arc::clone(&self.domains[tidx].vcores[vcore_idx].sched);
+        let is_self_vcore = self.active_sq_drain == Some((tidx, vcore_idx));
         self.kill_vcore(tidx, vcore_idx, false);
+        // Wait synchronously until the stopped VCore has exited userspace and switched off
+        // its `VSpace` (cleared BEFORE `SCHED.lock()`, so waiting here is deadlock-free) so
+        // callers like `cairn::std::thread` can safely unmap its stack immediately after.
+        if !is_self_vcore {
+            let start_ns = crate::arch::monotonic_ns();
+            let mut last_ipi_ns = start_ns;
+            loop {
+                let cpu = target_sched.on_cpu.load(Ordering::Acquire);
+                if cpu == u32::MAX {
+                    break;
+                }
+                let now = crate::arch::monotonic_ns();
+                if now.saturating_sub(start_ns) >= 50_000_000 {
+                    break;
+                }
+                if now.saturating_sub(last_ipi_ns) >= 1_000_000 {
+                    last_ipi_ns = now;
+                    if cpu != crate::arch::current_cpu().cpu_id {
+                        crate::arch::send_ipi(cpu);
+                    }
+                }
+                core::hint::spin_loop();
+            }
+        }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -516,6 +544,51 @@ impl KernelRuntime {
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
+    /// Sets a domain's 24-byte kernel debug name (packed inline across `args[0..3]`).
+    ///
+    /// - `cap_or_grant == CapId::SELF_DOMAIN`: requires `cap_rights::READ` (any live domain may name itself).
+    /// - Other `Domain` cap: requires `cap_rights::GRANT` (owner/supervisor authority).
+    pub(super) fn op_domain_set_name(&mut self, domain_idx: usize, sqe: Sqe) -> Cqe {
+        let target_cap = CapId(sqe.cap_or_grant);
+        let req_rights = if target_cap == CapId::SELF_DOMAIN {
+            cap_rights::READ
+        } else {
+            cap_rights::GRANT
+        };
+        let target_id = match self.domains[domain_idx]
+            .cspace
+            .lookup(target_cap, req_rights)
+        {
+            Ok(e) if e.kind == CapKind::Domain => e.object_id as u32,
+            Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
+            Err(e) => return Cqe::simple(sqe.user_data, e, 0),
+        };
+        let Some(tidx) = self.find_domain_idx(target_id) else {
+            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+        };
+        if self.domains[tidx].is_dead() {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
+        let explicit_len = if sqe.len != 0 {
+            sqe.len.min(cairn_abi::DOMAIN_DEBUG_NAME_MAX_LEN as u32) as u8
+        } else {
+            sqe.args[3].min(cairn_abi::DOMAIN_DEBUG_NAME_MAX_LEN as u64) as u8
+        };
+        let (buf, actual_len) = cairn_abi::unpack_domain_debug_name(
+            [sqe.args[0], sqe.args[1], sqe.args[2]],
+            explicit_len,
+        );
+        self.domains[tidx].debug_name = buf;
+        self.domains[tidx].debug_name_len = actual_len;
+        Cqe {
+            user_data: sqe.user_data,
+            result: errno::OK,
+            flags: 0,
+            aux32: actual_len as u32,
+            aux64: 0,
+        }
+    }
+
     pub(super) fn op_inspect(&self, domain_idx: usize, sqe: Sqe) -> Cqe {
         let target_cap = CapId(sqe.cap_or_grant);
         let target_id = match self.domains[domain_idx]
@@ -530,16 +603,26 @@ impl KernelRuntime {
             return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
         };
         let dom = &self.domains[tidx];
-        let state = domain_meta(dom.id)
-            .map(|m| m.state.load(Ordering::Acquire))
-            .filter(|&s| s != DOMAIN_META_STATE_NONE)
-            .map(|s| s as i64)
-            .unwrap_or_else(|| dom.inspect_state());
+        let state = dom.inspect_state();
         let aux64 = match sqe.args[0] {
             1 => dom.last_fault_pc,
             2 => dom.last_fault_far,
             3 => dom.last_fault_esr,
             4 => dom.entry_va,
+            5 => domain_meta(dom.id)
+                .map(|m| m.ring_enters.load(Ordering::Acquire))
+                .unwrap_or(0),
+            6 => dom.last_fault_sp,
+            7 => dom.last_fault_fp,
+            8 => dom.last_fault_lr,
+            q @ 16..=23 => {
+                let idx = (q - 16) as usize;
+                if idx < dom.last_fault_bt_len as usize {
+                    dom.last_fault_bt[idx]
+                } else {
+                    0
+                }
+            }
             _ => domain_meta(dom.id)
                 .map(|m| m.last_nop_user_data.load(Ordering::Acquire))
                 .unwrap_or(dom.last_nop_user_data),
@@ -568,6 +651,12 @@ impl KernelRuntime {
             self.domains[domain_idx].sqpoll_enabled = true;
             if let Some(meta) = domain_meta(self.domains[domain_idx].id) {
                 meta.sqpoll_enabled.store(true, Ordering::SeqCst);
+                // Dekker barrier paired with `Ring0WriterGuard::try_enter`: wait until every
+                // in-flight lock-free VCore 0 CQE writer (timer/futex/IRQ/wait_any) finishes
+                // pushing its CQEs before Core 1 SQPOLL starts polling VCore 0's SystemRing.
+                while meta.sqpoll_ring0_writers.load(Ordering::SeqCst) != 0 {
+                    core::hint::spin_loop();
+                }
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             // Synchronize with any concurrent zero-`SCHED` fast-path on VCore 0 or remote
@@ -583,10 +672,16 @@ impl KernelRuntime {
                     crate::arch::send_ipi(v0_cpu);
                 }
             }
-            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
-                while sr.in_fast_ring_enter.load(Ordering::Acquire) {
-                    core::hint::spin_loop();
+            // Wait for any concurrent zero-`SCHED` fast-path on any VCore of this domain
+            // (e.g. sibling `OP_FUTEX(WAKE)` targeting VCore 0) before SQPOLL activates on Core 1.
+            for vc in &self.domains[domain_idx].vcores {
+                if let Some(sr) = vc.sys_ring.as_ref() {
+                    while sr.in_fast_ring_enter.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
                 }
+            }
+            if let Some(sr) = self.domains[domain_idx].vcores[0].sys_ring.as_ref() {
                 let _ring_barrier = sr.lock_ring();
             }
             crate::domain::scheduler::on_sqpoll_domain_enabled();
@@ -645,14 +740,15 @@ impl KernelRuntime {
                         Err(e) => return Cqe::simple(sqe.user_data, e, 0),
                     }
                 } else {
+                    if let Err(e) = mem.vma.reserve_fixed_va(requested_va, PAGE_SIZE as u64) {
+                        return Cqe::simple(sqe.user_data, e, 0);
+                    }
                     requested_va
                 };
                 match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
                     Ok(()) => Ok(dst_va),
                     Err(e) => {
-                        if auto_allocated {
-                            mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
-                        }
+                        mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                         Err(e)
                     }
                 }
@@ -703,6 +799,9 @@ impl KernelRuntime {
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
+            if let Err(e) = mem.vma.reserve_fixed_va(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
             requested_va
         };
         match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
@@ -714,9 +813,7 @@ impl KernelRuntime {
                 aux64: dst_va,
             },
             Err(e) => {
-                if auto_allocated {
-                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
-                }
+                mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }
@@ -750,6 +847,9 @@ impl KernelRuntime {
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
+            if let Err(e) = mem.vma.reserve_fixed_va(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
             requested_va
         };
         match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
@@ -761,9 +861,7 @@ impl KernelRuntime {
                 aux64: dst_va,
             },
             Err(e) => {
-                if auto_allocated {
-                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
-                }
+                mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }
@@ -797,6 +895,9 @@ impl KernelRuntime {
                 Err(e) => return Cqe::simple(sqe.user_data, e, 0),
             }
         } else {
+            if let Err(e) = mem.vma.reserve_fixed_va(requested_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
             requested_va
         };
         match mem.vspace.map_page(dst_va, pa, MapFlags::USER | MapFlags::READ) {
@@ -808,9 +909,7 @@ impl KernelRuntime {
                 aux64: dst_va,
             },
             Err(e) => {
-                if auto_allocated {
-                    mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
-                }
+                mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 Cqe::simple(sqe.user_data, e, 0)
             }
         }

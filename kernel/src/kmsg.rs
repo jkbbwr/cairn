@@ -35,24 +35,25 @@ static PUSH_LOCK: AtomicBool = AtomicBool::new(false);
 const PUSH_LOCK_MAX_SPINS: usize = 100_000;
 
 #[inline]
-fn lock_writers() -> bool {
+fn lock_writers() -> Option<u64> {
     for _ in 0..PUSH_LOCK_MAX_SPINS {
+        let saved_irq = crate::arch::irq_save_disable();
         if PUSH_LOCK
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            return true;
+            return Some(saved_irq);
         }
+        crate::arch::irq_restore(saved_irq);
         spin_loop();
     }
-    false
+    None
 }
 
 #[inline]
-fn unlock_writers(acquired: bool) {
-    if acquired {
-        PUSH_LOCK.store(false, Ordering::Release);
-    }
+fn unlock_writers(saved_irq: u64) {
+    PUSH_LOCK.store(false, Ordering::Release);
+    crate::arch::irq_restore(saved_irq);
 }
 
 #[inline]
@@ -82,14 +83,17 @@ pub fn init() {
             (*page_ptr).capacity = KMSG_SLOTS as u32;
         }
 
-        let locked = lock_writers();
-        let live_page = unsafe { &*page_ptr };
-        let mut cursor = 0u64;
-        while let Some((entry, _dropped)) = BOOT_LOG_RING.read_next(&mut cursor) {
-            live_page.push(entry);
+        if let Some(saved_irq) = lock_writers() {
+            let live_page = unsafe { &*page_ptr };
+            let mut cursor = 0u64;
+            while let Some((entry, _dropped)) = BOOT_LOG_RING.read_next(&mut cursor) {
+                live_page.push(entry);
+            }
+            LOG_PAGE_PA.store(pa.as_u64(), Ordering::Release);
+            unlock_writers(saved_irq);
+        } else {
+            LOG_PAGE_PA.store(pa.as_u64(), Ordering::Release);
         }
-        LOG_PAGE_PA.store(pa.as_u64(), Ordering::Release);
-        unlock_writers(locked);
     }
 
     if SYS_TELEM_PA.load(Ordering::Acquire) == 0
@@ -157,7 +161,10 @@ pub fn push_line(level: u8, subsys: u8, line: &str) {
     entry.len = truncated.len() as u8;
     entry.text[..truncated.len()].copy_from_slice(truncated.as_bytes());
 
-    let locked = lock_writers();
+    let Some(saved_irq) = lock_writers() else {
+        // Avoid unsynchronized ring corruption if another core halted inside `push_line`.
+        return;
+    };
     let pa = LOG_PAGE_PA.load(Ordering::Acquire);
     if pa != 0 {
         let page = unsafe { &*(phys_to_virt(PhysAddr::new(pa)) as *const KernelLogPage) };
@@ -165,5 +172,5 @@ pub fn push_line(level: u8, subsys: u8, line: &str) {
     } else {
         BOOT_LOG_RING.push(entry);
     }
-    unlock_writers(locked);
+    unlock_writers(saved_irq);
 }

@@ -94,6 +94,8 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "initrd",
     "programs",
     "apps",
+    "run",
+    "vouch",
     "spawn",
     "revoke",
     "jobs",
@@ -121,6 +123,13 @@ pub const KNOWN_COMMANDS: &[&str] = &[
     "topple",
     "shutdown",
     "exit",
+    "inbox",
+    "approve",
+    "deny",
+    "grants",
+    "caplist",
+    "capset",
+    "caprevoke",
 ];
 
 /// Effective privilege level of an interactive Cairn shell session.
@@ -234,6 +243,8 @@ pub(super) fn is_shell_builtin(cmd: &str) -> bool {
             | "initrd"
             | "programs"
             | "apps"
+            | "run"
+            | "vouch"
             | "spawn"
             | "revoke"
             | "jobs"
@@ -259,6 +270,13 @@ pub(super) fn is_shell_builtin(cmd: &str) -> bool {
             | "reboot"
             | "topple"
             | "shutdown"
+            | "inbox"
+            | "approve"
+            | "deny"
+            | "grants"
+            | "caplist"
+            | "capset"
+            | "caprevoke"
     )
 }
 
@@ -578,12 +596,20 @@ fn set_alias_entry(state: &mut ShellState, name: &str, value: &str) {
     }
 }
 
-fn sync_editor_from_state(editor: &mut LineEditor, state: &ShellState) {
+fn sync_editor_from_state<H: ShellHost>(
+    host: &mut H,
+    editor: &mut LineEditor,
+    state: &ShellState,
+) {
     editor.set_scope_label(state.scope_label());
     editor.set_cwd_label(state.cwd.clone());
     editor.set_last_exit_code(state.last_exit_code);
     editor.set_no_color(state.no_color());
-    editor.set_term_cols(state.term_cols_override().unwrap_or(DEFAULT_EDITOR_COLS));
+    let cols = state
+        .term_cols_override()
+        .or_else(|| host.terminal_cols().filter(|&c| c > 0))
+        .unwrap_or(DEFAULT_EDITOR_COLS);
+    editor.set_term_cols(cols);
 }
 
 /// Print the Cairn OS welcome banner, load `sh-rc`, and run the interactive REPL forever.
@@ -637,6 +663,14 @@ pub fn run_shell_with_state<H: ShellHost>(host: &mut H, mut state: ShellState) -
         );
     }
     host.write_str(&banner);
+    if let Ok(inbox_txt) = host.sak_inbox_list()
+        && !inbox_txt.contains("0 pending")
+    {
+        host.write_str(YELLOW);
+        host.write_str(&inbox_txt);
+        host.write_str(RESET);
+        host.write_str("\n");
+    }
 
     let mut editor = LineEditor::new();
     editor.set_admin_mode(privilege == ShellPrivilege::Admin);
@@ -644,7 +678,7 @@ pub fn run_shell_with_state<H: ShellHost>(host: &mut H, mut state: ShellState) -
     load_persisted_history(host, &mut editor, &mut state);
 
     loop {
-        sync_editor_from_state(&mut editor, &state);
+        sync_editor_from_state(host, &mut editor, &state);
         let ctx = build_prompt_completion_context(host, &state);
 
         match editor.read_line(host, &ctx) {
@@ -705,6 +739,14 @@ pub fn run_shell_once_with_state<H: ShellHost>(host: &mut H, mut state: ShellSta
         "  {DIM_GRAY}Type '{RESET}help{DIM_GRAY}' for commands, '{RESET}describe{DIM_GRAY}' for protocols/caps, '{RESET}scope{DIM_GRAY}' for store context, {RESET}Ctrl+]{DIM_GRAY} for SAK.{RESET}\n"
     );
     host.write_str(&banner);
+    if let Ok(inbox_txt) = host.sak_inbox_list()
+        && !inbox_txt.contains("0 pending")
+    {
+        host.write_str(YELLOW);
+        host.write_str(&inbox_txt);
+        host.write_str(RESET);
+        host.write_str("\n");
+    }
 
     let mut editor = LineEditor::new();
     editor.set_admin_mode(privilege == ShellPrivilege::Admin);
@@ -712,7 +754,7 @@ pub fn run_shell_once_with_state<H: ShellHost>(host: &mut H, mut state: ShellSta
     load_persisted_history(host, &mut editor, &mut state);
 
     loop {
-        sync_editor_from_state(&mut editor, &state);
+        sync_editor_from_state(host, &mut editor, &state);
         let ctx = build_prompt_completion_context(host, &state);
 
         match editor.read_line(host, &ctx) {
@@ -761,6 +803,14 @@ pub fn run_admin_session<H: ShellHost>(host: &mut H) {
         "  {DIM_GRAY}Trusted Path active: type '{RESET}back{DIM_GRAY}' or press {RESET}Ctrl+]{DIM_GRAY} to return to User sh.{RESET}\n"
     );
     host.write_str(&banner);
+    if let Ok(inbox_txt) = host.sak_inbox_list()
+        && !inbox_txt.contains("0 pending")
+    {
+        host.write_str(YELLOW);
+        host.write_str(&inbox_txt);
+        host.write_str(RESET);
+        host.write_str("\n");
+    }
 
     let mut state = ShellState::default();
     let mut editor = LineEditor::new();
@@ -770,7 +820,7 @@ pub fn run_admin_session<H: ShellHost>(host: &mut H) {
     // inject Admin commands/aliases or read Admin command history via `cairn-store`.
 
     loop {
-        sync_editor_from_state(&mut editor, &state);
+        sync_editor_from_state(host, &mut editor, &state);
         let ctx = build_prompt_completion_context(host, &state);
 
         match editor.read_line(host, &ctx) {
@@ -1182,6 +1232,355 @@ fn build_child_launch_env(
     merged
 }
 
+const RUN_USAGE: &str = "\
+usage: run [--untrusted] [--ro] [--no-net] <program> [args...]
+
+Execute a Cairn binary, GUI app, or foreign Linux ELF with strictly attenuating sandbox flags:
+  --untrusted   Force TrustTier::Untrusted (purple [UNTRUSTED] badge; strips system caps)
+  --ro          Attenuate filesystem to read-only (strips FS_WRITE & STORE_WRITE)
+  --no-net      Strip ProcCaps::NET (denies all network sockets and DNS queries)
+  -h, --help    Show this help message
+";
+
+enum ParsedRun<'a> {
+    Help,
+    Err(String),
+    Exec {
+        prog: &'a str,
+        args: Vec<&'a str>,
+        untrusted: bool,
+        ro: bool,
+        no_net: bool,
+    },
+}
+
+fn parse_run_args(rest: &[String]) -> ParsedRun<'_> {
+    let mut untrusted = false;
+    let mut ro = false;
+    let mut no_net = false;
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        match rest[idx].as_str() {
+            "--untrusted" => {
+                untrusted = true;
+                idx += 1;
+            }
+            "--ro" => {
+                ro = true;
+                idx += 1;
+            }
+            "--no-net" => {
+                no_net = true;
+                idx += 1;
+            }
+            "--help" | "-h" => return ParsedRun::Help,
+            "--" => {
+                idx += 1;
+                break;
+            }
+            flag if flag.starts_with('-') => {
+                return ParsedRun::Err(format!(
+                    "{BOLD_RED}run:{RESET} unknown flag '{flag}'\n{RUN_USAGE}"
+                ));
+            }
+            _ => break,
+        }
+    }
+    if idx >= rest.len() {
+        return ParsedRun::Err(format!(
+            "{BOLD_RED}run:{RESET} missing <program>\n{RUN_USAGE}"
+        ));
+    }
+    let prog = rest[idx].as_str();
+    let args = rest[idx + 1..].iter().map(String::as_str).collect();
+    ParsedRun::Exec {
+        prog,
+        args,
+        untrusted,
+        ro,
+        no_net,
+    }
+}
+
+fn apply_run_sandbox_props(
+    env: &mut Vec<(String, String)>,
+    untrusted: bool,
+    ro: bool,
+    no_net: bool,
+) {
+    let mut set_prop = |key: &str, val: &str| {
+        if let Some((_, existing)) = env.iter_mut().find(|(k, _)| k == key) {
+            *existing = String::from(val);
+        } else {
+            env.push((String::from(key), String::from(val)));
+        }
+    };
+    if untrusted {
+        set_prop("LAUNCH_TIER", "untrusted");
+    }
+    if ro {
+        set_prop("LAUNCH_FS_RO", "1");
+    }
+    if no_net {
+        set_prop("LAUNCH_NO_NET", "1");
+    }
+}
+
+fn cmd_run<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    rest: &[String],
+    launch_env: &[(String, String)],
+) -> i64 {
+    let (prog, prog_args, untrusted, ro, no_net) = match parse_run_args(rest) {
+        ParsedRun::Help => {
+            host.write_str(RUN_USAGE);
+            return 0;
+        }
+        ParsedRun::Err(msg) => {
+            host.write_err(&msg);
+            return 1;
+        }
+        ParsedRun::Exec {
+            prog,
+            args,
+            untrusted,
+            ro,
+            no_net,
+        } => (prog, args, untrusted, ro, no_net),
+    };
+
+    let mut effective_env = build_child_launch_env(state, launch_env);
+    apply_run_sandbox_props(&mut effective_env, untrusted, ro, no_net);
+    let env_refs: Vec<(&str, &str)> = effective_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    match host.exec_program_with_props(prog, &prog_args, &env_refs) {
+        Ok(Some(0)) => 0,
+        Ok(Some(code)) => {
+            host.write_err(&format!("{YELLOW}{prog}:{RESET} exited with code {code}\n"));
+            code
+        }
+        Ok(None) => {
+            host.write_err(&format!(
+                "{BOLD_RED}run:{RESET} program '{prog}' not found (try 'programs' or 'initrd')\n"
+            ));
+            127
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}run:{RESET} exec '{prog}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
+const VOUCH_USAGE: &str = "\
+usage: vouch [--once | --this-run] [--cap <caps>] <program> [args...]
+
+Request ephemeral SAK capability approval for a program and run it once approved.
+  --once          Single-use grant for this invocation (default)
+  --this-run      Session-scoped ephemeral grant
+  --cap <caps>    Request additional capabilities (e.g. net,fs:w,store:w,sys)
+  --              End of vouch options
+
+Example: vouch shutdown
+         vouch top
+         vouch --cap net,fs:w my-tool /ext4/out.txt
+";
+
+const VOUCH_SCOPE_ONCE: u8 = 1;
+const VOUCH_SCOPE_THIS_RUN: u8 = 2;
+const VOUCH_STATE_PENDING: u8 = 0;
+const VOUCH_STATE_APPROVED: u8 = 1;
+
+fn cmd_vouch<H: ShellHost>(
+    host: &mut H,
+    state: &ShellState,
+    privilege: ShellPrivilege,
+    rest: &[String],
+    launch_env: &[(String, String)],
+) -> i64 {
+    let mut scope: u8 = VOUCH_SCOPE_ONCE;
+    let mut extra_caps = String::new();
+    let mut idx = 0usize;
+
+    while idx < rest.len() {
+        match rest[idx].as_str() {
+            "-h" | "--help" => {
+                host.write_str(VOUCH_USAGE);
+                return 0;
+            }
+            "--once" => {
+                scope = VOUCH_SCOPE_ONCE;
+                idx += 1;
+            }
+            "--this-run" | "--session" => {
+                scope = VOUCH_SCOPE_THIS_RUN;
+                idx += 1;
+            }
+            "--cap" | "--caps" => {
+                let Some(val) = rest.get(idx + 1) else {
+                    host.write_err("vouch: --cap requires a capability list (e.g. net,fs:w,sys)\n");
+                    return 1;
+                };
+                if !extra_caps.is_empty() {
+                    extra_caps.push(',');
+                }
+                extra_caps.push_str(val);
+                idx += 2;
+            }
+            "--" => {
+                idx += 1;
+                break;
+            }
+            s if s.starts_with('-') => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} unknown option '{s}'\n{VOUCH_USAGE}"
+                ));
+                return 1;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(prog) = rest.get(idx).map(String::as_str) else {
+        host.write_err(&format!("{BOLD_RED}vouch:{RESET} missing <program>\n{VOUCH_USAGE}"));
+        return 1;
+    };
+    let prog_args: Vec<&str> = rest[idx + 1..].iter().map(String::as_str).collect();
+
+    // Admin console already holds full SAK privilege: execute directly.
+    if privilege == ShellPrivilege::Admin {
+        let effective_env = build_child_launch_env(state, launch_env);
+        let env_refs: Vec<(&str, &str)> = effective_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        return match host.exec_program_with_props(prog, &prog_args, &env_refs) {
+            Ok(Some(code)) => code,
+            Ok(None) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} program '{prog}' not found (try 'programs' or 'initrd')\n"
+                ));
+                127
+            }
+            Err(e) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} exec '{prog}' failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+                1
+            }
+        };
+    }
+
+    let (req_id, init_state, missing_caps) =
+        match host.vouch_request(prog, &prog_args, scope, &extra_caps) {
+            Ok(v) => v,
+            Err(e) if e == cairn_abi::errno::ERR_INVAL => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} program '{prog}' not found (try 'programs' or 'initrd')\n"
+                ));
+                return 127;
+            }
+            Err(e) if e == cairn_abi::errno::ERR_AGAIN => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} temporarily throttled after a recent SAK denial (retry in a few seconds)\n"
+                ));
+                return 1;
+            }
+            Err(e) if e == cairn_abi::errno::ERR_BUSY => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} a SAK request is already pending for this console\n"
+                ));
+                return 1;
+            }
+            Err(e) => {
+                host.write_err(&format!(
+                    "{BOLD_RED}vouch:{RESET} request failed: {} ({e})\n",
+                    errno_name(e)
+                ));
+                return 1;
+            }
+        };
+
+    let mut effective_env = build_child_launch_env(state, launch_env);
+    if req_id > 0 {
+        let mut cur_state = init_state;
+        if cur_state == VOUCH_STATE_PENDING {
+            host.write_str(&format!(
+                "{BOLD_CYAN}vouch:{RESET} requesting [{YELLOW}{missing_caps}{RESET}] for '{prog}' (SAK #{req_id})\n  approve via [SAK] / {BOLD_CYAN}sak-ui{RESET}, or Ctrl+] -> {BOLD_GREEN}approve {req_id}{RESET}  (Ctrl+C to cancel)\n"
+            ));
+            loop {
+                while let Some(b) = host.read_byte() {
+                    if b == 0x03 {
+                        host.vouch_cancel(req_id);
+                        host.write_str("^C\nvouch: cancelled\n");
+                        return 130;
+                    }
+                }
+                match host.vouch_poll(req_id) {
+                    Ok((st, _)) => {
+                        cur_state = st;
+                        if st != VOUCH_STATE_PENDING {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        host.write_err(&format!(
+                            "{BOLD_RED}vouch:{RESET} poll failed: {} ({e})\n",
+                            errno_name(e)
+                        ));
+                        return 1;
+                    }
+                }
+                host.wait_for_input_or_timeout(50);
+            }
+        }
+        if cur_state != VOUCH_STATE_APPROVED {
+            host.write_err(&format!(
+                "{BOLD_RED}vouch:{RESET} request #{req_id} denied by SAK\n"
+            ));
+            return 1;
+        }
+        host.write_str(&format!(
+            "{BOLD_GREEN}vouch:{RESET} approved #{req_id} — running '{prog}'\n"
+        ));
+        effective_env.push((String::from("LAUNCH_VOUCH_REQ"), format!("{req_id}")));
+    }
+
+    let env_refs: Vec<(&str, &str)> = effective_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    match host.exec_program_with_props(prog, &prog_args, &env_refs) {
+        Ok(Some(0)) => 0,
+        Ok(Some(126)) => 126,
+        Ok(Some(code)) => {
+            host.write_err(&format!("{YELLOW}{prog}:{RESET} exited with code {code}\n"));
+            code
+        }
+        Ok(None) => {
+            host.write_err(&format!(
+                "{BOLD_RED}vouch:{RESET} program '{prog}' not found\n"
+            ));
+            127
+        }
+        Err(e) => {
+            host.write_err(&format!(
+                "{BOLD_RED}vouch:{RESET} exec '{prog}' failed: {} ({e})\n",
+                errno_name(e)
+            ));
+            1
+        }
+    }
+}
+
 fn try_run_standalone<H: ShellHost>(
     host: &mut H,
     state: &ShellState,
@@ -1197,6 +1596,7 @@ fn try_run_standalone<H: ShellHost>(
         .collect();
     match host.exec_program_with_props(name, &arg_refs, &env_refs) {
         Ok(Some(0)) => Some(0),
+        Ok(Some(126)) => Some(126),
         Ok(Some(code)) => {
             host.write_err(&format!("{YELLOW}{name}:{RESET} exited with code {code}\n"));
             Some(code)
@@ -1315,6 +1715,50 @@ fn exec_background<H: ShellHost>(
                         return (ExecOutcome::Continue, 0);
                     }
                     return (ExecOutcome::Continue, 1);
+                }
+
+                // `run [--untrusted] [--ro] [--no-net] <prog> ... &` launches asynchronously with sandbox props.
+                if cmd == "run" {
+                    if let ParsedRun::Exec {
+                        prog,
+                        args: prog_args,
+                        untrusted,
+                        ro,
+                        no_net,
+                    } = parse_run_args(rest)
+                    {
+                        let mut effective_env = build_child_launch_env(state, &inline_env);
+                        apply_run_sandbox_props(&mut effective_env, untrusted, ro, no_net);
+                        let bg_env_refs: Vec<(&str, &str)> = effective_env
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        match host.spawn_background(prog, &prog_args, &bg_env_refs) {
+                            Ok(Some((cap_id, domain_id))) => {
+                                let id = state.alloc_job_id();
+                                state.jobs.push(ShellJob {
+                                    id,
+                                    command: String::from(cmd_line),
+                                    domain_id: Some(domain_id),
+                                    cap_id: Some(cap_id.raw()),
+                                    status: JobStatus::Running,
+                                });
+                                host.write_str(&format!(
+                                    "{BOLD_CYAN}[{id}]{RESET} {cmd_line} {DIM_GRAY}(dom={domain_id}, @{}){RESET}\n",
+                                    cap_id.raw()
+                                ));
+                                return (ExecOutcome::Continue, 0);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                host.write_err(&format!(
+                                    "{BOLD_RED}run:{RESET} background spawn '{prog}' failed: {} ({e})\n",
+                                    errno_name(e)
+                                ));
+                                return (ExecOutcome::Continue, 1);
+                            }
+                        }
+                    }
                 }
 
                 // If host supports asynchronous standalone launch, use it directly.
@@ -1678,6 +2122,8 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
             sys_cmds::cmd_programs(host);
             0
         }
+        "run" => cmd_run(host, state, rest, launch_env),
+        "vouch" => cmd_vouch(host, state, privilege, rest, launch_env),
         "spawn" => {
             if privilege == ShellPrivilege::User {
                 write_admin_required(host, "spawn");
@@ -1811,10 +2257,182 @@ pub(super) fn exec_command_with_env_status<H: ShellHost>(
                 }
             }
         }
-        "shutdown" => {
+        "inbox" => {
             if privilege == ShellPrivilege::User {
-                write_admin_required(host, "shutdown");
+                write_admin_required(host, "inbox");
                 1
+            } else {
+                match host.sak_inbox_list() {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("inbox: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "approve" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "approve");
+                1
+            } else {
+                let Some(id_str) = rest.first() else {
+                    host.write_err("usage: approve <req_id> [--once|--this-run]\n");
+                    return (ExecOutcome::Continue, 1);
+                };
+                let Ok(req_id) = parse_u64_auto(id_str.as_str()) else {
+                    host.write_err("approve: invalid req_id\n");
+                    return (ExecOutcome::Continue, 1);
+                };
+                let mut scope: u8 = 0;
+                for flag in &rest[1..] {
+                    match flag.as_str() {
+                        "--once" => scope = 1,
+                        "--this-run" | "--session" => scope = 2,
+                        other => {
+                            host.write_err(&format!(
+                                "approve: unknown flag '{other}' (use --once or --this-run; persistent --always is disabled by design)\n"
+                            ));
+                            return (ExecOutcome::Continue, 1);
+                        }
+                    }
+                }
+                match host.sak_inbox_decide(req_id, true, scope) {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("approve: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "deny" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "deny");
+                1
+            } else {
+                let Some(id_str) = rest.first() else {
+                    host.write_err("usage: deny <req_id>\n");
+                    return (ExecOutcome::Continue, 1);
+                };
+                let Ok(req_id) = parse_u64_auto(id_str.as_str()) else {
+                    host.write_err("deny: invalid req_id\n");
+                    return (ExecOutcome::Continue, 1);
+                };
+                match host.sak_inbox_decide(req_id, false, 0) {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("deny: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "grants" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "grants");
+                1
+            } else {
+                match host.sak_grants_list() {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("grants: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "caplist" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "caplist");
+                1
+            } else {
+                match host.sak_cap_list() {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("caplist: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "capset" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "capset");
+                1
+            } else if rest.len() < 2 {
+                host.write_err("usage: capset <path_or_bin> <+net|-fs:w|net,fs:r|none>\n");
+                1
+            } else {
+                let target = rest[0].as_str();
+                let spec = rest[1..].join(",");
+                match host.sak_cap_set(target, &spec) {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("capset: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "caprevoke" => {
+            if privilege == ShellPrivilege::User {
+                write_admin_required(host, "caprevoke");
+                1
+            } else if rest.is_empty() {
+                host.write_err("usage: caprevoke <path_or_bin>\n");
+                1
+            } else {
+                match host.sak_cap_revoke(rest[0].as_str()) {
+                    Ok(txt) => {
+                        host.write_str(&txt);
+                        0
+                    }
+                    Err(e) => {
+                        let msg = format!("caprevoke: {}\n", crate::format_shell_error(host, e));
+                        host.write_err(&msg);
+                        1
+                    }
+                }
+            }
+        }
+        "shutdown" => {
+            if let Some(code) = try_run_standalone(host, state, "shutdown", rest, launch_env) {
+                code
+            } else if privilege == ShellPrivilege::User {
+                let mut cmd_str = String::from("shutdown");
+                for a in rest {
+                    cmd_str.push(' ');
+                    cmd_str.push_str(a);
+                }
+                host.write_err(&format!(
+                    "{BOLD_RED}shutdown:{RESET} missing required capabilities: {YELLOW}sys{RESET}\n  run with: {BOLD_CYAN}vouch {cmd_str}{RESET}\n"
+                ));
+                126
             } else {
                 let code = rest
                     .first()
@@ -1899,6 +2517,7 @@ fn cmd_help<H: ShellHost>(host: &mut H, privilege: ShellPrivilege) {
     let _ = writeln!(out, "    {BOLD_GREEN}sv{RESET} [status|manifest]         Show supervision tree or raw boot.tree manifest");
     let _ = writeln!(out, "    {BOLD_GREEN}programs{RESET} (or {BOLD_GREEN}apps{RESET})           List all installed programs (initrd + store #bin) & built-ins");
     let _ = writeln!(out, "    {BOLD_GREEN}initrd{RESET}                       List raw files bundled in initrd.tar");
+    let _ = writeln!(out, "    {BOLD_GREEN}run{RESET} [--untrusted] [--ro] [--no-net] <prog> [args...] Run in attenuated sandbox");
     let _ = writeln!(out, "    {BOLD_GREEN}spawn{RESET} <elf> [--tier system|user|untrusted] [--quota 4M] [--as <alias>] [&]");
     let _ = writeln!(out, "    {BOLD_GREEN}revoke{RESET} <alias|@cap>          Revoke a local capability (CDT teardown)");
     let _ = writeln!(out, "    {BOLD_GREEN}jobs{RESET} / {BOLD_GREEN}fg{RESET} [%id] / {BOLD_GREEN}kill{RESET} <%id|dom> Manage background (&) jobs and hard-revoke domains");
@@ -2172,5 +2791,139 @@ pub fn format_hex_dump(data: &[u8], base_offset: u64, out: &mut String) {
             }
         }
         out.push_str("|\n");
+    }
+}
+
+#[cfg(test)]
+mod term_cols_sync_tests {
+    use super::*;
+    use crate::{
+        ShellCapEntry, ShellDomainEntry, ShellFsEntry, ShellPciDev, ShellSysInfo,
+        ShellTapSnapshot,
+    };
+    use cairn_abi::{CapId, FlightRecord, TrustTier, errno, iommu_kind};
+
+    struct ColsMockHost {
+        cols: Option<usize>,
+        rx: alloc::collections::VecDeque<u8>,
+        tx: String,
+    }
+
+    impl ColsMockHost {
+        fn new(cols: Option<usize>) -> Self {
+            Self {
+                cols,
+                rx: alloc::collections::VecDeque::new(),
+                tx: String::new(),
+            }
+        }
+    }
+
+    impl ShellHost for ColsMockHost {
+        fn read_byte(&mut self) -> Option<u8> {
+            self.rx.pop_front()
+        }
+        fn write_str(&mut self, s: &str) {
+            self.tx.push_str(s);
+        }
+        fn terminal_cols(&mut self) -> Option<usize> {
+            self.cols
+        }
+        fn wait_for_input_or_timeout(&mut self, _timeout_ms: u64) {}
+        fn monotonic_ns(&mut self) -> u64 {
+            0
+        }
+        fn sys_info(&mut self) -> ShellSysInfo {
+            ShellSysInfo {
+                online_cpus: 1,
+                total_frames: 1024,
+                free_frames: 512,
+                sqpoll_serviced: 0,
+                iommu_kind: iommu_kind::IDENTITY_FALLBACK,
+                arch_name: "test",
+            }
+        }
+        fn pci_devices(&mut self) -> Vec<ShellPciDev> {
+            Vec::new()
+        }
+        fn list_domains(&mut self) -> Vec<ShellDomainEntry> {
+            Vec::new()
+        }
+        fn inspect_caps(&mut self, _target_cap: CapId) -> Result<Vec<ShellCapEntry>, i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn read_flight_records(
+            &mut self,
+            _target_cap: CapId,
+        ) -> Result<(Vec<FlightRecord>, u64), i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn tap_snapshot(&mut self, _endpoint_cap: CapId) -> Result<ShellTapSnapshot, i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn list_initrd(&mut self) -> Vec<(String, usize)> {
+            Vec::new()
+        }
+        fn spawn_from_initrd(
+            &mut self,
+            _elf_name: &str,
+            _alias: Option<&str>,
+            _tier: TrustTier,
+            _quota_bytes: u64,
+        ) -> Result<(String, CapId, u32), i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn revoke_cap(&mut self, _cap_id: CapId) -> Result<u64, i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn blk_info(&mut self) -> Result<(u64, u32, String), i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn blk_read_sector(&mut self, _lba: u64) -> Result<[u8; 512], i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn fs_ls(&mut self, _path: &str) -> Result<Vec<ShellFsEntry>, i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn fs_cat(&mut self, _path: &str, _max_bytes: usize) -> Result<Vec<u8>, i64> {
+            Err(errno::ERR_NOSYS)
+        }
+        fn run_self_tests(&mut self) -> (u32, u32, u32) {
+            (0, 0, 0)
+        }
+        fn shutdown(&mut self, _exit_code: u32) -> ! {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn sync_editor_propagates_live_terminal_cols_and_handles_resizes() {
+        let mut host = ColsMockHost::new(Some(132));
+        let mut editor = LineEditor::new();
+        let mut state = ShellState::default();
+
+        // Live PTY column width propagates when COLUMNS override is absent.
+        sync_editor_from_state(&mut host, &mut editor, &state);
+        assert_eq!(editor.term_cols(), 132);
+
+        // Live resize updates LineEditor immediately on the next prompt sync.
+        host.cols = Some(54);
+        sync_editor_from_state(&mut host, &mut editor, &state);
+        assert_eq!(editor.term_cols(), 54);
+
+        // Zero or None falls back cleanly to DEFAULT_EDITOR_COLS.
+        host.cols = Some(0);
+        sync_editor_from_state(&mut host, &mut editor, &state);
+        assert_eq!(editor.term_cols(), DEFAULT_EDITOR_COLS);
+
+        host.cols = None;
+        sync_editor_from_state(&mut host, &mut editor, &state);
+        assert_eq!(editor.term_cols(), DEFAULT_EDITOR_COLS);
+
+        // Explicit COLUMNS env var still takes precedence over live host.terminal_cols().
+        host.cols = Some(120);
+        state.env.push((String::from("COLUMNS"), String::from("96")));
+        sync_editor_from_state(&mut host, &mut editor, &state);
+        assert_eq!(editor.term_cols(), 96);
     }
 }

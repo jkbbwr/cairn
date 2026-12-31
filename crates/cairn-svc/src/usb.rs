@@ -524,6 +524,12 @@ pub struct UsbServiceClient {
 }
 
 impl UsbServiceClient {
+    /// Returns the shared `BufferSlab` backing this supervisor/client channel.
+    #[inline]
+    pub fn slab(&self) -> &SlabView {
+        self.rpc.slab()
+    }
+
     /// Creates a new [`UsbServiceClient`] over an established peer SPSC ring, shared
     /// `BufferSlab`, and peer wakeup `Doorbell` capability.
     #[inline]
@@ -952,12 +958,12 @@ mod tests {
         assert_eq!(validate_control_request(&claim, 0x21, 0x0B, 0, 0), Ok(()));
         // Allowed: GET_DESCRIPTOR(HID Report) on interface 0.
         assert_eq!(validate_control_request(&claim, 0x81, 0x06, 0x2200, 0), Ok(()));
-        // Blocked: cross-interface request targeting interface 1 on composite device!
+        // Blocked: cross-interface request targeting interface 1 on composite device.
         assert_eq!(
             validate_control_request(&claim, 0x21, 0x0B, 0, 1),
             Err(errno::ERR_PERM)
         );
-        // Blocked: standard device-wide SET_CONFIGURATION / SET_ADDRESS!
+        // Blocked: standard device-wide SET_CONFIGURATION / SET_ADDRESS.
         assert_eq!(
             validate_control_request(&claim, 0x00, 0x09, 1, 0),
             Err(errno::ERR_PERM)

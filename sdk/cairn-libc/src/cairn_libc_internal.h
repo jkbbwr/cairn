@@ -20,6 +20,9 @@
 /* Convert a negative Cairn ABI error code (CAIRN_ERR_*) to a positive POSIX errno. */
 int __cairn_errno_from_cairn(int64_t cairn_rc);
 
+/* Returns 1 if paths `a` and `b` resolve to the same backing object/file. */
+int __cairn_libc_same_path(const char *a, const char *b);
+
 /* Startup hooks invoked by crt0.c before main(). */
 void __cairn_libc_env_init(uintptr_t boot_ptr);
 void __cairn_libc_io_init(void);

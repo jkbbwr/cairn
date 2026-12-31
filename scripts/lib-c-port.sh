@@ -128,6 +128,36 @@ cairn_cport_build_rt() {
         echo "error: missing staticlib $RT_LIB" >&2
         exit 1
     fi
+
+    # Compile L0 C crt0 (`_start -> main`) and freestanding formatter (`cairn_printf` /
+    # `cairn_snprintf`) as standalone archive members inside `libcairn_c_rt.a`.
+    local rt_c_obj_dir="$rt_target_dir/$rust_target/c-obj"
+    mkdir -p "$rt_c_obj_dir"
+    local rt_cc_arch=()
+    case "$arch" in
+        x86_64) rt_cc_arch=(-mno-red-zone -mno-mmx -mno-sse -mno-sse2) ;;
+        riscv64) rt_cc_arch=(-mcpu=generic_rv64+m+a+f+d+c -mabi=lp64d -mcmodel=medany) ;;
+    esac
+    local rt_c_src
+    for rt_c_src in crt0 fmt; do
+        zig cc -std=c11 \
+            -target "$ZIG_TARGET" \
+            -ffreestanding \
+            -fno-builtin \
+            -fno-stack-protector \
+            -fPIE \
+            -ffunction-sections \
+            -fdata-sections \
+            -Os \
+            -Wall \
+            -Wextra \
+            -Werror \
+            -I"$REPO_ROOT/include" \
+            ${rt_cc_arch[@]+"${rt_cc_arch[@]}"} \
+            -c "$REPO_ROOT/sdk/cairn-c-rt/c/${rt_c_src}.c" \
+            -o "$rt_c_obj_dir/cairn_${rt_c_src}.o"
+    done
+    zig ar rcs "$RT_LIB" "$rt_c_obj_dir/cairn_crt0.o" "$rt_c_obj_dir/cairn_fmt.o"
 }
 
 # cairn_cport_link_pie <linker_script> <out_elf> [strip_mode:post|lld] <inputs...>

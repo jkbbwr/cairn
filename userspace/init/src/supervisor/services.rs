@@ -9,7 +9,7 @@ use core::sync::atomic::Ordering;
 use cairn_audio::is_hda_pci_class;
 use cairn_fs::DirRights;
 use cairn_sh::{BootNode, SAK_BYTE, ShellHost, parse_boot_tree};
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_svc::audio::{AUDIO_SVC_PROTOCOL, AudioServiceClient};
 use cairn_svc::crash::{CRASH_SVC_PROTOCOL, CrashServiceClient};
 use cairn_svc::dev::{DEV_SVC_PROTOCOL, DevServiceClient};
@@ -1031,7 +1031,16 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                &elf_bytes,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, "hid-svc");
+                    Ok(())
+                },
+            )
         };
         if let Ok((dom_cap, dom_id)) = spawn_res {
             self.hid_svc = Some((dom_cap, hid_ep_cap, client_slot));
@@ -1176,7 +1185,7 @@ impl InitShellHost {
     }
 
     /// Probes PCIe ECAM for a VirtIO-GPU 2D device (`1af4:1050`) and spawns `fb-svc`
-    /// (`cairn.fb.v1`) if present. Skips immediately with zero overhead on headless systems.
+    /// (`cairn.fb.v1`) if present. No-op on headless systems.
     pub(crate) fn start_fb_svc_if_present(&mut self) -> bool {
         if self.fb_svc.is_some() {
             return true;
@@ -1217,7 +1226,7 @@ impl InitShellHost {
     }
 
     /// Spawns one capability-isolated GUI client domain in multi-client slot `slot`
-    /// (`0..MAX_FB_CLIENTS`), routing legacy hotkey IDs (`fb_spawn_app::*`) through the
+    /// (`0..MAX_FB_CLIENTS`), routing hotkey IDs (`fb_spawn_app::*`) through the
     /// unified `cairn-store` metadata-driven launcher [`Self::spawn_gui_client_by_name`].
     fn spawn_gui_client(
         &mut self,
@@ -1238,8 +1247,8 @@ impl InitShellHost {
         }
         let name = match app_kind {
             fb_spawn_app::TERM => "term",
-            fb_spawn_app::MONITOR => "top",
-            fb_spawn_app::CLOCK => "clock",
+            fb_spawn_app::MONITOR => "gtop",
+            fb_spawn_app::CLOCK => "gclock",
             fb_spawn_app::TRACKER => "tracker",
             _ => return None,
         };
@@ -1248,7 +1257,7 @@ impl InitShellHost {
     }
 
     /// Resolves a GUI launch request dynamically from `cairn-store` object metadata
-    /// (`tier=system`, `audio=play`, `gui_args=...`) + ELF lookup so adding new GUI apps
+    /// (`ui=gui`, `tier=system`, `audio=play|mixer`) + ELF lookup so adding new GUI apps
     /// requires zero hardcoded matches in `init` or `term`.
     fn spawn_gui_client_by_name(
         &mut self,
@@ -1260,14 +1269,15 @@ impl InitShellHost {
         if raw.is_empty() {
             return None;
         }
-        // Normalize legacy "monitor" alias to the `top` binary name.
-        let name = if raw == "monitor" { "top" } else { raw };
+        // Map the "monitor" alias to the `gtop` binary name.
+        let name = if raw == "monitor" { "gtop" } else { raw };
 
         // Query declarative metadata tags from `cairn-store` (or Stage-1 `initrd.tar` `caps.conf`).
         // Only sealed `owner=sys` objects (or trusted Stage-1 archive entries) may grant
-        // `TrustTier::System` or privileged audio rights (`mixer`, `duplex`, `all`); signed
-        // `stone` packages may additionally request unprivileged `audio=play`.
-        let (meta_tags, is_trusted_sys_obj, is_trusted_stone_obj) =
+        // `TrustTier::System` or privileged audio rights (`mixer`, `duplex`, `all`); user-launched
+        // GUI apps tagged `audio=play` receive unprivileged speaker playback (`audio_rights::PLAY`)
+        // without requiring `--seal` on installed `stone` packages.
+        let (meta_tags, is_trusted_sys_obj, _is_trusted_stone_obj) =
             self.resolve_program_tags(name);
 
         let tag_val = |key: &str| -> Option<&str> {
@@ -1289,9 +1299,7 @@ impl InitShellHost {
         };
 
         let audio_rights_mask = match tag_val("audio") {
-            Some("play") if is_trusted_sys_obj || is_trusted_stone_obj => {
-                cairn_svc::audio::audio_rights::PLAY
-            }
+            Some("play") => cairn_svc::audio::audio_rights::PLAY,
             Some("mixer") if is_trusted_sys_obj => {
                 cairn_svc::audio::audio_rights::PLAY | cairn_svc::audio::audio_rights::MIXER_CTRL
             }
@@ -1312,21 +1320,11 @@ impl InitShellHost {
             };
             args_owned.push(String::from("--title"));
             args_owned.push(title);
-        } else if let Some(gui_args) = tag_val("gui_args") {
-            for tok in gui_args.split_whitespace() {
-                args_owned.push(String::from(tok));
-            }
-        } else {
-            args_owned.push(String::from("--gui"));
         }
 
         let elf_bytes = self.load_elf_bytes(name)?;
         let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-        let display_label = if args_owned.iter().any(|a| a == "--gui") {
-            format!("{name} --gui")
-        } else {
-            String::from(name)
-        };
+        let display_label = String::from(name);
         self.spawn_gui_elf_dynamic(
             slot,
             name,
@@ -1399,6 +1397,14 @@ impl InitShellHost {
     }
 
     fn teardown_gui_sh_session(&mut self, sh: GuiShSession) {
+        // Stop the `sh` domain FIRST so none of its vcores can touch its PTY or `cairn.sh.v1`
+        // peer rings while we detach & unmap them.
+        let still_tracked = self.tracked.iter().any(|d| d.cap_id == sh.dom_cap);
+        if still_tracked {
+            self.tracked.retain(|d| d.cap_id != sh.dom_cap);
+            self.revoke_cascade(sh.dom_cap);
+            self.revoke_cascade(sh.quota_cap);
+        }
         if sh.pty_slave_slot.2 == self.pty_svc_gen
             && let Some((pty_svc, _, _)) = self.pty_svc.as_mut()
         {
@@ -1406,12 +1412,6 @@ impl InitShellHost {
             let _ = pty_svc.close(sys, sh.pty_id, sh.slave_token);
         }
         self.detach_pty_client_slot(sh.pty_slave_slot.0, sh.pty_slave_slot.1, sh.pty_slave_slot.2);
-        let still_tracked = self.tracked.iter().any(|d| d.cap_id == sh.dom_cap);
-        if still_tracked {
-            self.tracked.retain(|d| d.cap_id != sh.dom_cap);
-            self.revoke_cascade(sh.dom_cap);
-            self.revoke_cascade(sh.quota_cap);
-        }
         self.revoke_cascade(sh.db_cap);
         self.revoke_cascade(sh.endpoint_cap);
         let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -1534,9 +1534,19 @@ impl InitShellHost {
             role: spawn_role::IPC_PRODUCER,
             loader_scratch_va: DEFAULT_LOADER_SCRATCH_VA,
         };
+        let sh_debug_name = if is_admin { "sh-sak" } else { "sh" };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, &sh_elf, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                &sh_elf,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, sh_debug_name);
+                    Ok(())
+                },
+            )
         };
         let Ok((dom_cap, dom_id)) = spawn_res else {
             self.revoke_cascade(quota_cap);
@@ -1568,6 +1578,8 @@ impl InitShellHost {
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
             is_core_service: false,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
         Some(GuiShSession {
             dom_cap,
@@ -1613,7 +1625,9 @@ impl InitShellHost {
                 return None;
             }
         };
-        let mut caps = self.resolve_program_policy(elf_name, args).caps;
+        let mut policy = self.resolve_program_policy(elf_name, args);
+        self.verify_and_apply_launch_attestation(elf_name, elf_bytes, tier, &mut policy);
+        let mut caps = policy.caps;
         if tier != TrustTier::System {
             caps = caps.without(crate::proc_host::ProcCaps::SYS_INSPECT);
         }
@@ -1865,7 +1879,16 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, elf_bytes, cfg, &mut self.next_ud)
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                elf_bytes,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, elf_name);
+                    Ok(())
+                },
+            )
         };
         let Ok((dom_cap, dom_id)) = spawn_res else {
             self.rollback_gui_spawn(
@@ -1896,6 +1919,8 @@ impl InitShellHost {
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
             is_core_service: false,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
         Some(GuiClientProc {
             slot,
@@ -1926,10 +1951,10 @@ impl InitShellHost {
         gui_objs.sort_by(|a, b| {
             let rank = |n: &str| match n {
                 "term" => 0u8,
-                "mixer" => 1,
+                "gmixer" => 1,
                 "tracker" => 2,
-                "clock" => 3,
-                "top" => 4,
+                "gclock" => 3,
+                "gtop" => 4,
                 _ => 5,
             };
             rank(&a.name)
@@ -2014,6 +2039,19 @@ impl InitShellHost {
     /// Cleanly tears down an exited or closed GUI client domain and frees all of its
     /// `fb-svc`, `audio-svc`, `pty-svc`, paired `sh`, and `proc` resources.
     fn teardown_gui_client(&mut self, proc: GuiClientProc) {
+        self.sak_inbox.revoke_domain(proc.dom_id);
+        if self.sak_inbox.take_badge_dirty() {
+            self.publish_sak_inbox_badge();
+        }
+        // Stop the GUI client domain FIRST before revoking/unmapping its `proc`, `pty`, `audio`,
+        // or `fb` peer rings so an active vcore cannot wake from `OP_WAIT_ANY` and page-fault on
+        // a yanked `PEER_PROD_VA` (`0x0200_0000`) or `FB_RING_VA` (`0x0C40_0000`).
+        let still_tracked = self.tracked.iter().any(|d| d.cap_id == proc.dom_cap);
+        if still_tracked {
+            self.tracked.retain(|d| d.cap_id != proc.dom_cap);
+            self.revoke_cascade(proc.dom_cap);
+            self.revoke_cascade(proc.quota_cap);
+        }
         if let Some(sh) = proc.sh_session {
             self.teardown_gui_sh_session(sh);
         }
@@ -2042,17 +2080,11 @@ impl InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = fb_svc.detach_client(sys, proc.slot);
         }
-        let still_tracked = self.tracked.iter().any(|d| d.cap_id == proc.dom_cap);
-        if still_tracked {
-            self.tracked.retain(|d| d.cap_id != proc.dom_cap);
-            self.revoke_cascade(proc.dom_cap);
-            self.revoke_cascade(proc.quota_cap);
-        }
         self.revoke_cascade(proc.fb_ep_cap);
     }
 
     /// Snapshots Ring-0 telemetry for all supervisor-tracked domains and publishes it to
-    /// `fb-svc` via [`fb_op::PUBLISH_DOMAINS`] for authorized `System`-tier monitors (`top --gui`).
+    /// `fb-svc` via [`fb_op::PUBLISH_DOMAINS`] for authorized `System`-tier monitors (`gtop`).
     fn publish_gui_domains(&mut self) {
         if self.fb_svc.is_none() {
             return;
@@ -2135,7 +2167,7 @@ impl InitShellHost {
     /// Starts `fb-svc` on VirtIO-GPU (`1af4:1050`), keeps `init` connected on the persistent
     /// supervisor control channel, and dynamically spawns/manages up to
     /// [`MAX_FB_CLIENTS`] (`8`) independent capability-isolated GUI applications (`term`,
-    /// `top --gui`) in response to `Super+Enter`, `Super+T`/`Super+M`, status-bar/drawer
+    /// `gtop`) in response to `Super+Enter`, `Super+T`/`Super+M`, status-bar/drawer
     /// launcher pills (`[+ Term]`, `[+ Monitor]`), or in-terminal launch commands.
     pub(crate) fn run_gui_mode(&mut self) -> ! {
         if !self.start_fb_svc_if_present() {
@@ -2188,7 +2220,6 @@ impl InitShellHost {
             "\x1b[1;36m[gui] Multi-app capability desktop active ([CAIRN]/Alt+Space Launcher, Super+Enter Term, Super+A Tracker, Super+C Clock, Super+M Monitor, Super+Q Close, Ctrl+] SAK Admin).\x1b[0m\r\n",
         );
 
-        // Play Cairn's boot jingle straight from `cairn-store` (`cairn-boot-jingle`) over Intel HDA!
         self.play_boot_jingle();
 
         let mut poll_ticks = 0u32;
@@ -2243,14 +2274,18 @@ impl InitShellHost {
                 if poll.app_kind == fb_spawn_app::NONE {
                     break;
                 }
+                if poll.app_kind == fb_spawn_app::SCREENSHOT {
+                    self.handle_gui_screenshot();
+                    continue;
+                }
                 if let Some(free_slot) = gui_clients.iter().position(Option::is_none) {
                     let spawned = if poll.app_kind == fb_spawn_app::BY_NAME {
                         let req_name = String::from(poll.app_name_str());
                         self.spawn_gui_client_by_name(free_slot, &req_name, &mut term_seq)
                     } else {
                         let label = match poll.app_kind {
-                            fb_spawn_app::MONITOR => "top --gui",
-                            fb_spawn_app::CLOCK => "clock --gui",
+                            fb_spawn_app::MONITOR => "gtop",
+                            fb_spawn_app::CLOCK => "gclock",
                             fb_spawn_app::TRACKER => "tracker",
                             fb_spawn_app::SAK_ADMIN => "term --sak",
                             _ => "term",
@@ -2285,6 +2320,7 @@ impl InitShellHost {
                 let mut handled = false;
                 let mut client_exited = false;
                 let mut peer_stalled = false;
+                let client_dom_id = gui_clients[slot].as_ref().map(|p| p.dom_id).unwrap_or(0);
                 let active_fs_dir_cap = self.resolve_child_fs_cap(&mut pch.fs_dir_cap, pch.caps);
                 {
                     let sys = self.sys.as_mut().expect("SystemRing missing");
@@ -2310,13 +2346,24 @@ impl InitShellHost {
                         pty_io: None,
                         prog_name: pch.name.as_str(),
                         init_dom_id,
+                        caller_dom_id: client_dom_id,
+                        caller_tier: if pch.allow_sys_ops {
+                            TrustTier::System
+                        } else {
+                            TrustTier::User
+                        },
+                        sak_inbox: &mut self.sak_inbox,
                         tracked: &mut self.tracked,
                         allow_sys_ops: pch.allow_sys_ops,
+                        nested_child_depth: 0,
                         capture_stdout: None,
                         pending_store_put: pending_put,
+                        denied_caps: ProcCaps::NONE,
+                        shutdown_requested: None,
                     };
                     pch.peer_cons.clear_notify_on_empty();
                     let mut batch = 0usize;
+                    let effective_caps = pch.caps | io.sak_inbox.extra_caps_for_domain(client_dom_id);
                     while batch < MAX_PROC_SQE_BATCH
                         && let Some(sqe) = pch.peer_cons.pop_sqe()
                     {
@@ -2329,7 +2376,7 @@ impl InitShellHost {
                             expected_slot,
                             expected_gen,
                             false,
-                            pch.caps,
+                            effective_caps,
                             sys,
                             &mut self.next_ud,
                             &mut io,
@@ -2343,7 +2390,11 @@ impl InitShellHost {
                             break;
                         }
                     }
+                    let shutdown_req = io.shutdown_requested;
                     pch.pending_store_put = io.pending_store_put.take();
+                    if let Some(code) = shutdown_req {
+                        self.shutdown(code);
+                    }
                     if handled {
                         pch.peer_cons.commit_sq();
                         let needs_notify = pch.peer_cons.flush_cq_needs_notify();
@@ -2358,6 +2409,9 @@ impl InitShellHost {
                 }
                 if handled {
                     any_proc_work = true;
+                }
+                if self.sak_inbox.take_badge_dirty() {
+                    self.publish_sak_inbox_badge();
                 }
                 if let Some(p) = gui_clients[slot].as_mut() {
                     if (client_exited || peer_stalled) && p.close_grace_ticks < 6 {
@@ -2388,8 +2442,13 @@ impl InitShellHost {
                 {
                     batch += 1;
                     handled = true;
-                    let (reply, _) =
-                        self.handle_sh_rpc_sqe_with_priv(sqe, sh.slab, sh.is_admin);
+                    let sh_caller_id = 0x8000_0000u32 | sh.pty_id;
+                    let (reply, _) = self.handle_sh_rpc_sqe_with_priv(
+                        sqe,
+                        sh.slab,
+                        sh.is_admin,
+                        sh_caller_id,
+                    );
                     let sys = self.sys.as_mut().expect("SystemRing missing");
                     if !push_proc_cqe(&mut sh.peer_cons, sys, reply) {
                         peer_stalled = true;
@@ -2469,11 +2528,25 @@ impl InitShellHost {
                                 .find(|d| d.cap_id == dead.dom_cap)
                                 .map(|d| d.alias.clone())
                                 .unwrap_or_else(|| String::from("gui-app"));
+                            if state == domain_state::FAULTED {
+                                self.record_domain_crash(
+                                    dead.dom_cap,
+                                    dead.dom_id,
+                                    &alias,
+                                    0,
+                                    cairn_svc::crash::crash_fault::PAGE_FAULT,
+                                );
+                            }
                             let msg = format!(
                                 "\x1b[1;31m[{secs:5}.{us:06}] [fault] GUI app '{alias}' (dom {}, slot {}) faulted (state={state} marker={marker:#x}) — cleaning up window & reclaiming quota\x1b[0m\r\n",
                                 dead.dom_id, dead.slot
                             );
                             self.write_str(&msg);
+                            if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+                                let sys = self.sys.as_mut().expect("SystemRing missing");
+                                let body = format!("'{alias}' (dom {}) faulted", dead.dom_id);
+                                let _ = fb_svc.post_toast(sys, "App Crashed", &body, 0x00EF_4444);
+                            }
                         }
                         self.teardown_gui_client(dead);
                         reaped_any = true;
@@ -2528,6 +2601,82 @@ impl InitShellHost {
             if let Some(sys) = self.sys.as_mut() {
                 let _ = sys.park_until_wakeup(35_000_000, wait_ud);
             }
+        }
+    }
+
+    /// Pulls a pending compositor PNG screenshot over `cairn.fb.v1`, persists it to
+    /// `cairn-store` (`kind=image, format=png, role=screenshot`) and `/ext4/screenshots/`
+    /// (when `/ext4` is mounted), and displays a desktop toast confirmation.
+    fn handle_gui_screenshot(&mut self) {
+        let png_bytes = if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            match fb_svc.read_screenshot(sys) {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                _ => return,
+            }
+        } else {
+            return;
+        };
+
+        let secs = self.monotonic_ns() / 1_000_000_000;
+        let name = format!("screenshot-{secs}.png");
+        let tags = [
+            ("kind", "image"),
+            ("format", "png"),
+            ("role", "screenshot"),
+        ];
+
+        let mut saved_store = false;
+        if let Some((store_svc, _, _)) = self.store_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            if store_svc.put_chunked(sys, &name, &tags, &png_bytes).is_ok() {
+                saved_store = true;
+            }
+        } else if let Some(store) = self.store.as_mut()
+            && store.put_named(&name, &tags, &png_bytes).is_ok()
+        {
+            saved_store = true;
+        }
+
+        let mut saved_ext4 = false;
+        if let Some((fs_svc, _, _, root_cap)) = self.fs_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fs_svc.mkdir(sys, *root_cap, "ext4/screenshots");
+            let rel_path = format!("ext4/screenshots/{name}");
+            if fs_svc.write_file(sys, *root_cap, &rel_path, &png_bytes).is_ok() {
+                saved_ext4 = true;
+            }
+        }
+
+        let kb = png_bytes.len().div_ceil(1024);
+        let (title, body, accent) = match (saved_store, saved_ext4) {
+            (true, true) => (
+                "Screenshot Saved",
+                format!("{name} ({kb}K -> store+/ext4)"),
+                0x0022_C55E,
+            ),
+            (true, false) => (
+                "Screenshot Saved",
+                format!("{name} ({kb}K -> store)"),
+                0x0022_C55E,
+            ),
+            (false, true) => (
+                "Screenshot Saved",
+                format!("/ext4/screenshots/{name} ({kb}K)"),
+                0x0022_C55E,
+            ),
+            (false, false) => (
+                "Screenshot Failed",
+                String::from("Could not write to store or /ext4"),
+                0x00EF_4444,
+            ),
+        };
+        let log_line = format!("\x1b[36m[gui]\x1b[0m {title}: {body}\r\n");
+        self.write_str(&log_line);
+
+        if let Some((fb_svc, _, _, _)) = self.fb_svc.as_mut() {
+            let sys = self.sys.as_mut().expect("SystemRing missing");
+            let _ = fb_svc.post_toast(sys, title, &body, accent);
         }
     }
 
@@ -2727,10 +2876,10 @@ impl InitShellHost {
         self.write_str(&summary);
     }
 
-    /// Gracefully stops the `fb-svc` domain before user GUI clients are revoked so `fb-svc`
-    /// unmaps all client `MemoryObject` surfaces cleanly, while deferring `CAP_FB_SVC_QUOTA`
-    /// revocation until after `stop_tracked_user_domains()` so live GUI clients never fault on
-    /// peer ring pages charged to `fb-svc`'s quota.
+    /// Quiesces `fb-svc` before user GUI clients are revoked so `fb-svc` unmaps all client
+    /// `MemoryObject` surfaces and parks without blitting, while deferring `dom_cap` and
+    /// `CAP_FB_SVC_QUOTA` revocation until after `stop_tracked_user_domains()` so live GUI
+    /// clients (e.g. `term`) never fault reading revoked peer ring pages.
     pub(crate) fn shutdown_fb_svc_first(&mut self) -> Option<(CapId, Option<(CapId, u32)>, CapId)> {
         let (mut client, dom_cap, db_cap, _) = self.fb_svc.take()?;
         let ep = self.fb_ep.take();
@@ -2745,7 +2894,6 @@ impl InitShellHost {
             let sys = self.sys.as_mut().expect("SystemRing missing");
             let _ = client.shutdown_service(sys);
         }
-        self.revoke_cascade(dom_cap);
         self.tracked.retain(|d| d.cap_id != dom_cap);
         Some((dom_cap, ep, db_cap))
     }

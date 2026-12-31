@@ -1,5 +1,5 @@
 //! Lock-free overwriting kernel log ring (`KernelLogPage` / `kmsg`) and
-//! system-wide read-only telemetry page (`SystemTelemetryPage` for `htop`-style `top`).
+//! system-wide read-only telemetry page (`SystemTelemetryPage`).
 
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -136,7 +136,7 @@ impl Default for KernelLogPage {
     }
 }
 
-/// CPU role tags displayed in Cairn's `htop`-style `top` header.
+/// CPU role tags recorded in [`CpuTelemetry`].
 pub mod cpu_role {
     pub const IDLE: u32 = 0;
     pub const SYSTEM: u32 = 1;
@@ -186,8 +186,7 @@ impl Default for CpuTelemetry {
 
 /// System-wide kernel-updated read-only telemetry page (1 page = 4096 bytes).
 ///
-/// Mapped read-only via `OP_SYS_TELEMETRY_MAP` to power Cairn's `htop`-style `top`
-/// header with zero syscalls per refresh.
+/// Mapped read-only via `OP_SYS_TELEMETRY_MAP` for zero-syscall telemetry reads.
 #[repr(C, align(4096))]
 pub struct SystemTelemetryPage {
     pub online_cpus: AtomicU32,

@@ -733,6 +733,35 @@ fn sh_rpc_client_full_user_tier_loopback() {
                         assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt));
                         Cqe::slab(sqe.user_data, txt.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
                     }
+                    sh_op::LIST_DOMAINS => {
+                        let max_resp = (sqe.len as usize).min(SLAB_SLOT_SIZE as usize);
+                        assert!(max_resp >= core::mem::size_of::<crate::proc::ProcDomainRecord>());
+                        let mut rec = crate::proc::ProcDomainRecord {
+                            cap_id: 0,
+                            domain_id: 1,
+                            trust_tier: 1,
+                            state: 0,
+                            tap_active: 0,
+                            alias_len: 4,
+                            _pad: 0,
+                            ring_enters: 7,
+                            sqes_processed: 42,
+                            faults_inline: 0,
+                            faults_pager: 0,
+                            quota_used: 4096,
+                            quota_limit: 65536,
+                            alias: [0u8; 32],
+                        };
+                        rec.alias[..4].copy_from_slice(b"init");
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                (&rec as *const crate::proc::ProcDomainRecord) as *const u8,
+                                core::mem::size_of::<crate::proc::ProcDomainRecord>(),
+                            )
+                        };
+                        assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, bytes));
+                        Cqe::slab(sqe.user_data, bytes.len() as i64, 0, SLAB_SLOT, SLAB_GEN, SH_RESP_SLOT_IDX, 0)
+                    }
                     sh_op::CRASH_SHOW => {
                         let txt = format!("crash #{} rel +0x1234", sqe.args[0]);
                         assert!(srv_slab.write_from(SH_RESP_SLOT_IDX, 0, txt.as_bytes()));
@@ -983,6 +1012,14 @@ fn sh_rpc_client_full_user_tier_loopback() {
 
     let n = client.crash_show(&mut sys, 1, &mut scratch).unwrap();
     assert!(core::str::from_utf8(&scratch[..n]).unwrap().contains("rel +0x1234"));
+
+    let n = client.list_domains_raw(&mut sys, &mut scratch).unwrap();
+    assert_eq!(n, core::mem::size_of::<crate::proc::ProcDomainRecord>());
+    let rec: crate::proc::ProcDomainRecord = unsafe {
+        core::ptr::read_unaligned(scratch.as_ptr() as *const crate::proc::ProcDomainRecord)
+    };
+    assert_eq!(rec.alias_str(), "init");
+    assert_eq!(rec.domain_id, 1);
 
     stop_flag.store(true, Ordering::Release);
     server.join().expect("mock sh_rpc server panicked");

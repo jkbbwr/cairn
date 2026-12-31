@@ -1,4 +1,4 @@
-//! Hierarchical attenuated `MemoryQuota` accounting and revocation (§6).
+//! Hierarchical attenuated `MemoryQuota` accounting and revocation.
 //!
 //! Every kernel object allocation (L2 CSpace slabs, CDT nodes, ring metadata,
 //! IOMMU contexts, fault-ring state, escrow grants) is billed to a `MemoryQuota`.
@@ -524,7 +524,7 @@ mod tests {
         assert_eq!(table.get(sup).unwrap().child_reserved_bytes(), 30_000);
         assert_eq!(table.get(root).unwrap().child_reserved_bytes(), 60_000);
 
-        // Refunding worker_a drains worker_a -> cascades to drain `sup` -> returns 60_000 to root!
+        // Refunding worker_a drains worker_a -> cascades to drain `sup` -> returns 60_000 to root.
         table.refund(worker_a, 8_192);
         assert!(table.get(worker_a).unwrap().is_drained());
         assert!(table.get(sup).unwrap().is_drained());

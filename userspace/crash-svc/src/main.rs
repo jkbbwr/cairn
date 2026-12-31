@@ -4,10 +4,11 @@
 //! Cairn OS Post-Mortem Crash Capture Service daemon (`crash-svc`,
 //! protocol `cairn.crash.v1`).
 //!
-//! Runs as an isolated PIE domain ingesting structured fault reports from the supervisor,
-//! retaining a bounded 32-entry ring with backtraces and `FlightRecorder` tails,
-//! formatting normalized PIE-relative PCs (`pc - load_bias`) for `just sym`, and serving
-//! `SVC_OP_DESCRIBE` with Dekker `OP_WAIT_ANY` idle parking.
+//! Runs as an isolated PIE domain ingesting structured fault reports (including optional
+//! resolved ELF `.symtab` symbol annotations) from the supervisor, retaining a bounded
+//! 32-entry ring with backtraces and `FlightRecorder` tails, formatting normalized
+//! PIE-relative PCs (`pc - load_bias`) + symbols for `crash show` and `just sym`, and
+//! serving `SVC_OP_DESCRIBE` with Dekker `OP_WAIT_ANY` idle parking.
 
 extern crate alloc;
 
@@ -49,12 +50,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap before allocating the crash ring.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Map read-only ClockVdsoPage for zero-syscall monotonic crash timestamps.
     let clock = ClockVdso::map(&mut sys, &mut next_ud);
 
     let mut state = CrashState {
@@ -67,7 +66,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let is_system = true;
     let is_admin = true;
 
-    // 3. Serve `cairn.crash.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
 

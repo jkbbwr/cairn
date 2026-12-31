@@ -217,6 +217,18 @@ static int64_t backend_write_whole(const char *path, uint8_t is_fs, const uint8_
     return cairn_store_put(path, data, len);
 }
 
+int __cairn_libc_same_path(const char *a, const char *b) {
+    char ra[PATH_MAX];
+    char rb[PATH_MAX];
+    uint8_t fs_a = 0U;
+    uint8_t fs_b = 0U;
+    if (resolve_path_or_store(a, ra, sizeof(ra), &fs_a) < 0 ||
+        resolve_path_or_store(b, rb, sizeof(rb), &fs_b) < 0) {
+        return 0;
+    }
+    return (fs_a == fs_b) && (strcmp(ra, rb) == 0);
+}
+
 static int64_t load_backing_file(const char *path, uint8_t is_fs, uint8_t **out_buf, size_t *out_cap) {
     size_t cap = CAIRN_FD_INIT_READ_CAP;
     for (;;) {
@@ -226,6 +238,25 @@ static int64_t load_backing_file(const char *path, uint8_t is_fs, uint8_t **out_
         }
         int64_t n = backend_read_whole(path, is_fs, buf, cap);
         if (n >= 0) {
+            if ((size_t)n == cap) {
+                /* Probe one byte past `cap` because `cairn_fs_read`/`cairn_store_get`
+                 * cap reads at `cap` instead of returning `CAIRN_ERR_OVERFLOW`. */
+                uint8_t probe = 0U;
+                int64_t more = is_fs
+                    ? cairn_fs_read_at(path, (uint64_t)cap, &probe, 1U)
+                    : cairn_store_get_at(path, (uint64_t)cap, &probe, 1U);
+                if (more > 0) {
+                    free(buf);
+                    if (cap < CAIRN_FD_MAX_FILE_CAP) {
+                        cap *= 2U;
+                        if (cap > CAIRN_FD_MAX_FILE_CAP) {
+                            cap = CAIRN_FD_MAX_FILE_CAP;
+                        }
+                        continue;
+                    }
+                    return CAIRN_ERR_OVERFLOW;
+                }
+            }
             *out_buf = buf;
             *out_cap = cap;
             return n;
@@ -298,7 +329,10 @@ int open(const char *path, int flags, ...) {
     size_t cap = 0U;
     uint8_t dirty = 0U;
 
-    int skip_load = ((flags & O_TRUNC) != 0) && (acc == O_WRONLY) && ((flags & O_EXCL) == 0);
+    int skip_load = ((flags & O_TRUNC) != 0) &&
+                    (acc == O_WRONLY) &&
+                    ((flags & O_CREAT) != 0) &&
+                    ((flags & O_EXCL) == 0);
     if (skip_load) {
         dirty = 1U;
     } else {
@@ -315,11 +349,21 @@ int open(const char *path, int flags, ...) {
                 dirty = 1U;
             }
         } else {
-            if ((flags & O_CREAT) != 0 && acc != O_RDONLY) {
+            if ((flags & O_CREAT) != 0) {
                 len = 0U;
                 cap = 0U;
                 buf = NULL;
-                dirty = 1U;
+                if (acc == O_RDONLY) {
+                    /* Create the empty backing file immediately so O_RDONLY|O_CREAT persists. */
+                    int64_t wrc = backend_write_whole(resolved, is_fs, (const uint8_t *)"", 0U);
+                    if (wrc < 0) {
+                        errno = __cairn_errno_from_cairn(wrc);
+                        return -1;
+                    }
+                    dirty = 0U;
+                } else {
+                    dirty = 1U;
+                }
             } else {
                 errno = (rc == CAIRN_ERR_INVAL || rc == CAIRN_ERR_BADCAP)
                     ? ENOENT

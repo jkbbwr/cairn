@@ -289,3 +289,68 @@ fn btop_state_handles_sorting_filtering_tree_inspector_pause_and_revoke() {
     // `q` exits cleanly.
     assert_eq!(st.handle_byte(b'q', &domains), TopAction::Exit);
 }
+
+fn strip_ansi_vis_len(s: &str) -> usize {
+    let mut len = 0usize;
+    let mut in_esc = false;
+    for ch in s.chars() {
+        if in_esc {
+            if ch.is_ascii_alphabetic() {
+                in_esc = false;
+            }
+        } else if ch == '\x1b' {
+            in_esc = true;
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
+#[test]
+fn btop_fits_compact_sak_dimensions_without_wrapping_or_overflow() {
+    let domains: Vec<ShellDomainEntry> = (0..18)
+        .map(|i| ShellDomainEntry {
+            alias: alloc::format!("svc-{i}"),
+            cap_id: i as u32,
+            domain_id: (i + 1) as u32,
+            trust_tier: TrustTier::System,
+            state: 2,
+            ring_enters: 100 * i as u64,
+            sqes_processed: 500 * i as u64,
+            faults_inline: 1,
+            faults_pager: 0,
+            quota_used: 512 * 1024,
+            quota_limit: 16 * 1024 * 1024,
+            tap_active: false,
+        })
+        .collect();
+
+    for &(cols, rows) in &[(74usize, 22usize), (80, 24), (94, 28)] {
+        let mut st = TopState::new(cols, rows);
+        st.push_telemetry(Some(sample_telemetry()));
+        let mut frame = String::new();
+        st.render(None, 0, &domains, &mut frame);
+
+        let lines: Vec<&str> = frame.split('\n').collect();
+        assert!(
+            lines.len() <= rows,
+            "{cols}x{rows}: emitted {} lines (> {rows})",
+            lines.len()
+        );
+        for (idx, line) in lines.iter().enumerate() {
+            let vis = strip_ansi_vis_len(line);
+            assert!(
+                vis <= cols,
+                "{cols}x{rows} line {idx} overflowed: vis={vis} > {cols} ({line:?})"
+            );
+        }
+        assert!(frame.contains("QUOTA"), "{cols}x{rows}: missing QUOTA column");
+    }
+
+    // Dynamic resize updates dimensions and marks first_frame for clean repaint.
+    let mut st = TopState::new(74, 22);
+    assert!(st.resize(120, 36));
+    assert_eq!((st.term_cols, st.term_rows), (120, 36));
+    assert!(!st.resize(120, 36));
+}

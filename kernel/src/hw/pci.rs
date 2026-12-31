@@ -467,7 +467,11 @@ fn probe_function(
 
         const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
         let final_cmd = if is_virtio || is_riscv_iommu || is_xhci || is_hda || is_nvme {
-            (orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER) & !PCI_CMD_INTX_DISABLE
+            // Keep legacy level-triggered INTx masked by default so polling-mode devices
+            // sharing a PCI INTx wire cannot assert and hold an uncleared interrupt line.
+            // `OP_WATCH_ADD` clears `PCI_CMD_INTX_DISABLE` only for devices with an active
+            // IRQ watcher.
+            orig_cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER | PCI_CMD_INTX_DISABLE
         } else {
             orig_cmd
         };
@@ -650,7 +654,7 @@ pub fn trigger_flr(ecam_virt: *mut u8, dev: &PciDeviceInfo) -> bool {
         return false;
     };
 
-    // 1. Save non-sticky PCI configuration registers cleared by FLR.
+    // Save non-sticky PCI configuration registers cleared by FLR.
     let saved_cmd = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, 0x04) };
     let mut saved_bars = [0u32; 6];
     for (i, slot) in saved_bars.iter_mut().enumerate() {
@@ -659,7 +663,7 @@ pub fn trigger_flr(ecam_virt: *mut u8, dev: &PciDeviceInfo) -> bool {
     }
     let saved_int_reg = unsafe { ecam_read32(ecam_virt, rel_bus, dev.dev, dev.func, 0x3C) };
 
-    // 2. Unconditionally clear Bus Master Enable to halt new DMA even when FLR is unsupported.
+    // Unconditionally clear Bus Master Enable to halt new DMA even when FLR is unsupported.
     let bme_off_cmd = saved_cmd & !PCI_CMD_BUS_MASTER;
     unsafe { write_command_reg(ecam_virt, rel_bus, dev.dev, dev.func, bme_off_cmd) };
     let _ = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, 0x04) };
@@ -675,14 +679,14 @@ pub fn trigger_flr(ecam_virt: *mut u8, dev: &PciDeviceInfo) -> bool {
     let ctl_off = (dev.flr_cap_offset as u16) + 8;
     let sts_off = (dev.flr_cap_offset as u16) + 10;
 
-    // 3. Wait for in-flight transactions to drain (Device Status.Transactions Pending == 0).
+    // Wait for in-flight transactions to drain (Device Status.Transactions Pending == 0).
     let _ = busy_wait_until(FLR_WAIT_NS, FLR_FALLBACK_SPINS, || {
         let sts = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, sts_off) };
         sts == 0xFFFF || (sts & PCIE_DEV_STS_TRANS_PENDING) == 0
     });
 
-    // 4. Initiate FLR (preserving lower 16-bit Device Control and zeroing RW1C Device Status)
-    //    and wait >= 100 ms plus config-space CRS recovery per PCIe Base Spec §6.6.2.
+    // Initiate FLR (preserving lower 16-bit Device Control and zeroing RW1C Device Status)
+    // and wait >= 100 ms plus config-space CRS recovery per PCIe Base Spec §6.6.2.
     let dev_ctl = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, ctl_off) };
     let new_ctl = dev_ctl | PCIE_DEV_CTL_INITIATE_FLR;
     unsafe { ecam_write32(ecam_virt, rel_bus, dev.dev, dev.func, ctl_off, new_ctl as u32) };
@@ -697,7 +701,7 @@ pub fn trigger_flr(ecam_virt: *mut u8, dev: &PciDeviceInfo) -> bool {
         (sts & PCIE_DEV_STS_TRANS_PENDING) == 0
     });
 
-    // 5. Restore BARs while Memory/IO decode is still disabled, then Interrupt Line and Command.
+    // Restore BARs while Memory/IO decode is still disabled, then Interrupt Line and Command.
     for (i, &val) in saved_bars.iter().enumerate() {
         let bar_off = 0x10u16 + (i as u16) * 4;
         unsafe { ecam_write32(ecam_virt, rel_bus, dev.dev, dev.func, bar_off, val) };
@@ -705,8 +709,48 @@ pub fn trigger_flr(ecam_virt: *mut u8, dev: &PciDeviceInfo) -> bool {
     let cur_int_reg = unsafe { ecam_read32(ecam_virt, rel_bus, dev.dev, dev.func, 0x3C) };
     let restored_int_reg = (cur_int_reg & !0xFF) | (saved_int_reg & 0xFF);
     unsafe { ecam_write32(ecam_virt, rel_bus, dev.dev, dev.func, 0x3C, restored_int_reg) };
-    unsafe { write_command_reg(ecam_virt, rel_bus, dev.dev, dev.func, saved_cmd) };
+    const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+    unsafe {
+        write_command_reg(
+            ecam_virt,
+            rel_bus,
+            dev.dev,
+            dev.func,
+            saved_cmd | PCI_CMD_INTX_DISABLE,
+        )
+    };
     let _ = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, 0x04) };
 
     recovered
+}
+
+/// Enables (`enabled = true`) or masks (`enabled = false`) legacy PCI INTx delivery for
+/// `dev` by clearing or setting `PCI_COMMAND.INTX_DISABLE` (bit 10).
+///
+/// # Safety
+/// `ecam_virt` must point to a valid Device-nGnRnE / UC mapped ECAM window covering `dev.bus`.
+pub unsafe fn set_device_intx(
+    ecam_virt: *mut u8,
+    start_bus: u8,
+    dev: &PciDeviceInfo,
+    enabled: bool,
+) {
+    if ecam_virt.is_null() || dev.bus < start_bus {
+        return;
+    }
+    const PCI_CMD_INTX_DISABLE: u16 = 1 << 10;
+    let rel_bus = dev.bus - start_bus;
+    let cur = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, 0x04) };
+    if cur == 0xFFFF {
+        return;
+    }
+    let next = if enabled {
+        cur & !PCI_CMD_INTX_DISABLE
+    } else {
+        cur | PCI_CMD_INTX_DISABLE
+    };
+    if next != cur {
+        unsafe { write_command_reg(ecam_virt, rel_bus, dev.dev, dev.func, next) };
+        let _ = unsafe { ecam_read16(ecam_virt, rel_bus, dev.dev, dev.func, 0x04) };
+    }
 }

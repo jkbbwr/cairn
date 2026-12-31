@@ -1,4 +1,4 @@
-//! Asymmetric SPSC Ring Pair wire ABI and lock-free Dekker-ordered ring handles (§3).
+//! Asymmetric SPSC Ring Pair wire ABI and lock-free Dekker-ordered ring handles.
 
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::NonNull;
@@ -326,7 +326,7 @@ impl RingProducer {
         Ok(())
     }
 
-    /// Publishes staged SQEs and executes the Dekker StoreLoad barrier (§3.3).
+    /// Publishes staged SQEs and executes the Dekker StoreLoad barrier.
     ///
     /// Returns `true` if `SQ_NOTIFY_ON_EMPTY` is observed set and the producer
     /// must issue a doorbell / `ring_enter` wakeup.
@@ -367,8 +367,10 @@ impl RingProducer {
     #[inline]
     pub fn clear_cq_notify_on_empty(&mut self) {
         let p = unsafe { self.prod.as_ref() };
-        p.flags
-            .fetch_and(!PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY, Ordering::Release);
+        if (p.flags.load(Ordering::Relaxed) & PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY) != 0 {
+            p.flags
+                .fetch_and(!PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY, Ordering::Release);
+        }
     }
 
     /// Arms `PRODUCER_FLAG_CQ_NOTIFY_ON_EMPTY` with the Dekker StoreLoad fence and
@@ -469,8 +471,10 @@ impl RingConsumer {
     #[inline]
     pub fn clear_notify_on_empty(&mut self) {
         let c = unsafe { self.cons.as_ref() };
-        c.flags
-            .fetch_and(!CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY, Ordering::Release);
+        if (c.flags.load(Ordering::Relaxed) & CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY) != 0 {
+            c.flags
+                .fetch_and(!CONSUMER_FLAG_SQ_NOTIFY_ON_EMPTY, Ordering::Release);
+        }
     }
 
     /// Non-destructively peeks the next unconsumed `Sqe` by value (anti-TOCTOU single-fetch)
@@ -604,7 +608,7 @@ impl RingConsumer {
     }
 }
 
-// Compile-time ABI layout invariants (§3.2).
+// Compile-time ABI layout invariants.
 const _: () = {
     assert!(size_of::<ProducerControl>() == 64);
     assert!(align_of::<ProducerControl>() == 64);

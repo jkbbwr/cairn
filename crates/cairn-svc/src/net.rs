@@ -70,8 +70,8 @@ pub const NET_READINESS_WORDS: usize = 16;
 /// Shared lock-free socket readiness bitmap placed in the last `BufferSlab` slot
 /// (`slot_count - 1`) of every direct `net-svc` client ring.
 ///
-/// Allows clients (`cairn::task::io`) to test readiness of up to 1,024 sockets in L1 cache
-/// (~2 ns, zero IPCs) and park at 0% CPU via Dekker `client_waiting` + `OP_WAIT_ANY`.
+/// Allows clients (`cairn::task::io`) to test readiness of up to 1,024 sockets without IPC
+/// and park at 0% CPU via Dekker `client_waiting` + `OP_WAIT_ANY`.
 #[repr(C, align(64))]
 pub struct NetReadinessPage {
     pub magic: AtomicU32,
@@ -162,7 +162,7 @@ impl NetReadinessPage {
         self.magic.load(Ordering::Acquire) == NET_READINESS_MAGIC
     }
 
-    /// Lock-free L1-cache check (~2 ns, zero IPCs) whether `conn_id` has RX data or EOF ready.
+    /// Lock-free check whether `conn_id` has RX data or EOF ready.
     /// Conservatively returns `true` for `conn_id >= 1024`.
     #[inline]
     pub fn is_rx_ready(&self, conn_id: u32) -> bool {
@@ -174,7 +174,7 @@ impl NetReadinessPage {
         (self.rx_ready[word].load(Ordering::Acquire) & mask) != 0
     }
 
-    /// Lock-free L1-cache check (~2 ns, zero IPCs) whether any listener has a pending accept.
+    /// Lock-free check whether any listener has a pending accept.
     #[inline]
     pub fn is_accept_ready(&self) -> bool {
         self.accept_pending.load(Ordering::Acquire) > 0
@@ -2483,6 +2483,66 @@ impl NetServiceClient {
         Ok(total)
     }
 
+    /// Vectored 2-slice TCP send: packs `head` + `tail` directly into `BufferSlab` slot 0
+    /// when `head.len() + tail.len() <= slab.slot_size()` (avoiding intermediate HTTP
+    /// header+body concatenation copies), falling back to sequential `tcp_send` if larger.
+    pub fn tcp_send_pair<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        conn_id: u32,
+        head: &[u8],
+        tail: &[u8],
+    ) -> Result<usize, i64> {
+        let total_len = head.len().saturating_add(tail.len());
+        if total_len == 0 {
+            return Ok(0);
+        }
+        let max_chunk = self.rpc.slab().slot_size() as usize;
+        if max_chunk == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        if total_len <= max_chunk {
+            {
+                let slab = self.rpc.slab_mut();
+                if !head.is_empty()
+                    && !slab.write_from(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, head)
+                {
+                    return Err(errno::ERR_INVAL);
+                }
+                if !tail.is_empty()
+                    && !slab.write_from(
+                        DEFAULT_IO_SLOT_IDX,
+                        DEFAULT_IO_SLAB_OFFSET + head.len() as u32,
+                        tail,
+                    )
+                {
+                    return Err(errno::ERR_INVAL);
+                }
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                net_op::TCP_SEND,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                total_len as u32,
+                [conn_id as u64, 0, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            return Ok((cqe.result as usize).min(total_len));
+        }
+        let sent_head = self.tcp_send(sys, conn_id, head)?;
+        if sent_head < head.len() {
+            return Ok(sent_head);
+        }
+        let sent_tail = self.tcp_send(sys, conn_id, tail)?;
+        Ok(sent_head + sent_tail)
+    }
+
     /// Receives up to `out.len()` bytes from TCP connection `conn_id`.
     ///
     /// Returns `Ok(0)` on clean peer EOF, or `Err(ERR_AGAIN)` / `Err(ERR_TIMEOUT)` when no
@@ -4041,7 +4101,7 @@ mod tests {
         router.subscribe(8080, ClientKey::Supervisor);
         router.subscribe(80, ClientKey::Direct(0));
 
-        // 100% of port 8080 connections go to Supervisor, with zero wakeups on Direct(0).
+        // All port 8080 connections go to Supervisor, with zero wakeups on Direct(0).
         for cid in 0..3usize {
             assert_eq!(
                 router.distribute_accept(PendingAccept {
@@ -4066,7 +4126,7 @@ mod tests {
         }
         assert_eq!(router.pending_accept_count(ClientKey::Supervisor), 0);
 
-        // 100% of port 80 connections go to single subscriber Direct(0) and wake it.
+        // All port 80 connections go to single subscriber Direct(0) and wake it.
         assert_eq!(
             router.distribute_accept(PendingAccept {
                 port: 80,
@@ -4177,7 +4237,7 @@ mod tests {
         raise_quota.max_sockets = 10;
         assert_eq!(narrowed.attenuate(&raise_quota).max_sockets, 2);
 
-        // 3. Disjoint port intersection MUST fail closed (never widen to all-zero "any port"!).
+        // 3. Disjoint port intersection must fail closed (never widen to all-zero "any port").
         let mut port80_mask = NetPolicy::full();
         port80_mask.allow_connect_ports = [80, 0, 0, 0, 0, 0, 0, 0];
         let disjoint_ports = parent.attenuate(&port80_mask);

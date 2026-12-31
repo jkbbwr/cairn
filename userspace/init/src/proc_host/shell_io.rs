@@ -11,7 +11,7 @@ use cairn_ext4::Ext4Volume;
 use cairn_fs::{FatVolume, VirtioBlkDriver};
 use cairn_net::{Ipv4Addr, NetStack, VirtioNetDriver};
 use cairn_store::CairnStore;
-use cairn_svc::crash::{CrashReport, CrashServiceClient, crash_fault};
+use cairn_svc::crash::{CrashReport, CrashServiceClient, CrashSymbols, crash_fault};
 use cairn_svc::fs::FsServiceClient;
 use cairn_svc::log_svc::{AuditKind, LogServiceClient};
 use cairn_svc::pty::PtyClient;
@@ -28,14 +28,17 @@ use cairn_test::{
 };
 
 use super::io_trait::{
-    ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcStoreObj, ProcStoreSnap, fs_list_dir_ext4,
-    fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects, store_tag_object,
+    ProcCaps, ProcFsEntry, ProcFsStat, ProcIo, ProcSakInboxEntry, ProcStoreObj, ProcStoreSnap,
+    fs_list_dir_ext4, fs_list_dir_fat, fs_stat_ext4, fs_stat_fat, store_query_objects,
+    store_tag_object,
 };
 use super::sub_io::spawn_nested_child;
 use crate::sh_host::current_crash_arch;
+use crate::sh_host::sak_inbox::SakInbox;
 use crate::sh_host::storage_ops::{
-    is_forbidden_user_store_tag, is_fs_svc_mount_path, is_protected_system_store_object,
-    is_system_owned_in_embedded_store, is_system_owned_in_store_svc,
+    is_forbidden_user_store_tag, is_fs_svc_mount_path, is_protected_caps_path,
+    is_protected_system_store_object, is_system_owned_in_embedded_store,
+    is_system_owned_in_store_svc,
 };
 use crate::supervisor::{
     TrackedDomain, ensure_blk_opt, ensure_ext4_opt, ensure_net_opt, ensure_store_opt,
@@ -211,18 +214,36 @@ pub(crate) struct ShellProcIo<'a> {
     pub(crate) pty_io: Option<(u32, u64)>,
     pub(crate) prog_name: &'a str,
     pub(crate) init_dom_id: u32,
+    pub(crate) caller_dom_id: u32,
+    pub(crate) caller_tier: cairn_test::TrustTier,
+    pub(crate) sak_inbox: &'a mut SakInbox,
     pub(crate) tracked: &'a mut Vec<TrackedDomain>,
     pub(crate) allow_sys_ops: bool,
+    pub(crate) nested_child_depth: u32,
     pub(crate) capture_stdout: Option<&'a mut String>,
     pub(crate) pending_store_put: Option<PendingStorePut>,
+    /// Cumulative bitmask of capabilities denied to this program at runtime (`ERR_PERM`).
+    pub(crate) denied_caps: ProcCaps,
+    /// Set by an authorized `proc_op::SHUTDOWN` (`sys` cap) to trigger clean OS power-off.
+    pub(crate) shutdown_requested: Option<u32>,
 }
 
 impl ShellProcIo<'_> {
     #[inline]
+    fn allow_sys_ops_effective(&self) -> bool {
+        self.allow_sys_ops && self.nested_child_depth == 0
+    }
+
+    #[inline]
+    fn is_stone_privileged(&self) -> bool {
+        self.prog_name == "stone" && self.nested_child_depth == 0
+    }
+
+    #[inline]
     fn default_put_tags(&self) -> &'static [(&'static str, &'static str)] {
-        if self.allow_sys_ops {
+        if self.allow_sys_ops_effective() {
             &[]
-        } else if self.prog_name == "stone" {
+        } else if self.is_stone_privileged() {
             &[("owner", "stone")]
         } else {
             &[("owner", "user")]
@@ -231,7 +252,7 @@ impl ShellProcIo<'_> {
 
     #[inline]
     fn max_store_put_bytes(&self) -> usize {
-        if self.allow_sys_ops {
+        if self.allow_sys_ops_effective() {
             STORE_MAX_STAGED_PUT_BYTES
         } else {
             MAX_USER_STORE_PUT_BYTES
@@ -243,20 +264,21 @@ impl ShellProcIo<'_> {
         sys: &mut SystemRing,
         name: &str,
     ) -> Result<(), i64> {
-        if self.allow_sys_ops {
+        if self.allow_sys_ops_effective() {
             return Ok(());
         }
         if is_protected_system_store_object(name) {
             return Err(errno::ERR_PERM);
         }
+        let allow_stone = self.is_stone_privileged();
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
-            if is_system_owned_in_store_svc(svc, sys, name) {
+            if is_system_owned_in_store_svc(svc, sys, name, allow_stone) {
                 return Err(errno::ERR_PERM);
             }
             return Ok(());
         }
         if let Some(store) = self.store.as_ref()
-            && is_system_owned_in_embedded_store(store, name)
+            && is_system_owned_in_embedded_store(store, name, allow_stone)
         {
             return Err(errno::ERR_PERM);
         }
@@ -702,6 +724,14 @@ impl ProcIo for ShellProcIo<'_> {
         Ok(store_query_objects(store, filter))
     }
 
+    fn push_nested_child_scope(&mut self) {
+        self.nested_child_depth = self.nested_child_depth.saturating_add(1);
+    }
+
+    fn pop_nested_child_scope(&mut self) {
+        self.nested_child_depth = self.nested_child_depth.saturating_sub(1);
+    }
+
     fn store_tag(
         &mut self,
         sys: &mut SystemRing,
@@ -712,8 +742,8 @@ impl ProcIo for ShellProcIo<'_> {
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
         self.check_user_store_write_target(sys, name)?;
-        if !self.allow_sys_ops
-            && is_forbidden_user_store_tag(key, value, self.prog_name == "stone")
+        if !self.allow_sys_ops_effective()
+            && is_forbidden_user_store_tag(key, value, self.is_stone_privileged())
         {
             return Err(errno::ERR_PERM);
         }
@@ -852,7 +882,7 @@ impl ProcIo for ShellProcIo<'_> {
         label: &str,
     ) -> Result<(), i64> {
         self.flush_pending_store_put(sys, next_ud)?;
-        if !self.allow_sys_ops && self.prog_name != "stone" {
+        if !self.allow_sys_ops_effective() && !self.is_stone_privileged() {
             return Err(errno::ERR_PERM);
         }
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
@@ -936,6 +966,9 @@ impl ProcIo for ShellProcIo<'_> {
         path: &str,
         data: &[u8],
     ) -> Result<(), i64> {
+        if !self.allow_sys_ops_effective() && is_protected_caps_path(path) {
+            return Err(errno::ERR_PERM);
+        }
         if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
             && is_fs_svc_mount_path(path)
         {
@@ -1011,6 +1044,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if !self.allow_sys_ops_effective() && is_protected_caps_path(path) {
+            return Err(errno::ERR_PERM);
+        }
         if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
             && is_fs_svc_mount_path(path)
         {
@@ -1030,6 +1066,9 @@ impl ProcIo for ShellProcIo<'_> {
         next_ud: &mut u64,
         path: &str,
     ) -> Result<(), i64> {
+        if !self.allow_sys_ops_effective() && is_protected_caps_path(path) {
+            return Err(errno::ERR_PERM);
+        }
         if let Some((fs, _, _, _)) = self.fs_svc.as_mut()
             && is_fs_svc_mount_path(path)
         {
@@ -1459,6 +1498,7 @@ impl ProcIo for ShellProcIo<'_> {
         opcode: u16,
         required: ProcCaps,
     ) {
+        self.denied_caps = self.denied_caps | required;
         if let Some((log_svc, _, _)) = self.log_svc.as_mut() {
             let msg = format!(
                 "denied proc_op={} (missing {})",
@@ -1476,15 +1516,158 @@ impl ProcIo for ShellProcIo<'_> {
         }
     }
 
+    fn perm_request(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        cap_kind: u16,
+        scope: u8,
+        target: &str,
+        reason: &str,
+        binary_sha256: &[u8; 32],
+    ) -> Result<(u64, u8), i64> {
+        let now_ns = match submit_checked(
+            sys,
+            sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(next_ud)),
+        ) {
+            Ok(cqe) => cqe.aux64,
+            Err(_) => 0,
+        };
+        let res = self.sak_inbox.submit(
+            self.caller_dom_id,
+            self.prog_name,
+            self.caller_tier,
+            cap_kind,
+            scope,
+            target,
+            reason,
+            *binary_sha256,
+            now_ns,
+        );
+        if let Ok((req_id, _)) = res
+            && let Some((log_svc, _, _)) = self.log_svc.as_mut()
+        {
+            let msg = format!(
+                "SAK inbox #{} from {} (dom {}): {} '{}'",
+                req_id,
+                self.prog_name,
+                self.caller_dom_id,
+                cairn_svc::perm::perm_cap_name(cap_kind),
+                target
+            );
+            let _ = log_svc.append_audit(
+                sys,
+                self.caller_dom_id,
+                0,
+                AuditKind::SakEscalation,
+                "sak-inbox",
+                &msg,
+            );
+        }
+        res
+    }
+
+    fn perm_poll(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        req_id: u64,
+    ) -> Result<(u8, u8), i64> {
+        self.sak_inbox.poll(self.caller_dom_id, req_id)
+    }
+
+    fn sak_inbox_list(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+    ) -> Result<Vec<ProcSakInboxEntry>, i64> {
+        if !self.allow_sys_ops_effective() {
+            return Err(errno::ERR_PERM);
+        }
+        Ok(self
+            .sak_inbox
+            .pending_requests()
+            .into_iter()
+            .map(|r| ProcSakInboxEntry {
+                req_id: r.req_id,
+                dom_id: r.dom_id,
+                prog_name: r.alias.clone(),
+                cap_kind: r.cap_kind,
+                scope: r.requested_scope,
+                target: r.target.clone(),
+                reason: r.reason.clone(),
+            })
+            .collect())
+    }
+
+    fn sak_inbox_decide(
+        &mut self,
+        sys: &mut SystemRing,
+        next_ud: &mut u64,
+        req_id: u64,
+        approve: bool,
+        scope: u8,
+    ) -> Result<(), i64> {
+        if !self.allow_sys_ops_effective() {
+            return Err(errno::ERR_PERM);
+        }
+        let now_ns = match submit_checked(
+            sys,
+            sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(next_ud)),
+        ) {
+            Ok(cqe) => cqe.aux64,
+            Err(_) => 0,
+        };
+        let (req, granted_scope) = self
+            .sak_inbox
+            .decide_runtime(req_id, approve, scope, now_ns)?;
+        if let Some((log_svc, _, _)) = self.log_svc.as_mut() {
+            let (kind, verb) = if approve {
+                (AuditKind::SakEscalation, "approved")
+            } else {
+                (AuditKind::CapDenied, "denied")
+            };
+            let msg = format!(
+                "sak-ui {verb} #{} for {} (dom {}): {} '{}' [scope={}]",
+                req.req_id,
+                req.alias,
+                req.dom_id,
+                cairn_svc::perm::perm_cap_name(req.cap_kind),
+                req.target,
+                cairn_svc::perm::perm_scope_name(granted_scope),
+            );
+            let _ = log_svc.append_audit(sys, self.init_dom_id, 0, kind, "sak-inbox", &msg);
+        }
+        Ok(())
+    }
+
+    fn system_shutdown(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        exit_code: u32,
+    ) -> Result<(), i64> {
+        if !self.allow_sys_ops_effective() {
+            self.denied_caps = self.denied_caps | ProcCaps::SYS_INSPECT;
+            return Err(errno::ERR_PERM);
+        }
+        self.shutdown_requested = Some(exit_code);
+        Ok(())
+    }
+
+    fn prog_name(&self) -> Option<&str> {
+        Some(self.prog_name)
+    }
+
     fn on_domain_fault(
         &mut self,
         sys: &mut SystemRing,
         next_ud: &mut u64,
         _dom_cap: CapId,
         dom_id: u32,
-        fault_pc: u64,
-        fault_far: u64,
+        fault: &super::io_trait::DomainFaultSnapshot,
         load_bias: u64,
+        symbols: &CrashSymbols,
         flight_tail: &[u8],
     ) {
         if let Some((crash_svc, _, _)) = self.crash_svc.as_mut() {
@@ -1495,10 +1678,6 @@ impl ProcIo for ShellProcIo<'_> {
                 Ok(cqe) => cqe.aux64,
                 Err(_) => 0,
             };
-            let mut backtrace = Vec::new();
-            if fault_pc != 0 {
-                backtrace.push(fault_pc);
-            }
             let report = CrashReport {
                 crash_id: 0,
                 domain_id: dom_id,
@@ -1508,16 +1687,16 @@ impl ProcIo for ShellProcIo<'_> {
                 service_name: String::from(self.prog_name),
                 mono_ns,
                 load_bias,
-                pc: fault_pc,
-                sp: 0,
-                fp: 0,
-                lr: 0,
-                far: fault_far,
-                esr: 0,
-                backtrace,
+                pc: fault.pc,
+                sp: fault.sp,
+                fp: fault.fp,
+                lr: fault.lr,
+                far: fault.far,
+                esr: fault.esr,
+                backtrace: fault.backtrace.clone(),
                 flight_tail: flight_tail.to_vec(),
             };
-            let _ = crash_svc.record_crash(sys, &report);
+            let _ = crash_svc.record_crash_with_symbols(sys, &report, symbols);
         }
     }
 }

@@ -26,7 +26,7 @@ use crate::sqpoll;
 use super::scheduler::wake_sqpoll_core;
 use super::state::{
     GLOBAL_DOORBELL_WAIT_ANY_COUNT, IPC_STATE, NEXT_ENDPOINT_ID, NEXT_SLAB_ID, NEXT_SLAB_SLOT,
-    NEXT_WATCH_GEN, PENDING_WAIT_DEADLINES, QUOTAS, domain_meta,
+    NEXT_WATCH_GEN, QUOTAS, domain_meta, sync_escrow_expiry_deadline,
 };
 use super::{
     DEFAULT_ESCROW_TTL_NS, DoorbellTarget, KernelRuntime, PEER_RING_LEN, PeerRingMapping,
@@ -179,6 +179,10 @@ impl KernelRuntime {
                     self.domains[domain_idx]
                         .mem
                         .register_doorbell_cap(slot.raw(), object_id as usize);
+                } else if kind == CapKind::Irq && (rights & cap_rights::WAIT) != 0 {
+                    self.domains[domain_idx]
+                        .mem
+                        .register_irq_cap(slot.raw(), object_id as u32);
                 }
                 Ok(cdt_node)
             }
@@ -234,13 +238,17 @@ impl KernelRuntime {
                 .cdt
                 .insert_root(domain_id, slot, object_id, kind.tag(), rights),
         };
-        let _ = self.domains[domain_idx].cspace.remove(slot);
-        let entry = CapEntry::new(kind, object_id, rights, cdt_node.0);
-        self.domains[domain_idx].cspace.insert_at(slot, entry)?;
+        self.domains[domain_idx]
+            .cspace
+            .set_cdt_node(slot, cdt_node.0)?;
         if kind == CapKind::Doorbell && (rights & cap_rights::SIGNAL) != 0 {
             self.domains[domain_idx]
                 .mem
                 .register_doorbell_cap(slot.raw(), object_id as usize);
+        } else if kind == CapKind::Irq && (rights & cap_rights::WAIT) != 0 {
+            self.domains[domain_idx]
+                .mem
+                .register_irq_cap(slot.raw(), object_id as u32);
         }
         Ok((slot, cdt_node))
     }
@@ -299,7 +307,7 @@ impl KernelRuntime {
             Ok(gid) => {
                 self.earliest_escrow_expiry_ns =
                     self.earliest_escrow_expiry_ns.min(expires_at_ns);
-                PENDING_WAIT_DEADLINES.fetch_min(expires_at_ns, Ordering::AcqRel);
+                sync_escrow_expiry_deadline(self.earliest_escrow_expiry_ns);
                 self.poll_all_wait_any();
                 Cqe::simple(sqe.user_data, gid.raw() as i64, 0)
             }
@@ -331,6 +339,7 @@ impl KernelRuntime {
         };
         if self.escrow.is_empty() {
             self.earliest_escrow_expiry_ns = u64::MAX;
+            sync_escrow_expiry_deadline(u64::MAX);
         }
         let Some(kind) = CapKind::from_tag(entry.kind_tag) else {
             return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
@@ -368,6 +377,7 @@ impl KernelRuntime {
             Ok(_) => {
                 if self.escrow.is_empty() {
                     self.earliest_escrow_expiry_ns = u64::MAX;
+                    sync_escrow_expiry_deadline(u64::MAX);
                 }
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }
@@ -581,30 +591,36 @@ impl KernelRuntime {
                 if overlap {
                     Err(errno::ERR_BUSY)
                 } else {
-                    let r: Result<(), i64> = (|| {
-                        mem.vspace.map_page(base_va, prod_pa_to_map, prod_flags)?;
-                        mem.vspace.map_page(
-                            base_va + PAGE_SIZE as u64,
-                            cons_pa_to_map,
-                            cons_flags,
-                        )?;
-                        for p in 0..slab_pages {
-                            let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
-                            let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                    let total_ring_bytes = ((2 + slab_pages) * PAGE_SIZE) as u64;
+                    if let Err(e) = mem.vma.reserve_fixed_va(base_va, total_ring_bytes) {
+                        Err(e)
+                    } else {
+                        let r: Result<(), i64> = (|| {
+                            mem.vspace.map_page(base_va, prod_pa_to_map, prod_flags)?;
                             mem.vspace.map_page(
-                                va,
-                                pa,
-                                MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                                base_va + PAGE_SIZE as u64,
+                                cons_pa_to_map,
+                                cons_flags,
                             )?;
+                            for p in 0..slab_pages {
+                                let va = base_va + ((2 + p) * PAGE_SIZE) as u64;
+                                let pa = PhysAddr(slab_pa.0 + (p * PAGE_SIZE) as u64);
+                                mem.vspace.map_page(
+                                    va,
+                                    pa,
+                                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                                )?;
+                            }
+                            Ok(())
+                        })();
+                        if r.is_err() {
+                            for p in 0..(2 + slab_pages) {
+                                let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
+                            }
+                            mem.vma.free_auto_va(base_va, total_ring_bytes);
                         }
-                        Ok(())
-                    })();
-                    if r.is_err() {
-                        for p in 0..(2 + slab_pages) {
-                            let _ = mem.vspace.unmap_page(base_va + (p * PAGE_SIZE) as u64);
-                        }
+                        r
                     }
-                    r
                 }
             }
         };
@@ -809,8 +825,8 @@ impl KernelRuntime {
                 bound = true;
             }
         }
-        // For paired IPC rings (e.g. `net-svc` <-> client), the caller holds the outgoing
-        // doorbell cap; locate the peer ring's incoming doorbell targeting `dom_id` and bind it.
+        // For paired IPC rings, the caller holds the outgoing doorbell cap;
+        // locate the peer ring's incoming doorbell targeting `dom_id` and bind it.
         if !bound {
             let incoming_db = ipc.peer_rings.iter().find_map(|r| {
                 if r.db_to_consumer == db_id || r.db_to_producer == db_id {
@@ -1125,6 +1141,14 @@ impl KernelRuntime {
                     Err(e) => return Cqe::simple(sqe.user_data, e, 0),
                 }
             } else {
+                for p in 0..pages {
+                    if mem.vspace.translate(requested_va + (p * PAGE_SIZE) as u64).is_some() {
+                        return Cqe::simple(sqe.user_data, errno::ERR_BUSY, 0);
+                    }
+                }
+                if let Err(e) = mem.vma.reserve_fixed_va(requested_va, total_bytes) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
                 requested_va
             };
             for p in 0..pages {
@@ -1134,9 +1158,7 @@ impl KernelRuntime {
                     for r in 0..p {
                         let _ = mem.vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                     }
-                    if auto_allocated {
-                        mem.vma.free_auto_va(dst_va, total_bytes);
-                    }
+                    mem.vma.free_auto_va(dst_va, total_bytes);
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
             }
@@ -1198,9 +1220,14 @@ impl KernelRuntime {
             .standalone_slabs
             .iter()
             .find(|s| s.id == slab_id)
-            .map(|s| s.pages)
+            .and_then(|s| {
+                s.mappings
+                    .iter()
+                    .find(|m| m.domain_id == target_id && m.va == va)
+                    .map(|m| m.pages)
+            })
         else {
-            return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0);
+            return Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0);
         };
         let total_bytes = (pages * PAGE_SIZE) as u64;
         if let Err(e) = validate_user_va_range(va, total_bytes) {

@@ -213,7 +213,7 @@ fn connect_fb_from_launch(state: &mut AppState) -> Option<FbServiceClient> {
         return Some(FbServiceClient::new(ring, slab, db_cap).with_endpoint(fb_ep_cap));
     }
 
-    // 2. Legacy direct-bootstrap fallback (`FB_PROD_VA`).
+    // 2. Direct-bootstrap fallback (`FB_PROD_VA`).
     state.with_launch_view(|view| {
         let prod_va = prop_u64(&view, "FB_PROD_VA")?;
         let cons_va = prop_u64(&view, "FB_CONS_VA")?;
@@ -612,8 +612,99 @@ pub unsafe extern "C" fn cairn_fb_set_title(
     })
 }
 
+fn resize_window_surface(
+    state: &mut AppState,
+    win: &mut CairnFbWindow,
+    req_w: u32,
+    req_h: u32,
+) {
+    if (win.flags & CAIRN_FB_FLAG_FIXED_SIZE) != 0 || win.surface_id == 0 {
+        return;
+    }
+    let mut actual_w = req_w.clamp(MIN_SURFACE_DIM, MAX_SURFACE_DIM);
+    let mut actual_h = req_h.clamp(MIN_SURFACE_DIM, MAX_SURFACE_DIM);
+    if actual_w == win.width && actual_h == win.height {
+        return;
+    }
+
+    let (new_cap, new_va, new_len) = match alloc_surface_mem(state, actual_w, actual_h) {
+        Ok(m) => m,
+        Err(_) => {
+            actual_w = (actual_w / 2).max(MIN_SURFACE_DIM);
+            actual_h = (actual_h / 2).max(MIN_SURFACE_DIM);
+            if actual_w == win.width && actual_h == win.height {
+                return;
+            }
+            match alloc_surface_mem(state, actual_w, actual_h) {
+                Ok(m) => m,
+                Err(_) => return,
+            }
+        }
+    };
+
+    let attach_res = {
+        let Some(fb) = state.fb.as_mut() else {
+            free_surface_mem(state, new_va, new_len, new_cap.raw());
+            return;
+        };
+        fb.attach_seq = fb.attach_seq.wrapping_add(1);
+        let token = 0x4346_4200_0000_0000u64 | (fb.attach_seq << 16) | (win.surface_id as u64);
+        fb.client.surface_attach_mem(
+            state.rt.sys(),
+            win.surface_id,
+            actual_w,
+            actual_h,
+            new_cap,
+            token,
+        )
+    };
+    if attach_res.is_err() {
+        free_surface_mem(state, new_va, new_len, new_cap.raw());
+        return;
+    }
+
+    let old_va = win.pixels as usize as u64;
+    let old_len = win.mem_len;
+    let old_cap = win.mem_cap;
+    win.pixels = new_va as usize as *mut u32;
+    win.width = actual_w;
+    win.height = actual_h;
+    win.stride = actual_w;
+    win.mem_cap = new_cap.raw();
+    win.mem_len = new_len;
+    free_surface_mem(state, old_va, old_len, old_cap);
+}
+
+fn emit_fb_event(
+    state: &mut AppState,
+    win: *mut CairnFbWindow,
+    out: *mut CairnFbEvent,
+    ev: FbInputEvent,
+) {
+    let mut x = ev.x;
+    let mut y = ev.y;
+    if ev.kind == CAIRN_FB_EVENT_RESIZE && ev.x > 0 && ev.y > 0 {
+        let wref = unsafe { &mut *win };
+        resize_window_surface(state, wref, ev.x as u32, ev.y as u32);
+        x = wref.width as i32;
+        y = wref.height as i32;
+    }
+    unsafe {
+        out.write(CairnFbEvent {
+            kind: ev.kind,
+            flags: ev.flags,
+            ascii_or_btn: ev.ascii_or_btn,
+            reserved: ev.reserved,
+            code: ev.code,
+            x,
+            y,
+        });
+    }
+}
+
 /// Non-blocking poll for keyboard, mouse, resize, or lifecycle close events on `win`.
-/// Automatically acknowledges supervisor lifecycle pings so long-running GUI loops remain healthy.
+/// Automatically reallocates & reattaches the surface backbuffer on resize and acknowledges
+/// supervisor lifecycle pings so long-running GUI loops remain healthy.
 ///
 /// Returns `1` when an event was written to `*out`, `0` when idle, or a negative Cairn error code.
 #[unsafe(no_mangle)]
@@ -624,7 +715,7 @@ pub unsafe extern "C" fn cairn_fb_poll_event(
     if win.is_null() || out.is_null() {
         return errno::ERR_INVAL;
     }
-    let wcopy = unsafe { *win };
+    let surface_id = unsafe { (*win).surface_id };
 
     RUNTIME.with_lock(|slot| {
         let Some(state) = slot.as_mut() else {
@@ -658,25 +749,30 @@ pub unsafe extern "C" fn cairn_fb_poll_event(
         }
 
         if let Some(ev) = fb.pop_buffered() {
-            unsafe {
-                out.write(CairnFbEvent {
-                    kind: ev.kind,
-                    flags: ev.flags,
-                    ascii_or_btn: ev.ascii_or_btn,
-                    reserved: ev.reserved,
-                    code: ev.code,
-                    x: ev.x,
-                    y: ev.y,
-                });
-            }
+            emit_fb_event(state, win, out, ev);
             return 1;
         }
 
         let n = match fb
             .client
-            .poll_input(state.rt.sys(), wcopy.surface_id, &mut fb.events)
+            .poll_input(state.rt.sys(), surface_id, &mut fb.events)
         {
             Ok(n) => n,
+            Err(e) if e == errno::ERR_INVAL => {
+                // Surface was closed by compositor chrome ([x] or Super+Q).
+                unsafe {
+                    out.write(CairnFbEvent {
+                        kind: CAIRN_FB_EVENT_CLOSE,
+                        flags: 0,
+                        ascii_or_btn: 0,
+                        reserved: 0,
+                        code: 0,
+                        x: 0,
+                        y: 0,
+                    });
+                }
+                return 1;
+            }
             Err(e) => return e,
         };
         if n == 0 {
@@ -685,17 +781,7 @@ pub unsafe extern "C" fn cairn_fb_poll_event(
         fb.ev_head = 0;
         fb.ev_len = n;
         if let Some(ev) = fb.pop_buffered() {
-            unsafe {
-                out.write(CairnFbEvent {
-                    kind: ev.kind,
-                    flags: ev.flags,
-                    ascii_or_btn: ev.ascii_or_btn,
-                    reserved: ev.reserved,
-                    code: ev.code,
-                    x: ev.x,
-                    y: ev.y,
-                });
-            }
+            emit_fb_event(state, win, out, ev);
             1
         } else {
             0

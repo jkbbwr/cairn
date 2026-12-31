@@ -132,8 +132,8 @@ pub fn probe_terminal_size() -> TerminalProbe {
     let _ = write_raw(b"\x1b[s\x1b[999;999H\x1b[6n\x1b[u");
 
     let start = crate::std::time::now_ns();
-    let deadline = start.saturating_add(60_000_000); // 60 ms
-    const MAX_POLLS: usize = 12;
+    let deadline = start.saturating_add(120_000_000); // 120 ms (covers idle GUI term wakeup)
+    const MAX_POLLS: usize = 24;
     let mut seq = [0u8; 32];
     let mut len = 0usize;
     let mut in_csi = false;
@@ -176,8 +176,8 @@ pub fn probe_terminal_size() -> TerminalProbe {
                 if b == b'R' {
                     if let Some((rows, cols)) = parse_cpr_response(&seq[1..len - 1]) {
                         return TerminalProbe {
-                            cols: cols.clamp(80, 240),
-                            rows: rows.clamp(24, 120),
+                            cols: cols.clamp(40, 240),
+                            rows: rows.clamp(12, 120),
                             exit_requested,
                         };
                     }

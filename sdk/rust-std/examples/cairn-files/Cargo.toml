@@ -1,0 +1,16 @@
+[package]
+name = "cairn-files"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+cairn-egui = { path = "../../../cairn-egui" }
+cairn-window = { path = "../../../cairn-window" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = "debuginfo"

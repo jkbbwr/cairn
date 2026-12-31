@@ -225,7 +225,11 @@ pub struct LifecycleMailbox {
     pub arg: AtomicU64,
     pub ack_seq: AtomicU32,
     pub state: AtomicU32,
-    pub _reserved: [u32; 8],
+    /// Monotonic kernel timestamp (`ns`) of the child's latest main-loop heartbeat
+    /// (`0` until the child opts in via [`LifecycleMailbox::beat`]). Read lock-free by the
+    /// supervisor watchdog to detect hung-but-alive system services.
+    pub heartbeat_ns: AtomicU64,
+    pub _reserved: [u32; 6],
 }
 
 const _: () = {
@@ -269,7 +273,8 @@ impl LifecycleMailbox {
             arg: AtomicU64::new(0),
             ack_seq: AtomicU32::new(0),
             state: AtomicU32::new(LifecycleState::Running as u32),
-            _reserved: [0; 8],
+            heartbeat_ns: AtomicU64::new(0),
+            _reserved: [0; 6],
         }
     }
 
@@ -284,7 +289,8 @@ impl LifecycleMailbox {
         self.ack_seq.store(0, Ordering::Relaxed);
         self.state
             .store(LifecycleState::Running as u32, Ordering::Relaxed);
-        self._reserved = [0; 8];
+        self.heartbeat_ns.store(0, Ordering::Relaxed);
+        self._reserved = [0; 6];
         self.magic = LIFECYCLE_MAGIC;
         fence(Ordering::Release);
     }
@@ -302,7 +308,7 @@ impl LifecycleMailbox {
     /// sequence number assigned to this post.
     ///
     /// Callers should ring the child's `Doorbell` immediately after `post` so any parked
-    /// `OP_WAIT_ANY` reactor wakes instantaneously.
+    /// `OP_WAIT_ANY` reactor wakes immediately.
     pub fn post(&self, event: LifecycleEvent) -> u32 {
         let (bit, grace_ms, arg) = event.to_parts();
         if matches!(
@@ -415,6 +421,20 @@ impl LifecycleMailbox {
         self.state.store(state as u32, Ordering::Release);
     }
 
+    /// Child side: stamps a monotonic liveness heartbeat timestamp (clamped to `>= 1`) so
+    /// the supervisor watchdog can detect hung-but-alive service loops without blocking IPC.
+    #[inline]
+    pub fn beat(&self, now_ns: u64) {
+        self.heartbeat_ns.store(now_ns.max(1), Ordering::Release);
+    }
+
+    /// Supervisor side: returns the child's latest monotonic heartbeat timestamp (`0` if the
+    /// child has not opted into heartbeat reporting yet).
+    #[inline]
+    pub fn heartbeat_ns(&self) -> u64 {
+        self.heartbeat_ns.load(Ordering::Acquire)
+    }
+
     /// Child side: acknowledges receipt/handling of `seq` and publishes `state`.
     #[inline]
     pub fn ack(&self, seq: u32, state: LifecycleState) {
@@ -444,4 +464,42 @@ pub fn lifecycle_mailbox_from_slab(slab: &SlabView) -> Option<&LifecycleMailbox>
     // 64 bytes, and `LifecycleMailbox` uses interior atomics + validated `LIFECYCLE_MAGIC`.
     let mb = unsafe { &*ptr.cast::<LifecycleMailbox>() };
     if mb.is_valid() { Some(mb) } else { None }
+}
+
+/// Initializes a fresh [`LifecycleMailbox`] at the tail of `BufferSlab` slot 15 and returns
+/// its virtual address in the caller's address space, if slot 15 is present and 64-byte aligned.
+#[inline]
+pub fn init_lifecycle_mailbox_in_slab(slab: &mut SlabView) -> Option<usize> {
+    let slot_size = slab.slot_size() as usize;
+    let off = lifecycle_mailbox_offset(slot_size)?;
+    let slice = slab.slot_slice_mut(
+        LAUNCH_SLAB_SLOT_IDX,
+        off as u32,
+        LIFECYCLE_MAILBOX_SIZE as u32,
+    )?;
+    let ptr = slice.as_mut_ptr();
+    if !(ptr as usize).is_multiple_of(align_of::<LifecycleMailbox>()) {
+        return None;
+    }
+    // SAFETY: `slice` spans 64 writable bytes inside slot 15 with verified 64-byte alignment.
+    let mb = unsafe { &mut *ptr.cast::<LifecycleMailbox>() };
+    mb.init();
+    Some(ptr as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_mailbox_heartbeat_roundtrip() {
+        let mut mb = LifecycleMailbox::new();
+        mb.init();
+        assert!(mb.is_valid());
+        assert_eq!(mb.heartbeat_ns(), 0);
+        mb.beat(0);
+        assert_eq!(mb.heartbeat_ns(), 1);
+        mb.beat(42_000_000_000);
+        assert_eq!(mb.heartbeat_ns(), 42_000_000_000);
+    }
 }

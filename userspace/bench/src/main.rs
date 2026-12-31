@@ -349,7 +349,7 @@ const fn make_sqe(op: u16, cap_or_grant: u32, user_data: u64, args: [u64; 4]) ->
     }
 }
 
-/// 10,000x `OP_NOP` submitted in 32-SQE batches on `SystemRing` (ring batch amortization!).
+/// 10,000x `OP_NOP` submitted in 32-SQE batches on `SystemRing`.
 fn bench_ring_batch_nop(pretty: bool, layer: &str) {
     const BATCHES: u64 = 320;
     const BATCH_SZ: u64 = 32;
@@ -418,7 +418,7 @@ fn bench_auto_vma_map_256(pretty: bool, layer: &str) {
                     ud,
                     [
                         CapId::SELF_DOMAIN.raw() as u64,
-                        0, // va == 0 -> kernel VMA auto-allocator!
+                        0, // va == 0 -> kernel VMA auto-allocator
                         (cap_rights::READ | cap_rights::WRITE) as u64,
                         0,
                     ],

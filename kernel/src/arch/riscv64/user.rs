@@ -193,6 +193,12 @@ impl UserContext {
         self.x[3] = tls_base;
     }
 
+    /// Sets the user stack pointer (`sp` / `x2`) for this VCore.
+    #[inline]
+    pub fn set_sp(&mut self, sp: u64) {
+        self.x[REG_SP] = sp;
+    }
+
     /// Sets secondary entry arguments (`a1`, `a2`) passed to a newly spawned VCore entry point.
     #[inline]
     pub fn set_extra_args(&mut self, arg1: u64, arg2: u64) {
@@ -217,6 +223,57 @@ impl UserContext {
     pub const fn lr(&self) -> u64 {
         self.x[0]
     }
+
+    /// Prints saved U-mode registers on fatal fault.
+    pub fn dump_fault_regs(&self) {
+        crate::kprintln!(
+            "[FAULT] TP={:#x} SSTATUS={:#x}",
+            self.x[3],
+            self.sstatus
+        );
+        crate::kprintln!(
+            "[FAULT] a0={:#x} a1={:#x} a2={:#x}",
+            self.x[9],
+            self.x[10],
+            self.x[11]
+        );
+        crate::kprintln!(
+            "[FAULT] a3={:#x} a4={:#x} a5={:#x}",
+            self.x[12],
+            self.x[13],
+            self.x[14]
+        );
+        crate::kprintln!(
+            "[FAULT] a6={:#x} a7={:#x} s1={:#x}",
+            self.x[15],
+            self.x[16],
+            self.x[8]
+        );
+        crate::kprintln!(
+            "[FAULT] t0={:#x} t1={:#x} t2={:#x}",
+            self.x[4],
+            self.x[5],
+            self.x[6]
+        );
+    }
+}
+
+/// Decodes RISC-V `scause` into a concise page-fault reason string.
+pub fn decode_page_fault_reason(esr: u64, is_write: bool, is_exec: bool) -> (&'static str, &'static str) {
+    let access = if is_exec {
+        "insn fetch"
+    } else if is_write {
+        "data write"
+    } else {
+        "data read"
+    };
+    let detail = match esr {
+        12 => "insn page fault",
+        13 => "load page fault",
+        15 => "store/AMO page fault",
+        _ => "page fault",
+    };
+    (access, detail)
 }
 
 global_asm!(

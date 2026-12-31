@@ -9,8 +9,8 @@
 //!   domain purely in userspace via [`cairn_std::elf::spawn_elf_from_bytes`]
 //!   (`OP_DOMAIN_CREATE` + `OP_MEM_ALLOC` + strict-W^X `OP_MEM_MAP` + `OP_VCORE_START`).
 //! - Queries `OP_SYS_INFO(3)` (`BOOT_MODE_AND_CLOCK`) to select between:
-//!   - `boot_mode == 0`: CI integration test suite (29 tests) followed by `OP_SYSTEM_SHUTDOWN`.
-//!   - `boot_mode == 1`: Interactive fish-like `cairn-sh` capability shell.
+//!   - `boot_mode == 0`: CI integration test suite followed by `OP_SYSTEM_SHUTDOWN`.
+//!   - `boot_mode == 1`: Interactive `cairn-sh` capability shell.
 
 extern crate alloc;
 
@@ -202,7 +202,7 @@ pub(crate) const SQPOLL_BATCH_LEN: usize = 16;
 pub(crate) const SQPOLL_UD_BASE: u64 = 0x5000_0000_0000_0000;
 pub(crate) const MAX_SQPOLL_SPIN_ITERS: usize = 50_000_000;
 
-pub(crate) const INPUT_POLL_SLICE_NS: u64 = 35_000_000; // 35 ms sleep slice for low idle wakeups + snappy RX
+pub(crate) const INPUT_POLL_SLICE_NS: u64 = 35_000_000; // 35 ms sleep slice for idle wakeups and RX polling
 
 #[inline]
 pub(crate) fn bump_ud(next_ud: &mut u64) -> u64 {
@@ -235,18 +235,16 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut sys = unsafe { boot.system_ring() };
     let slab = unsafe { boot.slab_view() };
 
-    // Install default lazy demand-zero anonymous heap (bounded by kernel MemoryQuota).
     let _ = HEAP.init_default(&mut sys);
 
     let mut next_ud = 0x1000u64;
 
-    // Map initrd.tar read-only at INITRD_VA before choosing CI vs interactive shell mode.
     let initrd_slice: &'static [u8] = discover_and_map_initrd(&mut sys, &mut next_ud)
         .map(|(_, s)| s)
         .unwrap_or(&[]);
     let archive = TarArchive::new(initrd_slice);
 
-    // Query boot_mode (0 = CI test suite, 1 = interactive shell, 2 = bench, 3 = live GUI).
+    // boot_mode: 0 = CI test suite, 1 = interactive shell, 2 = bench, 3 = live GUI.
     let boot_mode = match submit_checked(
         &mut sys,
         sqe_sys_info(sys_info_query::BOOT_MODE_AND_CLOCK, bump_ud(&mut next_ud)),
@@ -315,6 +313,25 @@ impl proc_host::ProcIo for BenchProcIo<'_> {
         Ok(bytes.to_vec())
     }
 
+    fn store_get_chunk(
+        &mut self,
+        _sys: &mut SystemRing,
+        _next_ud: &mut u64,
+        name: &str,
+        offset: usize,
+        max_len: usize,
+    ) -> Result<alloc::vec::Vec<u8>, i64> {
+        let bytes = self
+            .archive
+            .find(name)
+            .ok_or(cairn_test::errno::ERR_INVAL)?;
+        if offset >= bytes.len() || max_len == 0 {
+            return Ok(alloc::vec::Vec::new());
+        }
+        let end = offset.saturating_add(max_len).min(bytes.len());
+        Ok(bytes[offset..end].to_vec())
+    }
+
     fn store_put(
         &mut self,
         _sys: &mut SystemRing,
@@ -370,12 +387,21 @@ fn run_bench_mode(
     if let Some(cmd_bytes) = archive.find("run.cmd") {
         let mut shutdown_code: u32 = 1;
         if let Ok(cmd_text) = core::str::from_utf8(cmd_bytes) {
-            let line = cmd_text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .unwrap_or("");
-            let tokens: alloc::vec::Vec<&str> = line.split_whitespace().collect();
+            let tokens: alloc::vec::Vec<&str> = if cmd_bytes.contains(&0) {
+                let body = cmd_text.strip_suffix('\0').unwrap_or(cmd_text);
+                if body.is_empty() {
+                    alloc::vec::Vec::new()
+                } else {
+                    body.split('\0').collect()
+                }
+            } else {
+                let line = cmd_text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .unwrap_or("");
+                line.split_whitespace().collect()
+            };
             if let Some(&prog) = tokens.first() {
                 let stem = prog.strip_suffix(".elf").unwrap_or(prog);
                 let with_ext = alloc::format!("{stem}.elf");

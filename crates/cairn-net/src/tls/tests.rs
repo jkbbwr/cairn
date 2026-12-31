@@ -40,7 +40,7 @@ fn tls13_full_handshake_and_https_get_loopback() {
     };
 
     let mut recv = || -> Result<Vec<u8>, i64> {
-        // Deliver in small 29-byte fragments to stress TLS record reassembly!
+        // Deliver in small 29-byte fragments to stress TLS record reassembly.
         let mut q = s2c.borrow_mut();
         let take = q.len().min(29);
         Ok(q.drain(..take).collect())
@@ -505,7 +505,7 @@ fn tls13_post_handshake_key_update_rotation_both_directions() {
         assert_eq!(pt0, b"pong-gen0");
         assert!(!closed0);
 
-        // 2. Server initiates KeyUpdate(update_requested = 1) coalesced with gen-1 server app data!
+        // 2. Server initiates KeyUpdate(update_requested = 1) coalesced with gen-1 server app data.
         let mut wire_ku1 = srv.send_key_update(1).expect("srv key update 1");
         wire_ku1.extend_from_slice(&srv.encrypt_app_data(b"pong-gen1").expect("srv enc gen1"));
 
@@ -516,7 +516,7 @@ fn tls13_post_handshake_key_update_rotation_both_directions() {
         assert!(!closed1);
 
         // Client queued KeyUpdate(update_not_requested = 0) under gen-0 client keys AND rotated
-        // client TX keys to gen-1. Send both the pending KeyUpdate and gen-1 client app data!
+        // client TX keys to gen-1. Send both the pending KeyUpdate and gen-1 client app data.
         let pending_ku = client.take_pending_tx();
         assert!(!pending_ku.is_empty());
         let mut c_wire1 = pending_ku;
@@ -528,7 +528,7 @@ fn tls13_post_handshake_key_update_rotation_both_directions() {
         );
         assert_eq!(srv.client_key_updates_received, 1);
 
-        // 3. Server initiates KeyUpdate(update_not_requested = 0): rotates server->client only!
+        // 3. Server initiates KeyUpdate(update_not_requested = 0): rotates server->client only.
         let mut wire_ku0 = srv.send_key_update(0).expect("srv key update 0");
         wire_ku0.extend_from_slice(&srv.encrypt_app_data(b"pong-gen2").expect("srv enc gen2"));
         let (pt2, closed2) = client
@@ -538,7 +538,7 @@ fn tls13_post_handshake_key_update_rotation_both_directions() {
         assert!(!closed2);
         assert!(client.take_pending_tx().is_empty());
 
-        // Client still sends under gen-1 keys (no client KeyUpdate requested), server still decrypts!
+        // Client still sends under gen-1 keys (no client KeyUpdate requested), server still decrypts.
         let c_msg2 = client
             .encrypt_app_data(b"still-gen1")
             .expect("cli enc still-gen1");
@@ -549,7 +549,7 @@ fn tls13_post_handshake_key_update_rotation_both_directions() {
         );
         assert_eq!(srv.client_key_updates_received, 1);
 
-        // 4. Invalid KeyUpdate request_update value (2) MUST be rejected!
+        // 4. Invalid KeyUpdate request_update value (2) must be rejected.
         let bad_ku = srv.send_key_update(2).expect("srv encode bad ku");
         assert_eq!(client.process_app_bytes(&bad_ku), Err(errno::ERR_INVAL));
     }
@@ -767,7 +767,7 @@ fn tls13_client_server_all_cipher_suites_and_large_bidirectional_streaming() {
         assert_eq!(client.cipher_suite(), Some(cipher));
 
         // 3. Inject a legacy RFC 8446 §D.4 ChangeCipherSpec BEFORE client Finished AND coalesce
-        //    an initial >32 KiB client payload (40 KiB across 3 TLS records) in the same burst!
+        //    an initial >32 KiB client payload (40 KiB across 3 TLS records) in the same burst.
         let client_payload: Vec<u8> = (0..40_000usize)
             .map(|i| ((i * 37 + idx * 13) & 0xFF) as u8)
             .collect();
@@ -792,7 +792,7 @@ fn tls13_client_server_all_cipher_suites_and_large_bidirectional_streaming() {
         assert!(server.is_established());
         assert_eq!(srv_received, client_payload);
 
-        // 4. Server -> Client >32 KiB streaming response (48 KiB across 3 TLS records) + close_notify!
+        // 4. Server -> Client >32 KiB streaming response (48 KiB across 3 TLS records) + close_notify.
         let server_payload: Vec<u8> = (0..48_000usize)
             .map(|i| ((i * 53 + idx * 29) & 0xFF) as u8)
             .collect();
@@ -961,7 +961,7 @@ fn tls13_server_pluggable_signer_and_drop_zeroization() {
         now + 86_400,
     );
 
-    // 1. Custom oracle signer succeeds end-to-end (including IP literal pinned verification!).
+    // 1. Custom oracle signer succeeds end-to-end (including IP literal pinned verification).
     let oracle = OracleSigner {
         seed,
         calls: Cell::new(0),

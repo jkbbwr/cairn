@@ -53,6 +53,13 @@ pub const CRASH_MAX_FLIGHT_TAIL_BYTES: usize = 2048;
 /// Maximum UTF-8 byte length of `CrashReport::service_name`.
 pub const CRASH_MAX_SERVICE_NAME_LEN: usize = 64;
 
+/// Maximum UTF-8 byte length of a formatted symbol annotation (`"<sym>+0x<off>"`).
+pub const CRASH_MAX_SYMBOL_LEN: usize = 96;
+
+/// Trailing wire magic (`"SYM1"`) marking an optional [`CrashSymbols`] section appended
+/// immediately after an encoded [`CrashReport`] in [`crash_op::RECORD_CRASH`].
+const CRASH_SYMBOLS_MAGIC: u32 = 0x5359_4D31;
+
 /// Fixed wire size of [`CrashStats`] (40 bytes).
 pub const CRASH_STATS_WIRE_SIZE: usize = 40;
 
@@ -161,6 +168,379 @@ pub struct CrashReport {
     pub flight_tail: Vec<u8>,
 }
 
+/// Optional ELF `.symtab`/`.strtab` symbol annotations paired with a [`CrashReport`].
+///
+/// Carried as a backwards-compatible trailing section on [`crash_op::RECORD_CRASH`] so
+/// existing callers constructing bare [`CrashReport`] structs remain wire-compatible.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrashSymbols {
+    /// Resolved symbol+offset for `CrashReport::pc` (empty if unresolved).
+    pub pc_sym: String,
+    /// Resolved symbol+offset for `CrashReport::lr` (empty if unresolved).
+    pub lr_sym: String,
+    /// Resolved symbol+offset strings parallel to `CrashReport::backtrace`.
+    pub backtrace_syms: Vec<String>,
+}
+
+impl CrashSymbols {
+    /// Returns `true` when no symbol annotations are populated.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pc_sym.is_empty()
+            && self.lr_sym.is_empty()
+            && self.backtrace_syms.iter().all(String::is_empty)
+    }
+
+    fn clip_string(s: &mut String) {
+        if s.len() > CRASH_MAX_SYMBOL_LEN {
+            let cut = floor_char_boundary(s, CRASH_MAX_SYMBOL_LEN);
+            s.truncate(cut);
+        }
+    }
+
+    fn sanitize(&mut self, max_frames: usize) {
+        Self::clip_string(&mut self.pc_sym);
+        Self::clip_string(&mut self.lr_sym);
+        if self.backtrace_syms.len() > max_frames {
+            self.backtrace_syms.truncate(max_frames);
+        }
+        for sym in &mut self.backtrace_syms {
+            Self::clip_string(sym);
+        }
+    }
+
+    fn encoded_len_hint(&self) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
+        let mut n = 4 + 2 + self.pc_sym.len() + 2 + self.lr_sym.len() + 2;
+        for s in &self.backtrace_syms {
+            n += 2 + s.len();
+        }
+        n
+    }
+}
+
+/// Lightweight `no_std` Rust v0 (`_R...`, RFC 2603) symbol path demangler.
+/// Extracts the human-readable module/type/function path (e.g. `cairn_svc::rpc::RpcClient::wait_for_cqe_inner`)
+/// while stripping crate disambiguators and verbose generic parameter lists for compact crash traces.
+pub fn demangle_rust_v0(sym: &str) -> Option<String> {
+    let body = sym.strip_prefix("_R")?;
+    let bytes = body.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    struct V0Parser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> V0Parser<'a> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn next(&mut self) -> Option<u8> {
+            let b = self.peek()?;
+            self.pos += 1;
+            Some(b)
+        }
+
+        /// Parse RFC 2603 base-62 number terminated by `_`:
+        /// `_` -> 0, `<digit>_` -> digit + 1, etc.
+        fn parse_base62(&mut self) -> Option<usize> {
+            let mut acc: usize = 0;
+            let mut any = false;
+            loop {
+                let b = self.next()?;
+                if b == b'_' {
+                    return Some(if any { acc.checked_add(1)? } else { 0 });
+                }
+                let d = match b {
+                    b'0'..=b'9' => (b - b'0') as usize,
+                    b'a'..=b'z' => (b - b'a') as usize + 10,
+                    b'A'..=b'Z' => (b - b'A') as usize + 36,
+                    _ => return None,
+                };
+                acc = acc.checked_mul(62)?.checked_add(d)?;
+                any = true;
+            }
+        }
+
+        fn parse_disambiguator(&mut self) -> Option<()> {
+            if self.peek() == Some(b's') {
+                self.pos += 1;
+                let _ = self.parse_base62()?;
+            }
+            Some(())
+        }
+
+        fn parse_ident(&mut self) -> Option<&'a str> {
+            self.parse_disambiguator()?;
+            if self.peek() == Some(b'u') {
+                self.pos += 1;
+            }
+            let num_start = self.pos;
+            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+                self.pos += 1;
+            }
+            if self.pos == num_start {
+                return None;
+            }
+            let len: usize = core::str::from_utf8(&self.bytes[num_start..self.pos])
+                .ok()?
+                .parse()
+                .ok()?;
+            if self.peek() == Some(b'_') {
+                self.pos += 1;
+            }
+            let end = self.pos.checked_add(len)?;
+            if end > self.bytes.len() {
+                return None;
+            }
+            let s = core::str::from_utf8(&self.bytes[self.pos..end]).ok()?;
+            self.pos = end;
+            Some(s)
+        }
+
+        fn parse_path(&mut self, depth: u8) -> Option<String> {
+            if depth > 16 {
+                return None;
+            }
+            match self.next()? {
+                b'C' => {
+                    let id = self.parse_ident()?;
+                    Some(String::from(id))
+                }
+                b'M' => {
+                    // Inherent impl: `M <impl-path> <type>`
+                    self.parse_disambiguator()?;
+                    let _impl_path = self.parse_path(depth + 1)?;
+                    self.parse_type(depth + 1)
+                }
+                b'X' => {
+                    // Trait impl: `X <impl-path> <type> <trait-path>`
+                    self.parse_disambiguator()?;
+                    let _impl_path = self.parse_path(depth + 1)?;
+                    let ty = self.parse_type(depth + 1)?;
+                    let _trait_path = self.parse_path(depth + 1)?;
+                    Some(ty)
+                }
+                b'Y' => {
+                    let ty = self.parse_type(depth + 1)?;
+                    let _trait_path = self.parse_path(depth + 1)?;
+                    Some(ty)
+                }
+                b'N' => {
+                    let ns = self.next()?;
+                    let parent = self.parse_path(depth + 1)?;
+                    let id = self.parse_ident()?;
+                    if id.is_empty() {
+                        match ns {
+                            b'C' => Some(format!("{parent}::{{closure}}")),
+                            b'S' => Some(format!("{parent}::{{shim}}")),
+                            _ => Some(parent),
+                        }
+                    } else if parent.is_empty() {
+                        Some(String::from(id))
+                    } else {
+                        Some(format!("{parent}::{id}"))
+                    }
+                }
+                b'I' => {
+                    // Generic instantiation: return the base path cleanly without noisy type args.
+                    let base = self.parse_path(depth + 1)?;
+                    if depth > 0 {
+                        // Skip `<generic-arg>* E` so outer `N`/`M`/`X` parsers stay aligned.
+                        while let Some(b) = self.peek() {
+                            if b == b'E' {
+                                self.pos += 1;
+                                break;
+                            }
+                            if b == b'L' {
+                                self.pos += 1;
+                                let _ = self.parse_base62()?;
+                            } else if b == b'K' {
+                                self.pos += 1;
+                                let _ = self.parse_type(depth + 1)?;
+                                // Const hex payload terminated by `_`
+                                while let Some(cb) = self.next() {
+                                    if cb == b'_' {
+                                        break;
+                                    }
+                                }
+                            } else if self.parse_type(depth + 1).is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(base)
+                }
+                b'B' => {
+                    let target = self.parse_base62()?;
+                    if target >= self.bytes.len() {
+                        return None;
+                    }
+                    let mut sub = V0Parser {
+                        bytes: self.bytes,
+                        pos: target,
+                    };
+                    sub.parse_path(depth + 1)
+                }
+                _ => None,
+            }
+        }
+
+        fn parse_type(&mut self, depth: u8) -> Option<String> {
+            if depth > 16 {
+                return None;
+            }
+            let b = self.peek()?;
+            match b {
+                b'C' | b'M' | b'X' | b'Y' | b'N' | b'I' => self.parse_path(depth + 1),
+                b'B' => {
+                    self.pos += 1;
+                    let target = self.parse_base62()?;
+                    if target >= self.bytes.len() {
+                        return None;
+                    }
+                    let mut sub = V0Parser {
+                        bytes: self.bytes,
+                        pos: target,
+                    };
+                    sub.parse_type(depth + 1)
+                }
+                b'R' | b'Q' => {
+                    self.pos += 1;
+                    if self.peek() == Some(b'L') {
+                        self.pos += 1;
+                        let _ = self.parse_base62()?;
+                    }
+                    let inner = self.parse_type(depth + 1)?;
+                    Some(if b == b'Q' {
+                        format!("&mut {inner}")
+                    } else {
+                        format!("&{inner}")
+                    })
+                }
+                b'P' | b'O' => {
+                    self.pos += 1;
+                    let inner = self.parse_type(depth + 1)?;
+                    Some(if b == b'O' {
+                        format!("*mut {inner}")
+                    } else {
+                        format!("*const {inner}")
+                    })
+                }
+                b'S' => {
+                    self.pos += 1;
+                    let inner = self.parse_type(depth + 1)?;
+                    Some(format!("[{inner}]"))
+                }
+                b'a' => { self.pos += 1; Some(String::from("i8")) }
+                b'b' => { self.pos += 1; Some(String::from("bool")) }
+                b'c' => { self.pos += 1; Some(String::from("char")) }
+                b'd' => { self.pos += 1; Some(String::from("f64")) }
+                b'e' => { self.pos += 1; Some(String::from("str")) }
+                b'f' => { self.pos += 1; Some(String::from("f32")) }
+                b'h' => { self.pos += 1; Some(String::from("u8")) }
+                b'i' => { self.pos += 1; Some(String::from("isize")) }
+                b'j' => { self.pos += 1; Some(String::from("usize")) }
+                b'l' => { self.pos += 1; Some(String::from("i32")) }
+                b'm' => { self.pos += 1; Some(String::from("u32")) }
+                b's' => { self.pos += 1; Some(String::from("i16")) }
+                b't' => { self.pos += 1; Some(String::from("u16")) }
+                b'u' => { self.pos += 1; Some(String::from("()")) }
+                b'x' => { self.pos += 1; Some(String::from("i64")) }
+                b'y' => { self.pos += 1; Some(String::from("u64")) }
+                b'z' => { self.pos += 1; Some(String::from("!")) }
+                _ => None,
+            }
+        }
+    }
+
+    let mut parser = V0Parser { bytes, pos: 0 };
+    let path = parser.parse_path(0)?;
+    if path.is_empty() { None } else { Some(path) }
+}
+
+/// Lightweight `no_std` demangler for Rust legacy (`_ZN...E`) and v0 (`_R...`) symbol names,
+/// stripping compiler disambiguator hashes for readable crash backtraces.
+pub fn demangle_rust_legacy(sym: &str) -> String {
+    if sym.starts_with("_R")
+        && let Some(v0) = demangle_rust_v0(sym)
+    {
+        return v0;
+    }
+    let Some(rest) = sym.strip_prefix("_ZN").and_then(|s| s.strip_suffix('E')) else {
+        return String::from(sym);
+    };
+    let bytes = rest.as_bytes();
+    let mut pos = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    while pos < bytes.len() {
+        let num_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == num_start {
+            return String::from(sym);
+        }
+        let Ok(len) = rest[num_start..pos].parse::<usize>() else {
+            return String::from(sym);
+        };
+        if pos.saturating_add(len) > bytes.len() {
+            return String::from(sym);
+        }
+        let raw_part = &rest[pos..pos + len];
+        pos += len;
+        let cleaned = raw_part
+            .replace("$LT$", "<")
+            .replace("$GT$", ">")
+            .replace("$LP$", "(")
+            .replace("$RP$", ")")
+            .replace("$C$", ",")
+            .replace("$SP$", "@")
+            .replace("$BP$", "*")
+            .replace("$RF$", "&")
+            .replace("$u20$", " ")
+            .replace("$u27$", "'")
+            .replace("$u5b$", "[")
+            .replace("$u5d$", "]")
+            .replace("$u7b$", "{")
+            .replace("$u7d$", "}")
+            .replace("..", "::");
+        parts.push(cleaned);
+    }
+    if parts.is_empty() {
+        return String::from(sym);
+    }
+    if let Some(last) = parts.last()
+        && last.len() == 17
+        && last.starts_with('h')
+        && last.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        parts.pop();
+    }
+    parts.join("::")
+}
+
+/// Formats a resolved ELF symbol name and byte offset as `"<name>+0x<off>"`,
+/// demangling Rust legacy symbol names and clamping cleanly to [`CRASH_MAX_SYMBOL_LEN`]
+/// while preserving `+0x<off>`.
+pub fn format_symbol_offset(name: &str, offset: u64) -> String {
+    let readable = demangle_rust_legacy(name);
+    let suffix = format!("+{offset:#x}");
+    let max_name = CRASH_MAX_SYMBOL_LEN.saturating_sub(suffix.len());
+    let clipped = if readable.len() > max_name {
+        &readable[..floor_char_boundary(&readable, max_name)]
+    } else {
+        readable.as_str()
+    };
+    format!("{clipped}{suffix}")
+}
+
 /// Compact summary row returned by [`crash_op::LIST_CRASHES`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrashSummary {
@@ -241,9 +621,16 @@ impl CrashReport {
     /// Builds a store-ready [`CrashStorePayload`] tagged
     /// `(owner:"crash", kind:"crash", name:"<svc>-<crash_id>")`.
     pub fn to_store_payload(&self) -> CrashStorePayload {
-        let mut binary = vec![0u8; self.encoded_len_hint()];
+        self.to_store_payload_with_symbols(&CrashSymbols::default())
+    }
+
+    /// Builds a store-ready [`CrashStorePayload`] including optional resolved ELF symbols.
+    pub fn to_store_payload_with_symbols(&self, syms: &CrashSymbols) -> CrashStorePayload {
+        let mut binary = vec![0u8; self.encoded_len_hint() + syms.encoded_len_hint() + 16];
         let mut w = WireWriter::new(&mut binary);
-        let _ = encode_crash_report(&mut w, self);
+        if !encode_crash_report_with_symbols(&mut w, self, syms) {
+            let _ = encode_crash_report(&mut w, self);
+        }
         let len = w.finish();
         binary.truncate(len);
         CrashStorePayload {
@@ -251,7 +638,7 @@ impl CrashReport {
             owner: CRASH_STORE_OWNER,
             kind: CRASH_STORE_KIND,
             name: self.store_name(),
-            text: self.format_text(),
+            text: self.format_text_with_symbols(syms),
             binary,
         }
     }
@@ -263,6 +650,12 @@ impl CrashReport {
     /// Formats a human-readable post-mortem crash report showing normalized relative PCs
     /// (`pc - load_bias`) for instant symbolization with `just sym`.
     pub fn format_text(&self) -> String {
+        self.format_text_with_symbols(&CrashSymbols::default())
+    }
+
+    /// Formats a human-readable post-mortem crash report with optional resolved ELF
+    /// symbol names (`<sym+0xoff>`) displayed alongside PC, LR, and backtrace offsets.
+    pub fn format_text_with_symbols(&self, syms: &CrashSymbols) -> String {
         let mut out = String::with_capacity(512);
         let _ = writeln!(out, "=== Cairn Crash Report #{} ===", self.crash_id);
         let _ = writeln!(
@@ -293,18 +686,46 @@ impl CrashReport {
 
         match self.relative_addr(self.pc) {
             Some(rel) => {
-                let _ = writeln!(out, "pc:  0x{:016x}  (rel +0x{:016x})", self.pc, rel);
+                if !syms.pc_sym.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "pc:  0x{:016x}  (rel +0x{:016x})  <{}>",
+                        self.pc, rel, syms.pc_sym
+                    );
+                } else {
+                    let _ = writeln!(out, "pc:  0x{:016x}  (rel +0x{:016x})", self.pc, rel);
+                }
             }
             None => {
-                let _ = writeln!(out, "pc:  0x{:016x}  (rel <below-bias>)", self.pc);
+                if !syms.pc_sym.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "pc:  0x{:016x}  (rel <below-bias>)  <{}>",
+                        self.pc, syms.pc_sym
+                    );
+                } else {
+                    let _ = writeln!(out, "pc:  0x{:016x}  (rel <below-bias>)", self.pc);
+                }
             }
         }
         match self.relative_addr(self.lr) {
             Some(rel) => {
-                let _ = writeln!(out, "lr:  0x{:016x}  (rel +0x{:016x})", self.lr, rel);
+                if !syms.lr_sym.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "lr:  0x{:016x}  (rel +0x{:016x})  <{}>",
+                        self.lr, rel, syms.lr_sym
+                    );
+                } else {
+                    let _ = writeln!(out, "lr:  0x{:016x}  (rel +0x{:016x})", self.lr, rel);
+                }
             }
             None => {
-                let _ = writeln!(out, "lr:  0x{:016x}", self.lr);
+                if !syms.lr_sym.is_empty() {
+                    let _ = writeln!(out, "lr:  0x{:016x}  <{}>", self.lr, syms.lr_sym);
+                } else {
+                    let _ = writeln!(out, "lr:  0x{:016x}", self.lr);
+                }
             }
         }
         let _ = writeln!(out, "sp:  0x{:016x}  fp:  0x{:016x}", self.sp, self.fp);
@@ -312,12 +733,29 @@ impl CrashReport {
 
         let _ = writeln!(out, "backtrace ({} frames):", self.backtrace.len());
         for (idx, &addr) in self.backtrace.iter().enumerate() {
+            let sym = syms
+                .backtrace_syms
+                .get(idx)
+                .map(String::as_str)
+                .unwrap_or("");
             match self.relative_addr(addr) {
                 Some(rel) => {
-                    let _ = writeln!(out, "  #{:02} 0x{:016x} (rel +0x{:016x})", idx, addr, rel);
+                    if !sym.is_empty() {
+                        let _ = writeln!(
+                            out,
+                            "  #{:02} 0x{:016x} (rel +0x{:016x})  <{}>",
+                            idx, addr, rel, sym
+                        );
+                    } else {
+                        let _ = writeln!(out, "  #{:02} 0x{:016x} (rel +0x{:016x})", idx, addr, rel);
+                    }
                 }
                 None => {
-                    let _ = writeln!(out, "  #{:02} 0x{:016x}", idx, addr);
+                    if !sym.is_empty() {
+                        let _ = writeln!(out, "  #{:02} 0x{:016x}  <{}>", idx, addr, sym);
+                    } else {
+                        let _ = writeln!(out, "  #{:02} 0x{:016x}", idx, addr);
+                    }
                 }
             }
         }
@@ -457,6 +895,84 @@ pub fn decode_crash_report(r: &mut WireReader<'_>) -> Option<CrashReport> {
     })
 }
 
+fn clip_symbol(s: &str) -> &str {
+    &s[..floor_char_boundary(s, s.len().min(CRASH_MAX_SYMBOL_LEN))]
+}
+
+/// Encodes [`CrashSymbols`] (preceded by [`CRASH_SYMBOLS_MAGIC`]) into `w`.
+pub fn encode_crash_symbols(w: &mut WireWriter<'_>, syms: &CrashSymbols) -> bool {
+    let mark = w.checkpoint();
+    let bt_len = syms.backtrace_syms.len().min(CRASH_MAX_BACKTRACE_FRAMES);
+    if !w.write_u32(CRASH_SYMBOLS_MAGIC)
+        || !w.write_str16(clip_symbol(&syms.pc_sym))
+        || !w.write_str16(clip_symbol(&syms.lr_sym))
+        || !w.write_u16(bt_len as u16)
+    {
+        w.rewind(mark);
+        return false;
+    }
+    for s in &syms.backtrace_syms[..bt_len] {
+        if !w.write_str16(clip_symbol(s)) {
+            w.rewind(mark);
+            return false;
+        }
+    }
+    true
+}
+
+/// Decodes a [`CrashSymbols`] section (starting with [`CRASH_SYMBOLS_MAGIC`]) from `r`.
+pub fn decode_crash_symbols(r: &mut WireReader<'_>) -> Option<CrashSymbols> {
+    if r.read_u32()? != CRASH_SYMBOLS_MAGIC {
+        return None;
+    }
+    let pc_sym = String::from(r.read_str16()?);
+    let lr_sym = String::from(r.read_str16()?);
+    let bt_count = r.read_u16()? as usize;
+    if bt_count > CRASH_MAX_BACKTRACE_FRAMES {
+        return None;
+    }
+    let mut backtrace_syms = Vec::with_capacity(bt_count);
+    for _ in 0..bt_count {
+        backtrace_syms.push(String::from(r.read_str16()?));
+    }
+    let mut syms = CrashSymbols {
+        pc_sym,
+        lr_sym,
+        backtrace_syms,
+    };
+    syms.sanitize(CRASH_MAX_BACKTRACE_FRAMES);
+    Some(syms)
+}
+
+/// Encodes a [`CrashReport`] followed by optional [`CrashSymbols`] into `w`.
+pub fn encode_crash_report_with_symbols(
+    w: &mut WireWriter<'_>,
+    rep: &CrashReport,
+    syms: &CrashSymbols,
+) -> bool {
+    let mark = w.checkpoint();
+    if !encode_crash_report(w, rep) {
+        w.rewind(mark);
+        return false;
+    }
+    if !syms.is_empty() && !encode_crash_symbols(w, syms) {
+        w.rewind(mark);
+        return false;
+    }
+    true
+}
+
+/// Decodes a [`CrashReport`] and optional trailing [`CrashSymbols`] from `r`.
+pub fn decode_crash_report_with_symbols(r: &mut WireReader<'_>) -> Option<(CrashReport, CrashSymbols)> {
+    let report = decode_crash_report(r)?;
+    let symbols = if r.remaining() >= 4 {
+        decode_crash_symbols(r).unwrap_or_default()
+    } else {
+        CrashSymbols::default()
+    };
+    Some((report, symbols))
+}
+
 /// Encodes a [`CrashSummary`] into `w`.
 pub fn encode_crash_summary(w: &mut WireWriter<'_>, s: &CrashSummary) -> bool {
     let mark = w.checkpoint();
@@ -496,12 +1012,17 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
+struct RetainedCrash {
+    report: CrashReport,
+    symbols: CrashSymbols,
+}
+
 /// Pure `#![no_std]` post-mortem crash ring engine (`cairn.crash.v1`).
 ///
 /// Host-testable with zero OS dependencies; wrapped by `userspace/crash-svc` for bare-metal
 /// PIE execution.
 pub struct CrashEngine {
-    reports: VecDeque<CrashReport>,
+    reports: VecDeque<RetainedCrash>,
     capacity: usize,
     next_crash_id: u64,
     total_recorded: u64,
@@ -549,7 +1070,7 @@ impl CrashEngine {
             retained_count: self.reports.len() as u32,
             ring_capacity: self.capacity as u32,
             evicted_count: self.evicted_count,
-            latest_crash_id: self.reports.back().map_or(0, |r| r.crash_id),
+            latest_crash_id: self.reports.back().map_or(0, |r| r.report.crash_id),
             requests_served: self.requests_served,
         }
     }
@@ -584,7 +1105,19 @@ impl CrashEngine {
     pub fn record_crash(
         &mut self,
         is_system: bool,
+        report: CrashReport,
+        now_mono_ns: u64,
+    ) -> Result<CrashStorePayload, i64> {
+        self.record_crash_with_symbols(is_system, report, CrashSymbols::default(), now_mono_ns)
+    }
+
+    /// Ingests a post-mortem [`CrashReport`] together with resolved ELF [`CrashSymbols`]
+    /// (Supervisor/System-gated).
+    pub fn record_crash_with_symbols(
+        &mut self,
+        is_system: bool,
         mut report: CrashReport,
+        mut symbols: CrashSymbols,
         now_mono_ns: u64,
     ) -> Result<CrashStorePayload, i64> {
         if !is_system {
@@ -612,34 +1145,51 @@ impl CrashEngine {
             let keep_from = report.flight_tail.len() - CRASH_MAX_FLIGHT_TAIL_BYTES;
             report.flight_tail.drain(..keep_from);
         }
+        symbols.sanitize(CRASH_MAX_BACKTRACE_FRAMES);
 
-        let payload = report.to_store_payload();
+        let payload = report.to_store_payload_with_symbols(&symbols);
 
         if self.reports.len() >= self.capacity {
             let _ = self.reports.pop_front();
             self.evicted_count = self.evicted_count.saturating_add(1);
         }
-        self.reports.push_back(report);
+        self.reports.push_back(RetainedCrash { report, symbols });
         self.total_recorded = self.total_recorded.saturating_add(1);
         Ok(payload)
     }
 
     /// Lists summaries of all retained crash reports in chronological order.
     pub fn list_crashes(&self) -> Vec<CrashSummary> {
-        self.reports.iter().map(CrashReport::summary).collect()
+        self.reports.iter().map(|e| e.report.summary()).collect()
     }
 
     /// Fetches a retained [`CrashReport`] by `crash_id`.
     pub fn get_crash(&self, crash_id: u64) -> Result<&CrashReport, i64> {
         self.reports
             .iter()
-            .find(|r| r.crash_id == crash_id)
+            .find(|r| r.report.crash_id == crash_id)
+            .map(|r| &r.report)
             .ok_or(errno::ERR_INVAL)
     }
 
-    /// Fetches the formatted human-readable post-mortem report text by `crash_id`.
+    /// Fetches the retained [`CrashSymbols`] for `crash_id`.
+    pub fn get_crash_symbols(&self, crash_id: u64) -> Result<&CrashSymbols, i64> {
+        self.reports
+            .iter()
+            .find(|r| r.report.crash_id == crash_id)
+            .map(|r| &r.symbols)
+            .ok_or(errno::ERR_INVAL)
+    }
+
+    /// Fetches the formatted human-readable post-mortem report text by `crash_id`
+    /// (including resolved ELF symbols when captured).
     pub fn get_crash_text(&self, crash_id: u64) -> Result<String, i64> {
-        Ok(self.get_crash(crash_id)?.format_text())
+        let entry = self
+            .reports
+            .iter()
+            .find(|r| r.report.crash_id == crash_id)
+            .ok_or(errno::ERR_INVAL)?;
+        Ok(entry.report.format_text_with_symbols(&entry.symbols))
     }
 
     /// Clears all retained crash reports (Admin-gated). Returns the number of cleared reports.
@@ -679,17 +1229,19 @@ impl CrashEngine {
                     return (Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0), false);
                 };
                 let mut r = WireReader::new(&req);
-                let cqe = match decode_crash_report(&mut r) {
-                    Some(report) => match self.record_crash(is_system, report, now_mono_ns) {
-                        Ok(payload) => Cqe {
-                            user_data: sqe.user_data,
-                            result: errno::OK,
-                            flags: 0,
-                            aux32: self.reports.len() as u32,
-                            aux64: payload.crash_id,
-                        },
-                        Err(e) => Cqe::simple(sqe.user_data, e, 0),
-                    },
+                let cqe = match decode_crash_report_with_symbols(&mut r) {
+                    Some((report, symbols)) => {
+                        match self.record_crash_with_symbols(is_system, report, symbols, now_mono_ns) {
+                            Ok(payload) => Cqe {
+                                user_data: sqe.user_data,
+                                result: errno::OK,
+                                flags: 0,
+                                aux32: self.reports.len() as u32,
+                                aux64: payload.crash_id,
+                            },
+                            Err(e) => Cqe::simple(sqe.user_data, e, 0),
+                        }
+                    }
                     None => Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0),
                 };
                 (cqe, false)
@@ -706,8 +1258,8 @@ impl CrashEngine {
                     Cqe::simple(sqe.user_data, errno::ERR_OVERFLOW, 0)
                 } else {
                     let mut count = 0u16;
-                    for rep in &self.reports {
-                        let summary = rep.summary();
+                    for entry in &self.reports {
+                        let summary = entry.report.summary();
                         if !encode_crash_summary(&mut w, &summary) {
                             break;
                         }
@@ -890,10 +1442,24 @@ impl CrashServiceClient {
         sys: &mut S,
         report: &CrashReport,
     ) -> Result<u64, i64> {
+        self.record_crash_with_symbols(sys, report, &CrashSymbols::default())
+    }
+
+    /// Submits a [`CrashReport`] together with optional resolved ELF [`CrashSymbols`]
+    /// (Supervisor/System-gated), falling back cleanly to the bare [`CrashReport`] if
+    /// the combined wire encoding exceeds the shared slab slot size.
+    pub fn record_crash_with_symbols<S: SysRingOps + ?Sized>(
+        &mut self,
+        sys: &mut S,
+        report: &CrashReport,
+        symbols: &CrashSymbols,
+    ) -> Result<u64, i64> {
         let slot_size = self.rpc.slab().slot_size() as usize;
         let mut req = vec![0u8; slot_size];
         let mut w = WireWriter::new(&mut req);
-        if !encode_crash_report(&mut w, report) {
+        if !encode_crash_report_with_symbols(&mut w, report, symbols)
+            && !encode_crash_report(&mut w, report)
+        {
             return Err(errno::ERR_OVERFLOW);
         }
         let n = w.finish();
@@ -1390,5 +1956,132 @@ mod tests {
                 (SLOT_SIZE * SLOT_COUNT) as usize,
             )));
         }
+    }
+
+    #[test]
+    fn domain_set_name_sqe_encoding_and_decoding() {
+        let sqe = cairn_rt::sqe_domain_set_name(CapId(17), "fb-svc", 0xABCD);
+        assert_eq!(sqe.opcode, cairn_abi::opcode::OP_DOMAIN_SET_NAME);
+        assert_eq!(sqe.cap_or_grant, 17);
+        assert_eq!(sqe.user_data, 0xABCD);
+        assert_eq!(sqe.len, 6);
+        assert_eq!(sqe.args[3], 6);
+
+        let (buf, len) =
+            cairn_abi::unpack_domain_debug_name([sqe.args[0], sqe.args[1], sqe.args[2]], sqe.len as u8);
+        assert_eq!(len, 6);
+        assert_eq!(core::str::from_utf8(&buf[..len as usize]).unwrap(), "fb-svc");
+
+        // Long names truncate cleanly at 24 bytes without panicking.
+        let long_sqe = cairn_rt::sqe_domain_set_name(
+            CapId::SELF_DOMAIN,
+            "super-long-service-name-exceeding-24-bytes",
+            99,
+        );
+        assert_eq!(long_sqe.cap_or_grant, CapId::SELF_DOMAIN.raw());
+        assert_eq!(long_sqe.len, 24);
+        let (lbuf, llen) = cairn_abi::unpack_domain_debug_name(
+            [long_sqe.args[0], long_sqe.args[1], long_sqe.args[2]],
+            long_sqe.len as u8,
+        );
+        assert_eq!(llen, 24);
+        assert_eq!(
+            core::str::from_utf8(&lbuf[..llen as usize]).unwrap(),
+            "super-long-service-name-"
+        );
+    }
+
+    #[test]
+    fn symbolized_crash_report_codec_and_formatting() {
+        let rep = sample_report("fault-probe", 17);
+        let syms = CrashSymbols {
+            pc_sym: format_symbol_offset("fault_probe::trigger_fault", 0x14),
+            lr_sym: format_symbol_offset("_start", 0xbc),
+            backtrace_syms: vec![
+                format_symbol_offset("fault_probe::trigger_fault", 0x14),
+                format_symbol_offset("_start", 0xbc),
+                String::new(),
+            ],
+        };
+
+        // Round-trip wire codec with trailing CrashSymbols trailer.
+        let mut wire = vec![0u8; 4096];
+        let mut w = WireWriter::new(&mut wire);
+        assert!(encode_crash_report_with_symbols(&mut w, &rep, &syms));
+        let encoded_len = w.finish();
+
+        let mut r = WireReader::new(&wire[..encoded_len]);
+        let (decoded_rep, decoded_syms) =
+            decode_crash_report_with_symbols(&mut r).expect("decode with symbols");
+        assert_eq!(decoded_rep, rep);
+        assert_eq!(decoded_syms, syms);
+
+        // Backwards compatibility: bare CrashReport decodes with empty CrashSymbols.
+        let mut bare = vec![0u8; 4096];
+        let mut bw = WireWriter::new(&mut bare);
+        assert!(encode_crash_report(&mut bw, &rep));
+        let bare_len = bw.finish();
+        let mut br = WireReader::new(&bare[..bare_len]);
+        let (bare_rep, bare_syms) =
+            decode_crash_report_with_symbols(&mut br).expect("decode bare report");
+        assert_eq!(bare_rep, rep);
+        assert!(bare_syms.is_empty());
+
+        // Engine ingestion + formatted text include resolved symbol names alongside offsets.
+        let mut engine = CrashEngine::new();
+        let payload = engine
+            .record_crash_with_symbols(true, rep, syms.clone(), 42_000)
+            .expect("record_crash_with_symbols");
+        assert!(payload.text.contains(
+            "pc:  0x0000000000401234  (rel +0x0000000000001234)  <fault_probe::trigger_fault+0x14>"
+        ));
+        assert!(payload.text.contains(
+            "lr:  0x0000000000400abc  (rel +0x0000000000000abc)  <_start+0xbc>"
+        ));
+        assert!(payload.text.contains(
+            "#00 0x0000000000401234 (rel +0x0000000000001234)  <fault_probe::trigger_fault+0x14>"
+        ));
+        assert!(payload.text.contains(
+            "#01 0x0000000000400abc (rel +0x0000000000000abc)  <_start+0xbc>"
+        ));
+        // Unresolved frame #02 renders cleanly without angle brackets.
+        assert!(payload.text.contains("#02 0x0000000000400100 (rel +0x0000000000000100)\n"));
+        assert_eq!(engine.get_crash_text(payload.crash_id).unwrap(), payload.text);
+        assert_eq!(engine.get_crash_symbols(payload.crash_id).unwrap(), &syms);
+
+        // Oversized symbol names are clamped while preserving `+0x<off>`.
+        let huge_sym = "a".repeat(200);
+        let formatted = format_symbol_offset(&huge_sym, 0x1234);
+        assert!(formatted.len() <= CRASH_MAX_SYMBOL_LEN);
+        assert!(formatted.ends_with("+0x1234"));
+    }
+
+    #[test]
+    fn demangles_rust_v0_and_legacy_symbols() {
+        assert_eq!(
+            demangle_rust_legacy("_RNvMs_NtCs6LNRk5Ynnkz_4term4gridNtB4_8TermGrid16render_to_canvas"),
+            "term::grid::TermGrid::render_to_canvas"
+        );
+        assert_eq!(
+            demangle_rust_legacy("_RNvNtCsfIHinItZzV1_5cairn2rt18current_vcore_slot"),
+            "cairn::rt::current_vcore_slot"
+        );
+        assert_eq!(
+            demangle_rust_legacy(
+                "_RINvNtCsfIHinItZzV1_5cairn2rt9run_entryNvCs6LNRk5Ynnkz_4term4mainINtNtCs7T0hUuAl0WS_4core6result6ResultuNtNtB4_5error5ErrorEEBD_"
+            ),
+            "cairn::rt::run_entry"
+        );
+        assert_eq!(
+            demangle_rust_legacy(
+                "_RINvNtCs7T0hUuAl0WS_4core3ptr9drop_glueNtNtCslY8ftK13P7J_9cairn_svc3rpc9RpcClientECs6LNRk5Ynnkz_4term"
+            ),
+            "core::ptr::drop_glue"
+        );
+        assert_eq!(
+            demangle_rust_legacy("_ZN4term15run_interactive17h0123456789abcdefE"),
+            "term::run_interactive"
+        );
+        assert_eq!(demangle_rust_legacy("_start"), "_start");
     }
 }

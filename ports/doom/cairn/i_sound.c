@@ -52,10 +52,17 @@ static uint32_t         g_mix_pending = 0U;
 static uint64_t         g_last_pump_ns = 0ULL;
 static const void      *g_song_data = NULL;
 static size_t           g_song_len = 0U;
+static int              g_music_vol = 85; /* Default corresponding to Doom 10/15 */
 
 static void compute_channel_gains(int vol, int sep, int *out_l, int *out_r) {
     if (vol < 0) vol = 0;
-    if (vol > 127) vol = 127;
+    /* linuxdoom-1.10's `S_StartSound` / `S_AdjustSoundParams` pass `vol` in 0..15
+     * (the `* 8` in d_main.c / m_menu.c is commented out upstream). Scale to 0..127. */
+    if (vol <= 15) {
+        vol = (vol * 127 + 7) / 15;
+    } else if (vol > 127) {
+        vol = 127;
+    }
     /* Doom `sep` is 1..256 (128 = center, 1 = full left, 256 = full right). */
     int s = sep - 1;
     if (s < 0) s = 0;
@@ -99,6 +106,25 @@ void I_InitSound(void) {
         fprintf(stderr, "I_InitSound: connected to cairn.audio.v1 (48000 Hz stereo S16LE)\n");
     } else {
         fprintf(stderr, "I_InitSound: audio-svc unavailable, running in silent mode\n");
+    }
+
+    /* Pre-cache all SFX lumps into zone memory (matching upstream linuxdoom-1.10) so
+     * `S_StartSoundAtVolume` never warns "16bit and not pre-cached - wtf?" and first-play
+     * SFX never stalls on a WAD read mid-frame. */
+    for (int i = 1; i < NUMSFX; ++i) {
+        if (!S_sfx[i].link) {
+            int lump = I_GetSfxLumpNum(&S_sfx[i]);
+            S_sfx[i].lumpnum = lump;
+            if (lump >= 0) {
+                S_sfx[i].data = W_CacheLumpNum(lump, PU_STATIC);
+            }
+        }
+    }
+    for (int i = 1; i < NUMSFX; ++i) {
+        if (S_sfx[i].link) {
+            S_sfx[i].data = S_sfx[i].link->data;
+            S_sfx[i].lumpnum = S_sfx[i].link->lumpnum;
+        }
     }
 }
 
@@ -241,7 +267,7 @@ void I_UpdateSound(void) {
         frames_u64 = MIX_CHUNK_MAX;
     }
     uint32_t frames = (uint32_t)frames_u64;
-    /* Advance by exact rendered sample duration (zero cumulative nanosecond drift!). */
+    /* Advance by exact rendered sample duration (no cumulative nanosecond drift). */
     g_last_pump_ns += ((uint64_t)frames * 1000000000ULL) / (uint64_t)MIX_RATE;
 
     /* 1. Render OPL2/FM .MUS music first */
@@ -314,6 +340,7 @@ void I_InitMusic(void) {
         g_mus = opl_mus_create(MIX_RATE);
     }
     if (g_mus != NULL) {
+        opl_mus_set_volume(g_mus, g_music_vol);
         int genmidi_lump = W_CheckNumForName("GENMIDI");
         if (genmidi_lump >= 0) {
             int len = W_LumpLength(genmidi_lump);
@@ -321,8 +348,12 @@ void I_InitMusic(void) {
             if (data != NULL && len > 0) {
                 if (opl_mus_load_genmidi(g_mus, data, (size_t)len) == 0) {
                     fprintf(stderr, "I_InitMusic: loaded GENMIDI (%d bytes) for OPL2/FM synth\n", len);
+                } else {
+                    fprintf(stderr, "I_InitMusic: GENMIDI parse failed (%d bytes), using fallback FM patch\n", len);
                 }
             }
+        } else {
+            fprintf(stderr, "I_InitMusic: GENMIDI lump not found, using fallback FM patch\n");
         }
     }
 }
@@ -337,9 +368,17 @@ void I_ShutdownMusic(void) {
 }
 
 void I_SetMusicVolume(int volume) {
+    /* linuxdoom-1.10 passes 0..15 (the `* 8` in d_main.c / m_menu.c is commented out
+     * upstream), plus an initial 127 probe in `S_SetMusicVolume()`. Scale 0..15 -> 0..127. */
+    if (volume < 0) volume = 0;
+    if (volume <= 15) {
+        volume = (volume * 127 + 7) / 15;
+    } else if (volume > 127) {
+        volume = 127;
+    }
+    g_music_vol = volume;
     if (g_mus != NULL) {
-        /* Doom passes 0..127 (or 0..15 * 8) */
-        opl_mus_set_volume(g_mus, volume);
+        opl_mus_set_volume(g_mus, g_music_vol);
     }
 }
 
@@ -375,10 +414,22 @@ int I_RegisterSong(void *data) {
 }
 
 void I_PlaySong(int handle, int looping) {
-    if (handle <= 0 || g_mus == NULL || g_song_data == NULL || g_song_len < 16U) {
+    if (handle <= 0 || g_song_data == NULL || g_song_len < 16U) {
         return;
     }
+    if (g_mus == NULL && !M_CheckParm("-nomusic") && !M_CheckParm("-nosound")) {
+        I_InitMusic();
+    }
+    if (g_mus == NULL) {
+        return;
+    }
+    opl_mus_set_volume(g_mus, g_music_vol);
     (void)opl_mus_load_song(g_mus, (const uint8_t *)g_song_data, g_song_len, looping);
+}
+
+int I_QrySongPlaying(int handle) {
+    (void)handle;
+    return (g_mus != NULL && opl_mus_is_playing(g_mus)) ? 1 : 0;
 }
 
 void I_StopSong(int handle) {

@@ -1,4 +1,4 @@
-//! Flight recorder tracer cursor and emission helpers (§9).
+//! Flight recorder tracer cursor and emission helpers.
 //!
 //! Wraps [`cairn_abi::FlightRecorderPage`] and [`cairn_abi::FlightRecord`] so
 //! kernel producers can emit 32-byte telemetry tuples without ever stalling and

@@ -1,7 +1,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Pure `#![no_std]` native Cairn OS Git library (`cairn-git`).
+//! `#![no_std]` native Cairn OS Git library (`cairn-git`).
 //!
 //! Zero third-party dependencies: implements FIPS 180-4 SHA-1, RFC 1950/1951
 //! zlib/DEFLATE (stored, fixed Huffman, and dynamic Huffman), Git loose objects,
@@ -169,7 +169,7 @@ mod tests {
             assert_eq!(consumed, out.stdout.len());
             assert_eq!(inflated, expected);
 
-            // Also verify Python zlib.decompress accepts OUR deflate_zlib output!
+            // Verify Python zlib.decompress accepts deflate_zlib output.
             let our_z = deflate_zlib(&expected);
             let mut child = Command::new("python3")
                 .args([
@@ -288,7 +288,7 @@ mod tests {
             b"fn main() {\n    println!(\"v2\");\n}\n"
         );
 
-        // Checkout detached c1 -> main.rs reverts to v1!
+        // Checkout detached c1 -> main.rs reverts to v1.
         repo.checkout(&c1.to_hex()).unwrap();
         assert_eq!(
             repo.fs().read_file("/repo/src/main.rs").unwrap(),
@@ -337,7 +337,7 @@ mod tests {
                 base_index: 0,
                 delta: delta_1_to_2,
             },
-            // Chained REF_DELTA referencing blob_v2 (which itself was an OFS_DELTA!)
+            // Chained REF_DELTA referencing blob_v2 (which itself was an OFS_DELTA).
             PackBuildEntry::RefDelta {
                 base_oid: blob_v2_oid,
                 delta: delta_2_to_3,
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(unpacked[3].oid(), tree_oid);
         assert_eq!(unpacked[4].oid(), commit_oid);
 
-        // Unpack into a Repository and check out the commit tree!
+        // Unpack into a Repository and check out the commit tree.
         let mut repo = Repository::init(MemGitFs::new(), "/cloned").unwrap();
         let oids = repo.unpack_packfile(&pack).unwrap();
         assert_eq!(oids.len(), 5);
@@ -510,7 +510,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let root = tmp.to_str().unwrap();
 
-        // 1. Write repo, objects, nested trees (including Git's tricky dir-vs-file sort case!),
+        // 1. Write repo, objects, nested trees (including Git's dir-vs-file sort case),
         //    commits, and `.git/index` v2 using `cairn-git`.
         let mut repo = Repository::init(HostGitFs, root).unwrap();
         repo.fs_mut()
@@ -528,7 +528,7 @@ mod tests {
             .commit("Cairn Dev", "dev@cairn.os", 1_700_000_000, "Interop commit 1")
             .unwrap();
 
-        // 2. Verify host `git fsck --full --strict` accepts EVERY object and index we wrote!
+        // 2. Verify host `git fsck --full --strict` accepts every object and index we wrote.
         let fsck = Command::new("git")
             .args(["-C", root, "fsck", "--full", "--strict"])
             .output()
@@ -540,7 +540,7 @@ mod tests {
             String::from_utf8_lossy(&fsck.stderr)
         );
 
-        // 3. Verify host `git rev-parse HEAD` matches our exact commit OID!
+        // 3. Verify host `git rev-parse HEAD` matches our commit OID.
         let rev = Command::new("git")
             .args(["-C", root, "rev-parse", "HEAD"])
             .output()
@@ -548,7 +548,7 @@ mod tests {
         assert!(rev.status.success());
         assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), c1.to_hex());
 
-        // 4. Verify host `git status --porcelain` sees a clean working tree (proving `.git/index` v2 interop!).
+        // 4. Verify host `git status --porcelain` sees a clean working tree (`.git/index` v2 interop).
         let st = Command::new("git")
             .args(["-C", root, "status", "--porcelain"])
             .output()
@@ -561,7 +561,7 @@ mod tests {
         );
 
         // 5. Reverse interop: have host `git` create a real compressed packfile with deltas,
-        //    then verify `cairn-git::unpack_packfile` unpacks every single object!
+        //    then verify `cairn-git::unpack_packfile` unpacks every object.
         let repacked = Command::new("git")
             .args(["-C", root, "gc", "--aggressive"])
             .output()
@@ -611,7 +611,7 @@ mod tests {
     #[test]
     fn packfile_large_ofs_delta_and_corruption_checks() {
         // Base blob large enough (>256 bytes compressed) so OFS_DELTA negative offset
-        // spans multiple varint bytes!
+        // spans multiple varint bytes.
         let base_data: Vec<u8> = (0usize..2048)
             .map(|i| ((i * 37 + 11) ^ (i >> 2)) as u8)
             .collect();

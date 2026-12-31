@@ -1,0 +1,11 @@
+[package]
+name = "cairn-egui"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust egui software renderer & event loop backend over cairn-window"
+
+[workspace]
+
+[dependencies]
+cairn-window = { path = "../cairn-window" }
+egui = { version = "0.31", default-features = false, features = ["default_fonts"] }

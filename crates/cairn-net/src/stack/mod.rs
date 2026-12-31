@@ -52,7 +52,18 @@ const DEFAULT_WALL_CLOCK_UNIX_SECS: u64 = 1_767_225_600;
 
 static GLOBAL_ISN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Complete zero-dependency userspace dual-stack TCP/IP (IPv4 + IPv6) stack driven over any [`NetDevice`].
+/// Lightweight TIME_WAIT record stored outside `tcp_conns` so closed connections release
+/// their heavy `TcpConn` slot and `conn_id` immediately (preventing `conn_id >= 1024`
+/// `NetReadinessPage` overflow and O(N) retransmit scans under high `Connection: close` churn).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TimeWaitEntry {
+    pub(super) remote_mac: [u8; 6],
+    pub(super) snd_nxt: u32,
+    pub(super) rcv_nxt: u32,
+    pub(super) expires_at: u64,
+}
+
+/// Userspace dual-stack TCP/IP (IPv4 + IPv6) stack driven over any [`NetDevice`].
 pub struct NetStack<D: NetDevice> {
     device: D,
     config: NetConfig,
@@ -77,11 +88,20 @@ pub struct NetStack<D: NetDevice> {
     icmpv6_replies: VecDeque<(Ipv6Addr, u16, u16)>,
     udp_inbox: VecDeque<UdpDatagram>,
     loopback_rx: VecDeque<Vec<u8>>,
+    /// Reusable RX frame buffer to avoid a 2 KiB stack zero-fill on every `poll_one_frame`.
+    rx_scratch: Vec<u8>,
     tcp_listeners: Vec<u16>,
     tcp_v6_only_listeners: Vec<u16>,
     tcp_conns: Vec<Option<TcpConn>>,
     tcp_index: BTreeMap<(u16, IpAddr, u16), usize>,
     tcp_free_slots: Vec<usize>,
+    /// Compact RFC 9293 TIME_WAIT table indexed by `(local_port, remote_ip, remote_port)`.
+    tcp_time_wait: BTreeMap<(u16, IpAddr, u16), TimeWaitEntry>,
+    /// FIFO expiry queue `((local_port, remote_ip, remote_port), expires_at)` for O(expired) cleanup.
+    tcp_time_wait_queue: VecDeque<((u16, IpAddr, u16), u64)>,
+    /// FIFO queue of `tcp_conns` slot indices currently in `TcpState::TimeWait` eligible for
+    /// O(1) offload into `tcp_time_wait` when `tcp_conns.len() >= 32`.
+    tcp_time_wait_slots: VecDeque<usize>,
     tcp_accept_queue: VecDeque<(u16, usize)>,
     tcp_rx_ready: [u64; 16],
     tcp_readiness_dirty: bool,
@@ -133,11 +153,15 @@ impl<D: NetDevice> NetStack<D> {
             icmpv6_replies: VecDeque::new(),
             udp_inbox: VecDeque::new(),
             loopback_rx: VecDeque::new(),
+            rx_scratch: alloc::vec![0u8; RX_SCRATCH_LEN],
             tcp_listeners: Vec::new(),
             tcp_v6_only_listeners: Vec::new(),
             tcp_conns: Vec::new(),
             tcp_index: BTreeMap::new(),
             tcp_free_slots: Vec::new(),
+            tcp_time_wait: BTreeMap::new(),
+            tcp_time_wait_queue: VecDeque::new(),
+            tcp_time_wait_slots: VecDeque::new(),
             tcp_accept_queue: VecDeque::new(),
             tcp_rx_ready: [0u64; 16],
             tcp_readiness_dirty: false,
@@ -511,13 +535,15 @@ impl<D: NetDevice> NetStack<D> {
     pub fn poll_once(&mut self) -> Result<bool, i64> {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let got = self.poll_one_frame()?;
+        self.device.flush_tx();
         self.device.flush_rx();
         self.tcp_retransmit_tick();
         Ok(got)
     }
 
     /// Drains up to `max_frames` queued incoming Ethernet frames (local loopback + NIC RX
-    /// ring) in a single burst, flushing RX refills and TCP retransmission timers once at the end.
+    /// ring) in a single burst, flushing staged TX control replies, RX refills, and TCP
+    /// retransmission timers once at the end.
     pub fn poll_drain(&mut self, max_frames: usize) -> Result<usize, i64> {
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         let mut drained = 0usize;
@@ -528,6 +554,7 @@ impl<D: NetDevice> NetStack<D> {
             }
             drained += 1;
         }
+        self.device.flush_tx();
         self.device.flush_rx();
         self.tcp_retransmit_tick();
         Ok(drained)
@@ -549,13 +576,22 @@ impl<D: NetDevice> NetStack<D> {
     }
 
     fn poll_one_frame(&mut self) -> Result<bool, i64> {
-        let mut buf = [0u8; RX_SCRATCH_LEN];
+        let mut buf = core::mem::take(&mut self.rx_scratch);
+        if buf.len() < RX_SCRATCH_LEN {
+            buf.resize(RX_SCRATCH_LEN, 0);
+        }
+        let res = self.poll_one_frame_with_buf(&mut buf);
+        self.rx_scratch = buf;
+        res
+    }
+
+    fn poll_one_frame_with_buf(&mut self, buf: &mut [u8]) -> Result<bool, i64> {
         let len = if let Some(lo_frame) = self.loopback_rx.pop_front() {
             let n = lo_frame.len().min(RX_SCRATCH_LEN);
             buf[..n].copy_from_slice(&lo_frame[..n]);
             n
         } else {
-            let Some(n) = self.device.recv_frame(&mut buf)? else {
+            let Some(n) = self.device.recv_frame(buf)? else {
                 return Ok(false);
             };
             n
@@ -604,6 +640,11 @@ impl<D: NetDevice> NetStack<D> {
             }
             ETH_IPV4 => {
                 if let Some((ip, ip_payload)) = parse_ipv4(eth_payload) {
+                    // Reject IPv4 fragments (More-Fragments flag `0x2000` or non-zero 13-bit
+                    // fragment offset `0x1FFF`); fragment reassembly is intentionally unsupported.
+                    if (ip.flags_frag & 0x3FFF) != 0 {
+                        return Ok(true);
+                    }
                     let is_unicast_dhcp_reply = eth.dst == our_mac
                         && ip.protocol == IP_PROTO_UDP
                         && ip_payload.len() >= 4

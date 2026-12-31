@@ -128,12 +128,22 @@ impl BlockReader for EndpointBlockDevice {
         let mut sys = self.sys.borrow_mut();
         self.client.read_sector(&mut sys, lba, buf)
     }
+
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        let mut sys = self.sys.borrow_mut();
+        self.client.read_sectors(&mut sys, lba, buf)
+    }
 }
 
 impl BlockDevice for EndpointBlockDevice {
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         let mut sys = self.sys.borrow_mut();
         self.client.write_sector(&mut sys, lba, buf)
+    }
+
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        let mut sys = self.sys.borrow_mut();
+        self.client.write_sectors(&mut sys, lba, buf)
     }
 
     fn flush(&mut self) -> Result<(), i64> {
@@ -585,12 +595,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap before any `alloc` structures are created.
     if HEAP.init_default(&mut sys_raw).is_err() {
         RpcServer::shutdown_and_park(&mut sys_raw, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Attach bootstrap SPSC ring (pre-mapped or via OP_RING_CREATE on BOOTSTRAP_ENDPOINT).
     let Some(mut server) = attach_bootstrap_or_endpoint(
         &boot,
         &mut sys_raw,
@@ -605,7 +613,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let mut opener = DeviceMountOpener::new(Rc::clone(&sys), next_ud);
     let mut router = FsRouter::new();
 
-    // 3. Always initialize `/tmp` (`TmpFs`) by default, then apply declarative `mounts.conf`.
+    // Always mount `/tmp` (`TmpFs`) before applying declarative `mounts.conf`.
     let _ = router.mount_fs(
         MountSpec {
             mount_point: String::from("/tmp"),
@@ -618,8 +626,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     );
     let _ = router.load_mounts_conf(DEFAULT_MOUNTS_CONF, &mut |spec| opener.open(spec));
 
-    // 4. Serve `cairn.fs.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
-    //    The bootstrap channel is paired with the system supervisor (`init`, Admin privilege).
+    // Bootstrap channel is paired with the system supervisor (`init`, Admin privilege).
     let is_admin = true;
     loop {
         {
@@ -657,7 +664,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             continue;
         }
 
-        // Race-free Dekker idle park using Ring-0 `OP_WAIT_ANY`.
         let mut s = sys.borrow_mut();
         let mut ud = opener.next_ud.borrow_mut();
         park_with_wait_any(

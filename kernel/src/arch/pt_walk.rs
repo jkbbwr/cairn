@@ -208,6 +208,9 @@ pub fn split_2m_entry<C: PtConfig, M: PtMem>(
         on_flush();
         mem.write_entry(l1_pa, l1_idx, branch);
     } else {
+        // Ensure all 512 L0 leaf PTE stores are globally visible before publishing the L1
+        // branch pointer (required under RISC-V RVWMO so remote harts never walk zeroed L0s).
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         mem.write_entry(l1_pa, l1_idx, branch);
         on_flush();
     }
@@ -617,7 +620,7 @@ mod tests {
             Some(pa2m + 0x10_0123)
         );
 
-        // Unmap a single 4 KiB hole inside the 2 MiB block -> splits with BBM flush!
+        // Unmap a single 4 KiB hole inside the 2 MiB block; triggers split with BBM flush.
         let hole_va = va2m + PAGE_SIZE as u64;
         let mut bbm_flushed = false;
         assert_eq!(
@@ -634,7 +637,7 @@ mod tests {
             Some(pa2m + 2 * PAGE_SIZE as u64)
         );
 
-        // Freeing all page tables must leave zero live frames!
+        // Freeing all page tables must leave zero live frames.
         free_tables_range::<ArmCfg, _>(&mut mem, root, 4, 0, 512);
         assert_eq!(mem.live_count, 0);
     }
@@ -669,7 +672,7 @@ mod tests {
         );
         mem.fail_alloc = false;
 
-        // Free lower-half 0..256 only: kernel_sub in slot 256 must stay untouched!
+        // Free lower-half 0..256 only: kernel_sub in slot 256 must stay untouched.
         free_tables_range::<RiscvCfg, _>(&mut mem, root, 3, 0, 256);
         assert_eq!(mem.live_count, 1);
         mem.free_table(kernel_sub);

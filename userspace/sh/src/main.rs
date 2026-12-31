@@ -288,7 +288,14 @@ impl ShellHost for RpcShellHost {
             let mut off = 0usize;
             let mut stall_iters = 0u32;
             while off < bytes.len() {
-                let chunk = &bytes[off..(off + 1024).min(bytes.len())];
+                let mut end = (off + 1024).min(bytes.len());
+                while end > off && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == off {
+                    end = (off + 1024).min(bytes.len());
+                }
+                let chunk = &bytes[off..end];
                 let res = {
                     let Some(pty) = self.pty.as_mut() else {
                         break;
@@ -360,6 +367,17 @@ impl ShellHost for RpcShellHost {
 
     fn monotonic_ns(&mut self) -> u64 {
         self.local_monotonic_ns()
+    }
+
+    fn terminal_cols(&mut self) -> Option<usize> {
+        let pty = self.pty.as_mut()?;
+        if pty.closed {
+            return None;
+        }
+        pty.client
+            .get_state(&mut self.sys, pty.pty_id, pty.slave_token)
+            .ok()
+            .and_then(|st| (st.cols > 0).then_some(st.cols as usize))
     }
 
     // --- Non-Privileged System Summary ---
@@ -957,6 +975,92 @@ impl ShellHost for RpcShellHost {
     fn audio_cmd(&mut self, args: &str) -> Result<String, i64> {
         let n = self.rpc.audio_cmd(&mut self.sys, args, &mut self.scratch)?;
         Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_inbox_list(&mut self) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self.rpc.sak_inbox_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_inbox_decide(
+        &mut self,
+        req_id: u64,
+        approve: bool,
+        scope: u8,
+    ) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self
+            .rpc
+            .sak_inbox_decide(&mut self.sys, req_id, approve, scope, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_grants_list(&mut self) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self.rpc.sak_grants_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_cap_list(&mut self) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self.rpc.sak_cap_list(&mut self.sys, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_cap_set(&mut self, path: &str, caps_spec: &str) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self
+            .rpc
+            .sak_cap_set(&mut self.sys, path, caps_spec, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn sak_cap_revoke(&mut self, target: &str) -> Result<String, i64> {
+        if !self.is_admin {
+            return Err(errno::ERR_PERM);
+        }
+        let n = self
+            .rpc
+            .sak_cap_revoke(&mut self.sys, target, &mut self.scratch)?;
+        Ok(String::from_utf8_lossy(&self.scratch[..n]).into_owned())
+    }
+
+    fn vouch_request(
+        &mut self,
+        prog: &str,
+        args: &[&str],
+        scope: u8,
+        extra_caps: &str,
+    ) -> Result<(u64, u8, String), i64> {
+        let (req_id, state, caps_len) = self.rpc.vouch_request(
+            &mut self.sys,
+            prog,
+            args,
+            scope,
+            extra_caps,
+            &mut self.scratch,
+        )?;
+        let caps_str = String::from_utf8_lossy(&self.scratch[..caps_len]).into_owned();
+        Ok((req_id, state, caps_str))
+    }
+
+    fn vouch_poll(&mut self, req_id: u64) -> Result<(u8, u8), i64> {
+        self.rpc.vouch_poll(&mut self.sys, req_id)
+    }
+
+    fn vouch_cancel(&mut self, req_id: u64) {
+        let _ = self.rpc.vouch_cancel(&mut self.sys, req_id);
     }
 
     // --- Privileged Actions (Denied) ---

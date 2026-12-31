@@ -20,12 +20,23 @@ pub(crate) fn is_protected_system_store_object(name: &str) -> bool {
     matches!(
         name,
         "sh-rc" | "sh-aliases" | "boot.tree" | "net.conf" | "mounts.conf"
-    )
+    ) || name.starts_with("cap-attest:")
+}
+
+/// Returns `true` when `path` targets Cairn's signed `/ext4/etc/caps` attestation store,
+/// which unprivileged `User`/`Untrusted` domains must never modify or delete.
+pub(crate) fn is_protected_caps_path(path: &str) -> bool {
+    let p = path.trim().trim_end_matches('/');
+    p == cairn_svc::perm::EXT4_CAPS_DIR
+        || p.starts_with("/ext4/etc/caps/")
+        || p == "etc/caps"
+        || p.starts_with("etc/caps/")
 }
 
 /// Returns `true` when an untrusted `User`-tier caller attempts to set or strip a privileged
 /// store metadata tag (`owner=sys|system|root|admin` [or `stone` unless `allow_stone_owner`],
-/// `tier`/`launch_tier` = `system|admin|kernel`, or privileged `audio` rights beyond `play`).
+/// `tier`/`launch_tier` = `system|admin|kernel`, `pty=direct`, `caps`/`caps_if_flag`/`ui`
+/// unless `allow_stone_owner`, or privileged `audio` rights beyond `play`).
 pub(crate) fn is_forbidden_user_store_tag(
     key: &str,
     val: Option<&str>,
@@ -50,6 +61,11 @@ pub(crate) fn is_forbidden_user_store_tag(
                     || v.eq_ignore_ascii_case("kernel")
             }
         },
+        "pty" => match val {
+            None => false,
+            Some(v) => v.eq_ignore_ascii_case("direct"),
+        },
+        "caps" | "caps_if_flag" | "ui" => !allow_stone_owner,
         "audio" => match val {
             None => false,
             Some(v) => !v.eq_ignore_ascii_case("play"),
@@ -59,70 +75,115 @@ pub(crate) fn is_forbidden_user_store_tag(
 }
 
 #[inline]
-fn is_system_owner_val(val: &str) -> bool {
-    val.eq_ignore_ascii_case("sys") || val.eq_ignore_ascii_case("system")
+fn is_protected_owner_val(val: &str, allow_stone_owner: bool) -> bool {
+    val.eq_ignore_ascii_case("sys")
+        || val.eq_ignore_ascii_case("system")
+        || val.eq_ignore_ascii_case("root")
+        || val.eq_ignore_ascii_case("admin")
+        || (!allow_stone_owner && val.eq_ignore_ascii_case("stone"))
 }
 
 /// Checks whether `name` (or `#<id>`) refers to a protected system object or any existing
-/// `owner=sys|system` object in out-of-process `store-svc`.
+/// protected-owner object (`sys|system|root|admin`, plus `stone` unless `allow_stone_owner`)
+/// in out-of-process `store-svc`. Fails closed (`true`) if metadata overflows or cannot be
+/// decoded so an attacker cannot bypass protection by inflating tag count.
 pub(crate) fn is_system_owned_in_store_svc(
     svc: &mut cairn_svc::store_svc::StoreServiceClient,
     sys: &mut cairn_test::SystemRing,
     name: &str,
+    allow_stone_owner: bool,
 ) -> bool {
     if is_protected_system_store_object(name) {
         return true;
     }
-    let mut buf = [0u8; 4096];
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf: Vec<u8> = Vec::new();
     if let Some(id_str) = name.strip_prefix('#')
         && let Ok(id) = id_str.parse::<u64>()
     {
-        if let Ok(len) = svc.meta_by_id_raw(sys, id, &mut buf) {
-            let mut r = WireReader::new(&buf[..len]);
-            if let Some(hdr) = decode_obj_record_header(&mut r) {
+        let res = match svc.meta_by_id_raw(sys, id, &mut stack_buf) {
+            Err(errno::ERR_OVERFLOW) => {
+                heap_buf.resize(65536, 0);
+                svc.meta_by_id_raw(sys, id, &mut heap_buf).map(|len| (true, len))
+            }
+            Ok(len) => Ok((false, len)),
+            Err(e) => Err(e),
+        };
+        return match res {
+            Ok((use_heap, len)) => {
+                let slice = if use_heap {
+                    &heap_buf[..len]
+                } else {
+                    &stack_buf[..len]
+                };
+                let mut r = WireReader::new(slice);
+                let Some(hdr) = decode_obj_record_header(&mut r) else {
+                    return true;
+                };
                 if is_protected_system_store_object(hdr.name) {
                     return true;
                 }
                 for _ in 0..hdr.tag_count {
-                    if let Some((k, v)) = decode_kv_pair(&mut r) {
-                        if k == "owner" && is_system_owner_val(v) {
-                            return true;
-                        }
-                    } else {
-                        break;
+                    let Some((k, v)) = decode_kv_pair(&mut r) else {
+                        return true;
+                    };
+                    if k == "owner" && is_protected_owner_val(v, allow_stone_owner) {
+                        return true;
                     }
                 }
+                false
             }
-        }
-        return false;
+            Err(errno::ERR_OVERFLOW) => true,
+            Err(_) => false,
+        };
     }
-    if let Ok(len) = svc.query_raw(sys, &[("name", name)], &mut buf) {
-        let mut r = WireReader::new(&buf[..len]);
-        if let Some(count) = r.read_u16() {
+    let res = match svc.query_raw(sys, &[("name", name)], &mut stack_buf) {
+        Err(errno::ERR_OVERFLOW) => {
+            heap_buf.resize(65536, 0);
+            svc.query_raw(sys, &[("name", name)], &mut heap_buf)
+                .map(|len| (true, len))
+        }
+        Ok(len) => Ok((false, len)),
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok((use_heap, len)) => {
+            let slice = if use_heap {
+                &heap_buf[..len]
+            } else {
+                &stack_buf[..len]
+            };
+            let mut r = WireReader::new(slice);
+            let Some(count) = r.read_u16() else {
+                return true;
+            };
             for _ in 0..count {
                 let Some(hdr) = decode_obj_record_header(&mut r) else {
-                    break;
+                    return true;
                 };
                 let is_match = hdr.name == name;
                 for _ in 0..hdr.tag_count {
                     let Some((k, v)) = decode_kv_pair(&mut r) else {
-                        return false;
+                        return true;
                     };
-                    if is_match && k == "owner" && is_system_owner_val(v) {
+                    if is_match && k == "owner" && is_protected_owner_val(v, allow_stone_owner) {
                         return true;
                     }
                 }
             }
+            false
         }
+        Err(errno::ERR_OVERFLOW) => true,
+        Err(_) => false,
     }
-    false
 }
 
 /// Checks whether `name` (or `#<id>`) refers to a protected system object or any existing
-/// `owner=sys|system` object in an embedded `CairnStore`.
+/// protected-owner object in an embedded `CairnStore`.
 pub(crate) fn is_system_owned_in_embedded_store(
     store: &cairn_store::CairnStore<cairn_fs::VirtioBlkDriver>,
     name: &str,
+    allow_stone_owner: bool,
 ) -> bool {
     if is_protected_system_store_object(name) {
         return true;
@@ -137,7 +198,7 @@ pub(crate) fn is_system_owned_in_embedded_store(
             if meta
                 .tags
                 .iter()
-                .any(|t| t.key == "owner" && is_system_owner_val(&t.val))
+                .any(|t| t.key == "owner" && is_protected_owner_val(&t.val, allow_stone_owner))
             {
                 return true;
             }
@@ -148,7 +209,7 @@ pub(crate) fn is_system_owned_in_embedded_store(
         m.name() == Some(name)
             && m.tags
                 .iter()
-                .any(|t| t.key == "owner" && is_system_owner_val(&t.val))
+                .any(|t| t.key == "owner" && is_protected_owner_val(&t.val, allow_stone_owner))
     })
 }
 
@@ -225,10 +286,10 @@ impl InitShellHost {
         }
         if let Some((svc, _, _)) = self.store_svc.as_mut() {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            return is_system_owned_in_store_svc(svc, sys, name);
+            return is_system_owned_in_store_svc(svc, sys, name, false);
         }
         if let Some(store) = self.store.as_ref() {
-            return is_system_owned_in_embedded_store(store, name);
+            return is_system_owned_in_embedded_store(store, name, false);
         }
         false
     }

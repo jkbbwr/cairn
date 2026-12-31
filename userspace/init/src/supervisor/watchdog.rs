@@ -4,14 +4,20 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use cairn_sh::ShellHost;
-use cairn_std::{SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_svc::crash::crash_fault;
 use cairn_svc::log_svc::AuditKind;
 use cairn_test::{CapId, domain_state, sqe_inspect_domain};
 
 use super::RestartPolicy;
 use super::services::detach_usb_direct_client;
-use crate::proc_host::{INSPECT_QUERY_ENTRY_VA, compute_load_bias, inspect_domain_field};
+use crate::proc_host::{
+    INSPECT_QUERY_ENTRY_VA, INSPECT_QUERY_RING_ENTERS, compute_load_bias, inspect_domain_field,
+};
+
+/// Liveness watchdog timeout (`10 s`) before a silent `RUNNING`/`PARKED` desktop service
+/// (`fb-svc`, `usb-svc`, `hid-svc`) is treated as hung and forcibly restarted.
+const WATCHDOG_HANG_TIMEOUT_NS: u64 = 10_000_000_000;
 use crate::sh_host::InitShellHost;
 use crate::{
     AUDIO_SVC_RING_VA, BROKER_RING_VA, CAP_AUDIO_SVC_QUOTA, CAP_CRASH_SVC_QUOTA, CAP_DEV_SVC_QUOTA,
@@ -85,11 +91,86 @@ impl InitShellHost {
                     Err(_) => domain_state::EXITED,
                 }
             };
+
+            // Detect hung-but-alive desktop services via zero-IPC heartbeat mailbox
+            // (`fb-svc`, `usb-svc`) or kernel `ring_enters` progress (`hid-svc`).
+            let mut is_hung = false;
             if !policy.should_restart_for_state(state) {
-                continue;
+                if dead_cap != CapId::INVALID
+                    && (state == domain_state::RUNNING || state == domain_state::PARKED)
+                {
+                    let now_ns = self.monotonic_ns();
+                    if now_ns > 0 {
+                        let mb_hb = match alias.as_str() {
+                            "fb" | "fb-svc" => self
+                                .fb_svc
+                                .as_ref()
+                                .and_then(|(c, ..)| cairn_svc::lifecycle_mailbox_from_slab(c.slab()))
+                                .map(|m| m.heartbeat_ns())
+                                .unwrap_or(0),
+                            "usb" | "usb-svc" => self
+                                .usb_svc
+                                .as_ref()
+                                .and_then(|(c, ..)| cairn_svc::lifecycle_mailbox_from_slab(c.slab()))
+                                .map(|m| m.heartbeat_ns())
+                                .unwrap_or(0),
+                            _ => self
+                                .tracked
+                                .get(idx)
+                                .map(|d| d.lifecycle_mailbox_va)
+                                .filter(|&va| va != 0)
+                                .and_then(|va| {
+                                    // SAFETY: validated 64-byte-aligned `LifecycleMailbox` in slab.
+                                    let mb = unsafe { &*(va as *const cairn_svc::LifecycleMailbox) };
+                                    mb.is_valid().then(|| mb.heartbeat_ns())
+                                })
+                                .unwrap_or(0),
+                        };
+                        if mb_hb > 0
+                            && now_ns > mb_hb
+                            && now_ns.saturating_sub(mb_hb) >= WATCHDOG_HANG_TIMEOUT_NS
+                        {
+                            is_hung = true;
+                        } else if matches!(alias.as_str(), "hid" | "hid-svc") {
+                            let ring_enters = {
+                                let sys = self.sys.as_mut().expect("SystemRing missing");
+                                inspect_domain_field(
+                                    sys,
+                                    &mut self.next_ud,
+                                    dead_cap,
+                                    INSPECT_QUERY_RING_ENTERS,
+                                )
+                            };
+                            if let Some(entry) = self.tracked.get_mut(idx) {
+                                if entry.last_liveness_ns == 0
+                                    || ring_enters != entry.last_ring_enters
+                                {
+                                    entry.last_ring_enters = ring_enters;
+                                    entry.last_liveness_ns = now_ns;
+                                } else if now_ns.saturating_sub(entry.last_liveness_ns)
+                                    >= WATCHDOG_HANG_TIMEOUT_NS
+                                {
+                                    is_hung = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !is_hung {
+                    continue;
+                }
+                self.record_audit_event(
+                    AuditKind::ServiceRestart,
+                    &alias,
+                    &format!("'{alias}' unresponsive (no liveness progress for >=10s); forcing restart"),
+                );
+                self.write_str(&format!(
+                    "[supervisor] '{alias}' unresponsive (watchdog timeout) — forcing restart\r\n"
+                ));
             }
 
             if dead_cap != CapId::INVALID
+                && !is_hung
                 && state == domain_state::FAULTED
                 && alias != "crash"
                 && alias != "crash-svc"
@@ -322,6 +403,8 @@ impl InitShellHost {
                 entry.quota_cap = None;
                 entry.lifecycle_mailbox_va = 0;
                 entry.doorbell_cap = None;
+                entry.last_ring_enters = 0;
+                entry.last_liveness_ns = 0;
             }
 
             let attempt = restarts.saturating_add(1);
@@ -403,7 +486,19 @@ impl InitShellHost {
                                 let cfg = SpawnConfig::standalone(qslot, tier);
                                 let spawn_res = {
                                     let sys = self.sys.as_mut().expect("SystemRing missing");
-                                    spawn_elf_from_bytes(sys, &bytes, cfg, &mut self.next_ud)
+                                    let debug_name = alias.as_str();
+                                    spawn_elf_from_bytes_with_hook(
+                                        sys,
+                                        &bytes,
+                                        cfg,
+                                        &mut self.next_ud,
+                                        |sys, next_ud, dom_cap| {
+                                            crate::proc_host::set_domain_debug_name(
+                                                sys, next_ud, dom_cap, debug_name,
+                                            );
+                                            Ok(())
+                                        },
+                                    )
                                 };
                                 match spawn_res {
                                     Ok((cap, dom_id)) => Some((cap, dom_id, Some(qslot))),

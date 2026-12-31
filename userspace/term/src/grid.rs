@@ -5,6 +5,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -39,6 +40,18 @@ pub const DEFAULT_BG: u32 = 0x000F_172A;
 
 /// Cursor accent color (sky blue `0x0038_BDF8`).
 pub const CURSOR_COLOR: u32 = 0x0038_BDF8;
+
+/// Selected cell highlight background color (vivid cobalt blue `0x0025_63EB`).
+pub const SELECTION_BG: u32 = 0x0025_63EB;
+
+/// Selected cell highlight foreground color (crisp white `0x00F8_FAFC`).
+pub const SELECTION_FG: u32 = 0x00F8_FAFC;
+
+/// Scrollback indicator badge background color (amber `0x00F5_9E0B`).
+pub const SCROLL_BADGE_BG: u32 = 0x00F5_9E0B;
+
+/// Scrollback indicator badge foreground color (deep slate `0x000F_172A`).
+pub const SCROLL_BADGE_FG: u32 = 0x000F_172A;
 
 /// Standard 8-color ANSI palette (`30..=37` / `40..=47`).
 const ANSI_NORMAL: [u32; 8] = [
@@ -154,6 +167,8 @@ pub struct TermGrid {
     reverse: bool,
     ansi: AnsiState,
     dirty_rows: Vec<bool>,
+    sel_anchor: Option<(usize, usize)>,
+    sel_focus: Option<(usize, usize)>,
     alt_saved: Option<SavedScreen>,
     responses: Vec<u8>,
 }
@@ -188,6 +203,8 @@ impl TermGrid {
             reverse: false,
             ansi: AnsiState::Normal,
             dirty_rows: vec![true; rows],
+            sel_anchor: None,
+            sel_focus: None,
             alt_saved: None,
             responses: Vec::new(),
         }
@@ -247,8 +264,136 @@ impl TermGrid {
         self.prev_cursor_col = self.cursor_col;
         self.prev_cursor_visible = self.cursor_visible;
         self.prev_scroll_offset = self.scroll_offset;
+        self.sel_anchor = None;
+        self.sel_focus = None;
         self.dirty_rows = vec![true; new_rows];
         true
+    }
+
+    /// Maps window-local pixel coordinates `(x, y)` to a clamped viewport cell `(col, row)`.
+    #[inline]
+    pub fn pixel_to_cell(&self, x: i32, y: i32) -> (usize, usize) {
+        let col = ((x.max(0) as u32) / CELL_W) as usize;
+        let row = ((y.max(0) as u32) / CELL_H) as usize;
+        (col.min(self.cols - 1), row.min(self.rows - 1))
+    }
+
+    fn normalized_selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let (ac, ar) = self.sel_anchor?;
+        let (fc, fr) = self.sel_focus?;
+        let a = (ac.min(self.cols - 1), ar.min(self.rows - 1));
+        let f = (fc.min(self.cols - 1), fr.min(self.rows - 1));
+        if (a.1, a.0) <= (f.1, f.0) {
+            Some((a, f))
+        } else {
+            Some((f, a))
+        }
+    }
+
+    fn mark_selection_dirty(&mut self) {
+        if let Some(((_, sr), (_, er))) = self.normalized_selection() {
+            for r in sr..=er.min(self.rows - 1) {
+                self.dirty_rows[r] = true;
+            }
+        }
+    }
+
+    /// Starts a mouse selection anchored at visible viewport cell `(col, row)`.
+    pub fn start_selection(&mut self, col: usize, row: usize) {
+        self.mark_selection_dirty();
+        let col = col.min(self.cols - 1);
+        let row = row.min(self.rows - 1);
+        self.sel_anchor = Some((col, row));
+        self.sel_focus = Some((col, row));
+        self.mark_row_dirty(row);
+    }
+
+    /// Updates the active selection focus endpoint to visible viewport cell `(col, row)`.
+    pub fn update_selection(&mut self, col: usize, row: usize) {
+        let col = col.min(self.cols - 1);
+        let row = row.min(self.rows - 1);
+        if self.sel_anchor.is_none() {
+            self.start_selection(col, row);
+            return;
+        }
+        if self.sel_focus == Some((col, row)) {
+            return;
+        }
+        self.mark_selection_dirty();
+        self.sel_focus = Some((col, row));
+        self.mark_selection_dirty();
+    }
+
+    /// Selects the contiguous word (or single non-space punctuation glyph) at `(col, row)`.
+    /// Clicking on whitespace clears any existing selection.
+    pub fn select_word_at(&mut self, col: usize, row: usize) {
+        self.mark_selection_dirty();
+        let col = col.min(self.cols - 1);
+        let row = row.min(self.rows - 1);
+        let row_slice = self.visible_row(row);
+        let cell_ch = |c: usize| row_slice.get(c).map(|cell| cell.ch).unwrap_or(' ');
+        let ch = cell_ch(col);
+        if ch.is_whitespace() {
+            self.sel_anchor = None;
+            self.sel_focus = None;
+            return;
+        }
+        let (start_col, end_col) = if is_word_char(ch) {
+            let mut s = col;
+            while s > 0 && is_word_char(cell_ch(s - 1)) {
+                s -= 1;
+            }
+            let mut e = col;
+            while e + 1 < self.cols && is_word_char(cell_ch(e + 1)) {
+                e += 1;
+            }
+            (s, e)
+        } else {
+            (col, col)
+        };
+        self.sel_anchor = Some((start_col, row));
+        self.sel_focus = Some((end_col, row));
+        self.mark_row_dirty(row);
+    }
+
+    /// Clears the active text selection and marks previously highlighted rows dirty.
+    pub fn clear_selection(&mut self) {
+        if self.sel_anchor.is_some() || self.sel_focus.is_some() {
+            self.mark_selection_dirty();
+            self.sel_anchor = None;
+            self.sel_focus = None;
+        }
+    }
+
+    /// Returns `true` when an active text selection is present.
+    #[inline]
+    pub const fn has_selection(&self) -> bool {
+        self.sel_anchor.is_some() && self.sel_focus.is_some()
+    }
+
+    /// Extracts the currently selected text across viewport rows, trimming trailing spaces
+    /// per line and joining multiple lines with `\n`.
+    pub fn selected_text(&self) -> String {
+        let Some(((sc, sr), (ec, er))) = self.normalized_selection() else {
+            return String::new();
+        };
+        let mut out = String::new();
+        let mut line = String::new();
+        for r in sr..=er {
+            if r > sr {
+                out.push('\n');
+            }
+            line.clear();
+            let row_slice = self.visible_row(r);
+            let c_start = if r == sr { sc } else { 0 };
+            let c_end = if r == er { ec } else { self.cols - 1 };
+            for c in c_start..=c_end {
+                let ch = row_slice.get(c).map(|cell| cell.ch).unwrap_or(' ');
+                line.push(ch);
+            }
+            out.push_str(line.trim_end_matches(' '));
+        }
+        out
     }
 
     /// Reads the live cell at `(col, row)`, or `None` if out of bounds.
@@ -311,6 +456,8 @@ impl TermGrid {
             .min(self.scrollback.len());
         if next != self.scroll_offset {
             self.scroll_offset = next;
+            self.sel_anchor = None;
+            self.sel_focus = None;
             self.mark_all_dirty();
         }
     }
@@ -320,6 +467,8 @@ impl TermGrid {
         let next = self.scroll_offset.saturating_sub(lines);
         if next != self.scroll_offset {
             self.scroll_offset = next;
+            self.sel_anchor = None;
+            self.sel_focus = None;
             self.mark_all_dirty();
         }
     }
@@ -328,6 +477,8 @@ impl TermGrid {
     pub fn scroll_reset(&mut self) {
         if self.scroll_offset != 0 {
             self.scroll_offset = 0;
+            self.sel_anchor = None;
+            self.sel_focus = None;
             self.mark_all_dirty();
         }
     }
@@ -494,6 +645,8 @@ impl TermGrid {
         self.cursor_col = 0;
         self.cursor_row = 0;
         self.scroll_offset = 0;
+        self.sel_anchor = None;
+        self.sel_focus = None;
         self.mark_all_dirty();
     }
 
@@ -525,6 +678,8 @@ impl TermGrid {
         self.bold = saved.bold;
         self.reverse = saved.reverse;
         self.scroll_offset = saved.scroll_offset.min(self.scrollback.len());
+        self.sel_anchor = None;
+        self.sel_focus = None;
         self.mark_all_dirty();
     }
 
@@ -805,14 +960,16 @@ impl TermGrid {
         }
     }
 
-    /// Rasterizes all dirty rows (plus cursor changes) into `canvas` via `cairn_gpu::Canvas`,
-    /// returning the minimal [`DirtyRect`] covering modified pixels.
+    /// Rasterizes all dirty rows (plus cursor, selection, and scrollback indicator changes)
+    /// into `canvas` via `cairn_gpu::Canvas`, returning the minimal [`DirtyRect`] covering
+    /// modified pixels.
     pub fn render_to_canvas(&mut self, canvas: &mut Canvas<'_>) -> Option<DirtyRect> {
         canvas.clear_dirty();
+        let scroll_changed = self.prev_scroll_offset != self.scroll_offset;
         let cursor_changed = self.prev_cursor_row != self.cursor_row
             || self.prev_cursor_col != self.cursor_col
             || self.prev_cursor_visible != self.cursor_visible
-            || self.prev_scroll_offset != self.scroll_offset;
+            || scroll_changed;
         if cursor_changed {
             if self.prev_cursor_row < self.rows {
                 self.dirty_rows[self.prev_cursor_row] = true;
@@ -821,8 +978,13 @@ impl TermGrid {
                 self.dirty_rows[self.cursor_row] = true;
             }
         }
+        if scroll_changed && self.rows > 0 {
+            self.dirty_rows[0] = true;
+        }
 
         let all_dirty = self.dirty_rows.iter().all(|&d| d);
+        let row0_was_dirty = self.dirty_rows.first().copied().unwrap_or(false);
+        let norm_sel = self.normalized_selection();
         let default_cell = TermCell::default();
         for row in 0..self.rows {
             if !self.dirty_rows[row] {
@@ -830,23 +992,76 @@ impl TermGrid {
             }
             let py = (row as u32) * CELL_H;
             let row_slice = self.visible_row(row);
-            for col in 0..self.cols {
+            let cursor_in_row = self.cursor_visible
+                && self.scroll_offset == 0
+                && row == self.cursor_row;
+            let sel_cols = norm_sel.and_then(|((sc, sr), (ec, er))| {
+                if row < sr || row > er {
+                    None
+                } else if sr == er {
+                    Some((sc, ec))
+                } else if row == sr {
+                    Some((sc, self.cols - 1))
+                } else if row == er {
+                    Some((0, ec))
+                } else {
+                    Some((0, self.cols - 1))
+                }
+            });
+            let mut col = 0usize;
+            while col < self.cols {
                 let cell = row_slice.get(col).copied().unwrap_or(default_cell);
-                let px = (col as u32) * CELL_W;
-                let is_cursor = self.cursor_visible
-                    && self.scroll_offset == 0
-                    && row == self.cursor_row
-                    && col == self.cursor_col;
+                let is_cursor = cursor_in_row && col == self.cursor_col;
+                let is_selected = sel_cols.is_some_and(|(s, e)| col >= s && col <= e);
 
+                // Fast-path contiguous runs of blank cells sharing the same background color
+                // into a single `fill_rect` (avoids per-cell bitmap glyph rasterization and
+                // coalesces dirty-rect tracking for typical sparse terminal rows).
+                if !is_cursor && cell.ch == ' ' {
+                    let run_bg = if is_selected { SELECTION_BG } else { cell.bg };
+                    let run_start = col;
+                    col += 1;
+                    while col < self.cols {
+                        if cursor_in_row && col == self.cursor_col {
+                            break;
+                        }
+                        let next = row_slice.get(col).copied().unwrap_or(default_cell);
+                        let next_sel = sel_cols.is_some_and(|(s, e)| col >= s && col <= e);
+                        let next_bg = if next_sel { SELECTION_BG } else { next.bg };
+                        if next.ch != ' ' || next_bg != run_bg {
+                            break;
+                        }
+                        col += 1;
+                    }
+                    let px = (run_start as u32) * CELL_W;
+                    let run_w = ((col - run_start) as u32) * CELL_W;
+                    canvas.fill_rect(px, py, run_w, CELL_H, run_bg);
+                    continue;
+                }
+
+                let px = (col as u32) * CELL_W;
                 let (fg, bg) = if is_cursor {
                     (DEFAULT_BG, CURSOR_COLOR)
+                } else if is_selected {
+                    (SELECTION_FG, SELECTION_BG)
                 } else {
                     (cell.fg, cell.bg)
                 };
-
                 canvas.draw_char_8x16(px, py, cell.ch, fg, Some(bg));
+                col += 1;
             }
             self.dirty_rows[row] = false;
+        }
+
+        // Overlay compact `[+N]` scrollback badge in the top-right corner of row 0.
+        if self.scroll_offset > 0 && row0_was_dirty && self.rows > 0 {
+            let badge = format!("[+{}]", self.scroll_offset);
+            let badge_len = badge.len().min(self.cols);
+            let start_col = self.cols - badge_len;
+            for (i, ch) in badge.chars().take(badge_len).enumerate() {
+                let px = ((start_col + i) as u32) * CELL_W;
+                canvas.draw_char_8x16(px, 0, ch, SCROLL_BADGE_FG, Some(SCROLL_BADGE_BG));
+            }
         }
 
         if all_dirty {
@@ -866,6 +1081,11 @@ impl TermGrid {
         self.prev_scroll_offset = self.scroll_offset;
         canvas.take_dirty_rect()
     }
+}
+
+#[inline]
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/')
 }
 
 /// Parses `5;n` (256-color) or `2;r;g;b` (24-bit truecolor) following SGR `38` or `48`.
@@ -1038,5 +1258,140 @@ mod tests {
         let mut fb = vec![0u32; (pw as usize) * (ph as usize)];
         let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
         assert!(g.render_to_canvas(&mut canvas).is_some());
+    }
+
+    #[test]
+    fn selection_single_line_reverse_drag_and_multiline_trim() {
+        let mut g = TermGrid::with_size(24, 5);
+        g.write_str("hello world   \r\n");
+        g.write_str("second line\r\n");
+        g.write_str("third");
+
+        assert!(!g.has_selection());
+        assert_eq!(g.selected_text(), "");
+
+        // Forward single-line drag: "world"
+        g.start_selection(6, 0);
+        g.update_selection(10, 0);
+        assert!(g.has_selection());
+        assert_eq!(g.selected_text(), "world");
+
+        // Reverse drag on same line: right-to-left over "hello"
+        g.start_selection(4, 0);
+        g.update_selection(0, 0);
+        assert_eq!(g.selected_text(), "hello");
+
+        // Multi-line forward drag: trailing spaces trimmed per row, joined with '\n'
+        g.start_selection(6, 0);
+        g.update_selection(4, 2);
+        assert_eq!(g.selected_text(), "world\nsecond line\nthird");
+
+        // Reverse multi-line drag (bottom-to-top) produces identical text
+        g.start_selection(4, 2);
+        g.update_selection(6, 0);
+        assert_eq!(g.selected_text(), "world\nsecond line\nthird");
+
+        // Clear selection
+        g.clear_selection();
+        assert!(!g.has_selection());
+        assert_eq!(g.selected_text(), "");
+    }
+
+    #[test]
+    fn select_word_at_identifiers_paths_punctuation_and_whitespace() {
+        let mut g = TermGrid::with_size(40, 4);
+        g.write_str("cat /ext4/hello_world.txt, done!\r\n");
+
+        // Double-click inside path/identifier selects full token, excluding ','
+        g.select_word_at(12, 0);
+        assert!(g.has_selection());
+        assert_eq!(g.selected_text(), "/ext4/hello_world.txt");
+
+        // Double-click on 'done' excludes '!'
+        g.select_word_at(29, 0);
+        assert_eq!(g.selected_text(), "done");
+
+        // Double-click on single punctuation selects just that glyph
+        g.select_word_at(25, 0);
+        assert_eq!(g.selected_text(), ",");
+
+        // Double-click on whitespace clears selection
+        g.select_word_at(3, 0);
+        assert!(!g.has_selection());
+        assert_eq!(g.selected_text(), "");
+    }
+
+    #[test]
+    fn selection_highlight_and_scrollback_badge_render() {
+        let mut g = TermGrid::with_size(20, 4);
+        for i in 0..20u32 {
+            g.write_str(&format!("row-{i:02}\r\n"));
+        }
+
+        let (pw, ph) = g.pixel_size();
+        let mut fb = vec![0u32; (pw as usize) * (ph as usize)];
+
+        // Initial render clears dirty flags.
+        {
+            let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
+            assert!(g.render_to_canvas(&mut canvas).is_some());
+        }
+        // No dirty work on second frame.
+        {
+            let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
+            assert!(g.render_to_canvas(&mut canvas).is_none());
+        }
+
+        // Selecting row 1 marks row 1 dirty and paints SELECTION_BG pixels.
+        g.start_selection(0, 1);
+        g.update_selection(5, 1);
+        let dirty = {
+            let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
+            g.render_to_canvas(&mut canvas)
+        };
+        let rect = dirty.expect("selection must dirty affected rows");
+        assert_eq!(rect.y, CELL_H);
+        assert_eq!(rect.height, CELL_H);
+        let sel_bg_px = cairn_gpu::rgb_to_bgrx(SELECTION_BG);
+        let row1_slice = &fb[(CELL_H as usize * pw as usize)..((2 * CELL_H) as usize * pw as usize)];
+        assert!(row1_slice.contains(&sel_bg_px));
+
+        // Scroll up 12 lines -> clears selection and renders `[+12]` badge in top-right of row 0.
+        g.scroll_up(12);
+        assert!(!g.has_selection());
+        {
+            let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
+            assert!(g.render_to_canvas(&mut canvas).is_some());
+        }
+        // Badge "[+12]" is 5 chars wide at columns 15..20 on row 0.
+        let badge_bg_px = cairn_gpu::rgb_to_bgrx(SCROLL_BADGE_BG);
+        let badge_x = 15 * (CELL_W as usize);
+        let mut has_badge_bg = false;
+        for y in 0..(CELL_H as usize) {
+            for x in badge_x..(pw as usize) {
+                if fb[y * (pw as usize) + x] == badge_bg_px {
+                    has_badge_bg = true;
+                    break;
+                }
+            }
+        }
+        assert!(has_badge_bg, "expected scrollback badge background in top-right corner");
+
+        // Returning to live bottom clears row 0 and removes the badge.
+        g.scroll_reset();
+        {
+            let mut canvas = Canvas::new(pw, ph, pw, &mut fb);
+            assert!(g.render_to_canvas(&mut canvas).is_some());
+        }
+        let mut still_has_badge = false;
+        for y in 0..(CELL_H as usize) {
+            for x in badge_x..(pw as usize) {
+                if fb[y * (pw as usize) + x] == badge_bg_px {
+                    still_has_badge = true;
+                    break;
+                }
+            }
+        }
+        assert!(!still_has_badge, "scrollback badge must disappear when scroll_offset == 0");
     }
 }

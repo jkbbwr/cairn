@@ -5,7 +5,7 @@ use crate::rt::{read_vdso_mono_ns, vcore_monotonic_ns_syscall, vcore_sleep_ns, w
 /// Monotonic nanoseconds elapsed since kernel boot.
 ///
 /// Fast path reads the kernel-mapped read-only [`cairn_abi::ClockVdsoPage`] directly from
-/// hardware counters (~15 ns, zero syscalls, zero locks). Falls back to `OP_SYS_INFO(2)`
+/// hardware counters (lock-free, no syscalls). Falls back to `OP_SYS_INFO(2)`
 /// when the vDSO page is unmapped (e.g. `TrustTier::Untrusted` or host unit tests).
 #[inline]
 pub fn now_ns() -> u64 {

@@ -26,7 +26,7 @@ use crate::std_mod::{env, fs, store};
 /// Canonical resolved reference to either a mounted-filesystem path or a `cairn-store` object.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedRef {
-    /// Absolute path on a mounted filesystem (e.g. `"/ext4/song.wav"` or `"/host/doom.stone"`).
+    /// Absolute path on a mounted filesystem (e.g. `"/ext4/song.wav"` or `"/host/archive.stone"`).
     FsPath(String),
     /// Named object in `cairn-store`.
     StoreName(String),
@@ -452,7 +452,7 @@ mod tests {
     fn bare_name_resolves_fs_first_when_cwd_is_mounted_fs() {
         let host = seeded_host().with_env("CAIRN_CWD", "/host");
         with_mock_runtime(host, || {
-            // `net.conf` exists in BOTH `/host` and `cairn-store` -> `/host/net.conf` wins!
+            // `net.conf` exists in both `/host` and `cairn-store` -> `/host/net.conf` wins.
             assert_eq!(
                 resolve("net.conf").unwrap(),
                 ResolvedRef::FsPath(String::from("/host/net.conf"))
@@ -470,7 +470,7 @@ mod tests {
                 other => panic!("expected streaming File, got {other:?}"),
             }
 
-            // `hello-linux` is NOT in `/host` -> seamlessly falls back to `cairn-store`!
+            // `hello-linux` is not in `/host` -> falls back to `cairn-store`.
             assert_eq!(resolve("hello-linux").unwrap(), ResolvedRef::StoreId(14));
             assert_eq!(read_bytes("hello-linux").unwrap(), b"ELF-hello-linux");
 

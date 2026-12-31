@@ -2,24 +2,18 @@
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
-//! Cairn OS standalone `btop`/`htop`-style system monitor (`top.elf`).
+//! Cairn OS standalone `btop`/`htop`-style TUI system monitor (`top`).
 //!
-//! - Default / `--once` TUI mode: snapshots Ring-0's live `SystemTelemetryPage` via
-//!   `cairn::std::sys::telemetry()` and renders rounded Unicode panels, per-CPU load bars,
-//!   live CPU/SQPOLL sparklines, pause, refresh rate stepping, and keybindings help via
-//!   [`cairn_sh::TopState`].
-//! - `--gui` native framebuffer mode: connects to `fb-svc` (`cairn.fb.v1`) and renders a
-//!   native resizable `cairn-gpu` System Monitor window with per-CPU bars, rolling 60-sample
-//!   sparkline graph, RAM usage bar, and interactive domain telemetry table.
-
-mod gui;
+//! Snapshots Ring-0's live `SystemTelemetryPage` via `cairn::std::sys::telemetry()` and
+//! renders rounded Unicode panels, per-CPU load bars, live CPU/SQPOLL sparklines, pause,
+//! refresh rate stepping, and keybindings help via [`cairn_sh::TopState`].
 
 use cairn::prelude::*;
 use cairn::std::{env, io, sys, time};
 use cairn_sh::{ShellCpuStat, ShellDomainEntry, ShellSystemTelemetry, TopAction, TopState};
 
 const POLL_SLICE_MS: u64 = 25;
-const USAGE: &str = "usage: top [--gui | --once | -1 | -n]";
+const USAGE: &str = "usage: top [--once | -1 | -n]";
 
 fn fetch_shell_domains() -> Vec<ShellDomainEntry> {
     sys::domains()
@@ -80,10 +74,8 @@ fn to_shell_telemetry(t: &sys::SystemTelemetry) -> ShellSystemTelemetry {
 #[cairn::main]
 fn main() -> Result<()> {
     let mut single_shot = false;
-    let mut gui_mode = false;
     for arg in env::args() {
         match arg.as_str() {
-            "--gui" => gui_mode = true,
             "--once" | "-1" | "-n" => single_shot = true,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -91,10 +83,6 @@ fn main() -> Result<()> {
             }
             _ => {}
         }
-    }
-
-    if gui_mode {
-        return gui::run_gui();
     }
 
     if single_shot {
@@ -119,8 +107,13 @@ fn main() -> Result<()> {
             state.handle_byte(b'-', &[]);
         }
     }
+    let _ = io::write_raw(b"\x1b[?1049h");
     let mut raw = String::with_capacity(probe.cols * probe.rows + 1024);
-    let mut in_buf = [0u8; 32];
+    let mut in_buf = [0u8; 64];
+    let mut cpr_seq = [0u8; 32];
+    let mut cpr_len: usize = 0;
+    let mut in_cpr_esc = false;
+    let mut frame_count: u32 = 0;
 
     loop {
         if !state.paused {
@@ -128,6 +121,13 @@ fn main() -> Result<()> {
         }
         let domains = fetch_shell_domains();
         state.render(None, 0, &domains, &mut raw);
+
+        // Periodically query terminal geometry asynchronously so moving/resizing/maximizing
+        // the SAK console or terminal window reflows `top` live without flicker.
+        frame_count = frame_count.wrapping_add(1);
+        if env::is_interactive() && (frame_count & 1) == 0 {
+            raw.push_str("\x1b[s\x1b[999;999H\x1b[6n\x1b[u");
+        }
 
         if io::write_raw(io::to_crlf(&raw).as_bytes()).is_err() {
             break;
@@ -148,6 +148,74 @@ fn main() -> Result<()> {
                 && n > 0
             {
                 for &b in &in_buf[..n] {
+                    // Intercept asynchronous VT100 CPR replies (`\x1b[<rows>;<cols>R`) for live
+                    // resize while forwarding every other ESC/CSI sequence (arrows, PgUp/PgDn)
+                    // directly to `TopState::handle_byte`.
+                    if in_cpr_esc {
+                        if cpr_len == 0 && b == b'[' {
+                            cpr_seq[0] = b;
+                            cpr_len = 1;
+                            continue;
+                        } else if cpr_len > 0 && (b.is_ascii_digit() || b == b';') {
+                            if cpr_len < cpr_seq.len() {
+                                cpr_seq[cpr_len] = b;
+                                cpr_len += 1;
+                                continue;
+                            }
+                        } else if cpr_len > 1 && b == b'R' {
+                            if let Some((rows, cols)) = io::parse_cpr_response(&cpr_seq[1..cpr_len])
+                                && state.resize(cols, rows)
+                            {
+                                immediate_redraw = true;
+                            }
+                            in_cpr_esc = false;
+                            cpr_len = 0;
+                            continue;
+                        }
+                        // Not a CPR reply: replay buffered ESC + CSI prefix into `TopState`.
+                        in_cpr_esc = false;
+                        let mut replay = [0u8; 34];
+                        replay[0] = 0x1B;
+                        replay[1..1 + cpr_len].copy_from_slice(&cpr_seq[..cpr_len]);
+                        replay[1 + cpr_len] = b;
+                        let rlen = 2 + cpr_len;
+                        cpr_len = 0;
+                        for &rb in &replay[..rlen] {
+                            match state.handle_byte(rb, &domains) {
+                                TopAction::Exit => {
+                                    should_exit = true;
+                                    break;
+                                }
+                                TopAction::Continue { redraw } => {
+                                    immediate_redraw |= redraw;
+                                }
+                                TopAction::Revoke { cap_id, alias } => {
+                                    match sys::revoke_domain(cap_id) {
+                                        Ok(n) => {
+                                            state.status_notice = Some(format!(
+                                                "Revoked '{alias}' (@{}) — {n} CDT node(s) torn down",
+                                                cap_id.raw()
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            state.status_notice =
+                                                Some(format!("Revoke '{alias}' failed: {e}"));
+                                        }
+                                    }
+                                    immediate_redraw = true;
+                                }
+                            }
+                        }
+                        if should_exit {
+                            break;
+                        }
+                        continue;
+                    }
+                    if b == 0x1B {
+                        in_cpr_esc = true;
+                        cpr_len = 0;
+                        continue;
+                    }
                     match state.handle_byte(b, &domains) {
                         TopAction::Exit => {
                             should_exit = true;
@@ -194,6 +262,6 @@ fn main() -> Result<()> {
         }
     }
 
-    let _ = io::write_raw(b"\x1b[?25h\r\n");
+    let _ = io::write_raw(b"\x1b[?1049l\x1b[?25h\r\n");
     Ok(())
 }

@@ -9,7 +9,7 @@
  *   - `CAIRN_MAIN()` entry point in `.text._start` and clean `PROC_OP_EXIT(0)`
  */
 
-#include "cairn.hpp"
+#include <cairn.hpp>
 
 namespace {
 
@@ -50,7 +50,7 @@ private:
 
 } // namespace
 
-int cairn_main(int argc, const char **argv) {
+int main(int argc, char **argv) {
     const uint32_t dom = cairn::domain_id();
     const uint64_t now_ns = cairn::time::now_ns();
     const uint64_t unix_secs = cairn::time::wall_clock_unix_secs();
@@ -130,5 +130,3 @@ int cairn_main(int argc, const char **argv) {
     (void)cairn::io::flush();
     return 0;
 }
-
-CAIRN_MAIN()

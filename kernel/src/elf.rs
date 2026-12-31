@@ -120,8 +120,9 @@ fn vaddr_to_file_offset(
     Err(errno::ERR_INVAL)
 }
 
-/// Validates that an 8-byte relocation target `[r_offset, r_offset + 8)` lies within a
-/// non-executable (`!PF_X`) `PT_LOAD` segment so executable text pages are never patched.
+/// Validates that an 8-byte relocation target `[r_offset, r_offset + 8)` lies within at least
+/// one non-executable `PT_LOAD` segment and does NOT overlap ANY executable (`PF_X`) segment,
+/// so executable text pages are never patched even across overlapping `PT_LOAD` headers.
 fn validate_rela_target(
     elf_bytes: &[u8],
     phoff: usize,
@@ -130,6 +131,7 @@ fn validate_rela_target(
     r_offset: u64,
 ) -> Result<(), i64> {
     let r_end = r_offset.checked_add(8).ok_or(errno::ERR_INVAL)?;
+    let mut covered = false;
     for i in 0..phnum {
         let off = phoff
             .checked_add(i.checked_mul(phentsize).ok_or(errno::ERR_INVAL)?)
@@ -143,14 +145,15 @@ fn validate_rela_target(
             .p_vaddr
             .checked_add(phdr.p_memsz)
             .ok_or(errno::ERR_INVAL)?;
+        let overlaps = r_offset < seg_end && r_end > phdr.p_vaddr;
+        if overlaps && (phdr.p_flags & PF_X) != 0 {
+            return Err(errno::ERR_PERM);
+        }
         if r_offset >= phdr.p_vaddr && r_end <= seg_end {
-            if (phdr.p_flags & PF_X) != 0 {
-                return Err(errno::ERR_PERM);
-            }
-            return Ok(());
+            covered = true;
         }
     }
-    Err(errno::ERR_INVAL)
+    if covered { Ok(()) } else { Err(errno::ERR_INVAL) }
 }
 
 /// Writes `src` bytes directly into the physical page(s) mapped at `va` inside `vspace`
@@ -185,6 +188,15 @@ pub fn load_elf64(
     }
     let ehdr = unsafe { core::ptr::read_unaligned(elf_bytes.as_ptr() as *const Elf64Ehdr) };
     if ehdr.e_ident[0..4] != ELF_MAGIC || ehdr.e_ident[4] != ELFCLASS64 {
+        return Err(errno::ERR_INVAL);
+    }
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_EM: u16 = 183; // EM_AARCH64
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_EM: u16 = 62; // EM_X86_64
+    #[cfg(target_arch = "riscv64")]
+    const EXPECTED_EM: u16 = 243; // EM_RISCV
+    if ehdr.e_machine != EXPECTED_EM {
         return Err(errno::ERR_INVAL);
     }
 
@@ -270,6 +282,11 @@ pub fn load_elf64(
 
         let mut va = seg_start;
         while va < seg_end {
+            // Never allow a PT_LOAD segment to silently clobber an already-mapped page
+            // (overlapping PT_LOAD segments, user stack, bootstrap page, or SystemRing).
+            if vspace.translate(va).is_some() {
+                return Err(errno::ERR_BUSY);
+            }
             let page_pa = frame::alloc_frame().ok_or(errno::ERR_NOMEM)?;
             let page_ptr = frame::phys_to_virt(page_pa);
 
@@ -290,7 +307,10 @@ pub fn load_elf64(
                 }
             }
 
-            vspace.map_page(va, page_pa, flags)?;
+            if let Err(e) = vspace.map_page(va, page_pa, flags) {
+                frame::free_frame(page_pa);
+                return Err(e);
+            }
             owned_frames.push(page_pa);
             va += PAGE_SIZE as u64;
         }
@@ -357,5 +377,9 @@ pub fn load_elf64(
         }
     }
 
-    ehdr.e_entry.checked_add(bias).ok_or(errno::ERR_INVAL)
+    let entry = ehdr.e_entry.checked_add(bias).ok_or(errno::ERR_INVAL)?;
+    if entry < PAGE_SIZE as u64 || entry >= 0x0000_003F_FFFF_F000 {
+        return Err(errno::ERR_INVAL);
+    }
+    Ok(entry)
 }

@@ -43,12 +43,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap for WireGuard peer & session state.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Attach bootstrap SPSC service ring (pre-mapped or via CapId::BOOTSTRAP_ENDPOINT).
     let Some(mut server) = attach_bootstrap_or_endpoint(
         &boot,
         &mut sys,
@@ -59,7 +57,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 2);
     };
 
-    // 3. Map Ring-0 read-only ClockVdsoPage for zero-syscall timestamps & crypto hwcap.
     let mut clock = ClockVdso::map(&mut sys, &mut next_ud).with_fallback(1_000_000, 1_000);
     if let Some(hwcap) = clock.hwcap() {
         cairn_crypto::set_hwcap(hwcap);
@@ -67,7 +64,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut engine = WgServiceEngine::new();
 
-    // 4. Serve `cairn.wg.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     let is_admin = true;
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
@@ -119,7 +115,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         );
     }
 
-    // Belt-and-suspenders volatile zeroization of all key material before parking.
+    // Zeroize all key material before parking.
     engine.zeroize_all();
     RpcServer::shutdown_and_park(&mut sys, WG_SVC_SHUTDOWN_MARKER)
 }

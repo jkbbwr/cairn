@@ -2145,7 +2145,7 @@ mod tests {
         assert_ne!(opened.master_token, opened.slave_token);
         assert_eq!(tbl.active_count(), 1);
 
-        // Slave token CANNOT call RESIZE, MASTER_WRITE, MASTER_READ, or POST_INTERRUPT!
+        // Slave token cannot call RESIZE, MASTER_WRITE, MASTER_READ, or POST_INTERRUPT.
         assert_eq!(
             tbl.resize(opened.pty_id, opened.slave_token, 120, 40),
             Err(errno::ERR_PERM)
@@ -2164,7 +2164,7 @@ mod tests {
             Err(errno::ERR_PERM)
         );
 
-        // Master token CANNOT call SLAVE_WRITE or SLAVE_READ!
+        // Master token cannot call SLAVE_WRITE or SLAVE_READ.
         assert_eq!(
             tbl.slave_write(opened.pty_id, opened.master_token, b"out"),
             Err(errno::ERR_PERM)
@@ -2207,7 +2207,7 @@ mod tests {
             Ok(3)
         );
         assert_eq!(tbl.close(opened.pty_id, opened.master_token), Ok(()));
-        assert_eq!(tbl.active_count(), 1); // Still alive until slave closes!
+        assert_eq!(tbl.active_count(), 1); // Still alive until slave closes
 
         let n = tbl
             .slave_read(opened.pty_id, opened.slave_token, &mut scratch)
@@ -2223,7 +2223,7 @@ mod tests {
             Err(errno::ERR_REVOKED)
         );
 
-        // Slave closes -> pair reclaimed immediately!
+        // Slave closes -> pair reclaimed immediately.
         assert_eq!(tbl.close(opened.pty_id, opened.slave_token), Ok(()));
         assert_eq!(tbl.active_count(), 0);
         assert_eq!(

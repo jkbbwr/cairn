@@ -12,6 +12,7 @@
  * `_start` entry macros (`CAIRN_MAIN()`, `CAIRN_ENTRY()`).
  */
 
+#include <stdarg.h>
 #include "cairn.h"
 
 #if defined(__cplusplus)
@@ -37,6 +38,13 @@
 #  define CAIRN_MAYBE_UNUSED __attribute__((unused))
 #else
 #  define CAIRN_MAYBE_UNUSED
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define CAIRN_PRINTF_ATTR(fmt_idx, arg_idx) \
+       __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#  define CAIRN_PRINTF_ATTR(fmt_idx, arg_idx)
 #endif
 
 #if defined(__cplusplus)
@@ -89,6 +97,7 @@ int64_t  cairn_app_arg(size_t idx, char *buf, size_t cap);
 
 /* Returns 1 if launched with `CAIRN_LAUNCH_FLAG_INTERACTIVE`, else 0. */
 int32_t  cairn_app_is_interactive(void);
+uint32_t cairn_app_pid(void);
 
 /* Flushes stdout, sends `PROC_OP_EXIT` (when attached), and parks forever. */
 CAIRN_NORETURN void cairn_app_exit(int code);
@@ -108,6 +117,116 @@ int64_t  cairn_read(uint8_t *buf, size_t cap);
 
 /* Flushes any buffered stdout bytes. Returns 0 on success or negative errno. */
 int64_t  cairn_flush(void);
+
+/* -------------------------------------------------------------------------
+ * Native freestanding formatting (safe printf subset + typed buffer writer)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Safe, zero-libc `printf` subset (`%%`, `%c`, `%s`, `%.*s`, `%d`/`%i`, `%u`,
+ * `%x`/`%X`, `%p`, flags/width/precision/`l`/`ll`/`z`; `%n` intentionally omitted).
+ * Returns total formatted byte count (excluding NUL) or negative errno.
+ */
+int64_t  cairn_vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap);
+int64_t  cairn_snprintf(char *buf, size_t cap, const char *fmt, ...)
+    CAIRN_PRINTF_ATTR(3, 4);
+int64_t  cairn_vprintf(const char *fmt, va_list ap);
+int64_t  cairn_printf(const char *fmt, ...)
+    CAIRN_PRINTF_ATTR(1, 2);
+
+/* Fixed-capacity typed buffer writer for slice/binary/text building (zero varargs). */
+typedef struct cairn_buf {
+    char  *data;
+    size_t cap;
+    size_t len;
+} cairn_buf_t;
+
+CAIRN_MAYBE_UNUSED static inline cairn_buf_t cairn_buf_init(char *storage, size_t cap) {
+    cairn_buf_t b;
+    b.data = storage;
+    b.cap = cap;
+    b.len = 0U;
+    return b;
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_reset(cairn_buf_t *b) {
+    b->len = 0U;
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_char(cairn_buf_t *b, char ch) {
+    if (b->data != (char *)0 && b->len < b->cap) {
+        b->data[b->len++] = ch;
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_bytes(
+    cairn_buf_t *b, const void *ptr, size_t n) {
+    const char *src = (const char *)ptr;
+    if (src == (const char *)0 || b->data == (char *)0) {
+        return;
+    }
+    for (size_t i = 0U; i < n && b->len < b->cap; ++i) {
+        b->data[b->len++] = src[i];
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_str(cairn_buf_t *b, const char *s) {
+    if (s == (const char *)0 || b->data == (char *)0) {
+        return;
+    }
+    while (*s != '\0' && b->len < b->cap) {
+        b->data[b->len++] = *s++;
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_u64(cairn_buf_t *b, uint64_t val) {
+    char tmp[24];
+    size_t n = 0U;
+    if (val == 0U) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0U && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (val % 10U));
+            val /= 10U;
+        }
+    }
+    while (n > 0U && b->len < b->cap) {
+        b->data[b->len++] = tmp[--n];
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_i64(cairn_buf_t *b, int64_t val) {
+    if (val < 0) {
+        cairn_buf_push_char(b, '-');
+        cairn_buf_push_u64(b, (uint64_t)(-(val + 1)) + 1U);
+    } else {
+        cairn_buf_push_u64(b, (uint64_t)val);
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline void cairn_buf_push_hex(cairn_buf_t *b, uint64_t val) {
+    static const char HEX[] = "0123456789abcdef";
+    char tmp[16];
+    size_t n = 0U;
+    if (val == 0U) {
+        tmp[n++] = '0';
+    } else {
+        while (val > 0U && n < sizeof(tmp)) {
+            tmp[n++] = HEX[val & 0xFU];
+            val >>= 4U;
+        }
+    }
+    while (n > 0U && b->len < b->cap) {
+        b->data[b->len++] = tmp[--n];
+    }
+}
+
+CAIRN_MAYBE_UNUSED static inline int64_t cairn_buf_write_stdout(const cairn_buf_t *b) {
+    if (b->len == 0U) {
+        return 0;
+    }
+    return cairn_write((const uint8_t *)b->data, b->len);
+}
 
 /* -------------------------------------------------------------------------
  * Object store & filesystem access (`cairn.proc.v1`)
@@ -337,6 +456,9 @@ int64_t  cairn_env_set(const char *key_ptr, size_t key_len,
 /* Removes scoped environment variable `key` from this domain's effective environment. */
 int64_t  cairn_env_remove(const char *key_ptr, size_t key_len);
 
+/* Lists all active scoped environment pairs as NUL-terminated `"KEY=VAL\0"` entries. */
+int64_t  cairn_env_list(uint8_t *out_buf, size_t out_cap);
+
 /*
  * NUL-terminated C-string variant of `cairn_env_get`: reserves 1 byte for `'\0'`
  * whenever `out_buf != NULL`, returning `CAIRN_ERR_OVERFLOW` if `len + 1 > out_cap`.
@@ -419,11 +541,157 @@ int32_t  cairn_lifecycle_poll(void);
 int64_t  cairn_proc_run(const char *prog, const char *args_nul_sep, size_t args_len,
                         uint8_t *out_buf, size_t out_cap, int32_t *exit_code_out);
 
+/* -------------------------------------------------------------------------
+ * SAK Inbox permission & launch-attestation requests (ephemeral runtime
+ * grants or SAK-signed CapAttestations; apps never self-elevate)
+ * ------------------------------------------------------------------------- */
+
+#define CAIRN_PERM_CAP_FS_READ       1U
+#define CAIRN_PERM_CAP_FS_WRITE      2U
+#define CAIRN_PERM_CAP_NET_LISTEN    3U
+#define CAIRN_PERM_CAP_NET_OUTBOUND  4U
+#define CAIRN_PERM_CAP_STORE_READ    5U
+#define CAIRN_PERM_CAP_STORE_WRITE   6U
+#define CAIRN_PERM_CAP_VAULT_SIGN    7U
+#define CAIRN_PERM_CAP_DEVICE_ACCESS 8U
+#define CAIRN_PERM_CAP_SYSTEM_OP     9U
+#define CAIRN_PERM_CAP_ATTEST_BINARY 10U
+
+#define CAIRN_PERM_SCOPE_ONCE        1U
+#define CAIRN_PERM_SCOPE_THIS_RUN    2U
+
+#define CAIRN_PERM_PENDING           0
+#define CAIRN_PERM_APPROVED          1
+#define CAIRN_PERM_DENIED            2
+#define CAIRN_PERM_EXPIRED           3
+
+int64_t  cairn_perm_request(uint16_t cap_kind, uint8_t scope, const char *target,
+                            const char *reason, const uint8_t *binary_sha256_or_null);
+int64_t  cairn_perm_poll(uint64_t req_id);
+
+/* -------------------------------------------------------------------------
+ * Cairn-style concurrent child spawn & zero-copy SPSC IPC channel
+ * ------------------------------------------------------------------------- */
+
+#define CAIRN_IPC_WAIT_KILL     (1U << 0)
+#define CAIRN_IPC_WAIT_NONBLOCK (1U << 1)
+#define CAIRN_IPC_SLAB_SLOTS    16U
+
+typedef struct cairn_ipc_channel {
+    uint64_t ring_va;        /* Mapped SPSC peer ring + BufferSlab base VA */
+    uint32_t child_handle;   /* Supervisor child handle (parent side; 0 on child side) */
+    uint32_t peer_domain_id; /* Child domain ID (parent) or parent domain ID (child) */
+    uint32_t db_cap;         /* Peer wakeup Doorbell capability slot */
+    uint32_t ring_len;       /* SQ/CQ power-of-two capacity */
+    uint32_t slot_size;      /* Shared BufferSlab slot size in bytes (typically 4096) */
+    uint16_t slab_slot;      /* Shared BufferSlab capability slot */
+    uint16_t slab_gen;       /* Shared BufferSlab generation */
+    uint8_t  is_producer;    /* 1 = parent (producer), 0 = child (consumer) */
+    uint8_t  active;         /* 1 = open, 0 = closed */
+    uint16_t last_slot_idx;  /* Last received slab slot index (child side) */
+    uint16_t in_flight_mask; /* Bitmask of in-flight slab slots (0..15) */
+    uint16_t next_slot;      /* Round-robin slab slot cursor (0..15) */
+    uint64_t next_tag;       /* Monotonic request user_data counter (>= 1) */
+    uint64_t slot_tags[CAIRN_IPC_SLAB_SLOTS]; /* In-flight tag per slab slot */
+} cairn_ipc_channel_t;
+
+/*
+ * Spawns concurrent child domain `prog` via `cairn.proc.v1` (`PROC_SPAWN_IPC`) and
+ * attaches a direct zero-copy SPSC IPC ring + shared `BufferSlab` + `Doorbell` into
+ * `*out_ch`. Returns 0 on success or a negative Cairn error code.
+ */
+int64_t  cairn_ipc_spawn(const char *prog, const char *args_nul_sep, size_t args_len,
+                         cairn_ipc_channel_t *out_ch);
+
+/*
+ * Attaches a child domain to the parent<->child SPSC IPC ring provisioned at launch
+ * (`IPC_*` LaunchBlock properties). Returns 0 on success or negative errno.
+ */
+int64_t  cairn_ipc_attach_parent(cairn_ipc_channel_t *out_ch);
+
+/*
+ * Parent-side synchronous zero-copy RPC over `ch`: allocates a free slot across the
+ * shared `BufferSlab`, writes `req[0..req_len]`, rings the child's `Doorbell`, waits
+ * for the matching reply CQE, releases the slot, and copies up to `resp_cap` bytes
+ * into `resp`. Returns reply byte count (`>= 0`) or a negative Cairn error code.
+ */
+int64_t  cairn_ipc_call(cairn_ipc_channel_t *ch, uint16_t op,
+                        const uint8_t *req, size_t req_len,
+                        uint8_t *resp, size_t resp_cap);
+
+/*
+ * Parent-side non-blocking zero-copy send over `ch`: allocates a free slot across
+ * `BufferSlab` slots `0..15` (rotating round-robin), writes `req[0..req_len]`, pushes
+ * an SQE, and rings the child's `Doorbell`. Returns positive request tag (`>= 1`) on
+ * success, `CAIRN_ERR_AGAIN` if the SQ ring or all 16 slab slots are in flight, or
+ * another negative Cairn error code.
+ */
+int64_t  cairn_ipc_send(cairn_ipc_channel_t *ch, uint16_t op,
+                        const uint8_t *req, size_t req_len);
+
+/*
+ * Parent-side reply poll/wait over `ch`: waits up to `timeout_ms` (0 = non-blocking)
+ * for any reply CQE, releases its slab slot, writes its request tag to `*out_tag`
+ * (when non-NULL; set to 0 if no reply arrived), and copies up to `resp_cap` bytes
+ * into `resp`. Returns reply byte count (`>= 0`), `CAIRN_ERR_AGAIN` on timeout/empty,
+ * or a negative status/errno.
+ */
+int64_t  cairn_ipc_poll_reply(cairn_ipc_channel_t *ch, uint64_t *out_tag,
+                              uint8_t *resp, size_t resp_cap, uint32_t timeout_ms);
+
+/*
+ * Child-side receive over `ch`: waits up to `timeout_ms` (0 = non-blocking) for a
+ * parent SQE, copies up to `cap` payload bytes into `buf`, and writes `*out_op` and
+ * `*out_tag` when non-NULL. Returns payload byte length (`>= 0`), `CAIRN_ERR_AGAIN`
+ * on timeout, or another negative Cairn error code.
+ */
+int64_t  cairn_ipc_recv(cairn_ipc_channel_t *ch, uint16_t *out_op, uint64_t *out_tag,
+                        uint8_t *buf, size_t cap, uint32_t timeout_ms);
+
+/*
+ * Child-side reply to `tag` received from `cairn_ipc_recv`: writes `resp[0..resp_len]`
+ * into the shared `BufferSlab`, pushes a `Cqe`, and rings the parent's `Doorbell`.
+ * If `status < 0`, `status` is delivered as the CQE result; otherwise `resp_len` is.
+ * Returns 0 on success or a negative Cairn error code.
+ */
+int64_t  cairn_ipc_reply(cairn_ipc_channel_t *ch, uint64_t tag, int64_t status,
+                         const uint8_t *resp, size_t resp_len);
+
+/*
+ * Parent-side wait/reap for child domain `ch` (`flags`: 0, `CAIRN_IPC_WAIT_KILL`,
+ * or `CAIRN_IPC_WAIT_NONBLOCK`). Writes child exit code to `*exit_code_out` when
+ * non-NULL. Returns 0 on clean exit, 1 if the child faulted, or negative errno.
+ */
+int64_t  cairn_ipc_wait(cairn_ipc_channel_t *ch, uint32_t flags, int32_t *exit_code_out);
+
 /* Parks the calling VCore for at least `ns` nanoseconds. */
 void     cairn_sleep_ns(uint64_t ns);
 
 /* Parks the calling VCore for at least `ms` milliseconds. */
 void     cairn_sleep_ms(uint64_t ms);
+
+/* -------------------------------------------------------------------------
+ * Multi-VCore threads, hardware TLS slots & Ring-0 futex (`OP_FUTEX`)
+ * ------------------------------------------------------------------------- */
+
+/* Parks while `*addr == expected` for up to `timeout_ns` (0 = indefinite). */
+int32_t  cairn_futex_wait(const uint32_t *addr, uint32_t expected, uint64_t timeout_ns);
+
+/* Wakes up to `count` VCores parked on `addr`. Returns woken count. */
+uint32_t cairn_futex_wake(const uint32_t *addr, uint32_t count);
+
+/* Spawns an SMP VCore thread running `entry(arg)` on `stack_bytes` (0 = 64 KiB). */
+int64_t  cairn_thread_spawn(void (*entry)(uintptr_t), uintptr_t arg, size_t stack_bytes);
+
+/* Joins thread `handle` returned by `cairn_thread_spawn`, reclaiming VCore + stack. */
+int64_t  cairn_thread_join(uint64_t handle);
+
+/* Returns online CPU count (>= 1). */
+uint32_t cairn_thread_available_parallelism(void);
+
+/* Per-thread hardware TLS pointer slots (`key` in `0..128`). */
+void    *cairn_tls_get(size_t key);
+void     cairn_tls_set(size_t key, void *val);
 
 /* -------------------------------------------------------------------------
  * Native GUI framebuffer & compositor (`cairn.fb.v1`)

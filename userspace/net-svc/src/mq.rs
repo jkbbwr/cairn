@@ -1,8 +1,7 @@
 //! Multi-VCore VirtIO-Net Multiqueue (`VIRTIO_NET_F_MQ`) device adapter for `net-svc`.
 //!
 //! - On single-queue NICs (`active_queue_pairs() == 1`), [`NetSvcDevice::Single`] wraps
-//!   [`VirtioNetDriver`] directly with zero auxiliary VCores, zero SPSC ring allocations,
-//!   and zero per-packet atomic overhead.
+//!   [`VirtioNetDriver`] directly without auxiliary VCores or SPSC packet rings.
 //! - On multiqueue NICs (`active_queue_pairs() > 1`), [`NetSvcDevice::Multi`] splits the
 //!   NIC via [`VirtioNetDriver::split_queues`], keeps queue pair 0 on VCore 0, and spawns
 //!   dedicated auxiliary RX/TX worker VCore(s) via `OP_VCORE_CREATE` driving queue pairs
@@ -672,7 +671,7 @@ impl NetDevice for MqNetDevice {
 }
 
 /// Top-level `net-svc` hardware transport wrapping either single-queue [`VirtioNetDriver`]
-/// (zero overhead) or multi-VCore [`MqNetDevice`].
+/// or multi-VCore [`MqNetDevice`].
 pub enum NetSvcDevice {
     Single {
         driver: VirtioNetDriver,
@@ -683,7 +682,7 @@ pub enum NetSvcDevice {
 }
 
 impl NetSvcDevice {
-    /// Wraps `drv`, keeping zero-overhead single-queue mode when `drv.active_queue_pairs() <= 1`
+    /// Wraps `drv`, using direct single-queue mode when `drv.active_queue_pairs() <= 1`
     /// and launching dedicated auxiliary RX/TX worker VCore(s) via `OP_VCORE_CREATE` when
     /// `VIRTIO_NET_F_MQ` negotiated multiple queue pairs.
     pub fn from_driver(

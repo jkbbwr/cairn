@@ -1091,7 +1091,7 @@ pub fn with_net_direct<R>(
     PRIMARY_NET_CHANNEL.with_client(f)
 }
 
-/// Lock-free (~2 ns L1 cache) lookup of the shared [`NetReadinessPage`] for the calling VCore.
+/// Lock-free lookup of the shared [`NetReadinessPage`] for the calling VCore.
 #[inline]
 pub fn net_readiness() -> Option<&'static NetReadinessPage> {
     let va = if let Some(vc) = current_vcore_local()
@@ -1363,8 +1363,8 @@ where
         LIFECYCLE_MAILBOX_VA.store(mb_ptr as usize, Ordering::Release);
     }
 
-    // Map Ring-0's read-only Clock vDSO page once for ~15 ns zero-syscall `now_ns()`.
-    // Untrusted domains receive `ERR_PERM` and cleanly keep `CLOCK_VDSO_VA == 0`.
+    // Map Ring-0's read-only Clock vDSO page once for lock-free, syscall-free `now_ns()`.
+    // Untrusted domains receive `ERR_PERM` and keep `CLOCK_VDSO_VA == 0`.
     if let Ok(cqe) = sys.submit_sync(sqe_clock_vdso_map(0, 1))
         && cqe.result >= 0
     {

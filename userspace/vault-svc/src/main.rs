@@ -69,12 +69,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
 
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap for Argon2id memory blocks and vault key tables.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Enable hardware-accelerated AES-GCM / SHA-256 via ClockVdsoPage::hwcap if exposed.
     if let Some(hwcap) = ClockVdso::map(&mut sys, &mut next_ud).hwcap() {
         cairn_crypto::set_hwcap(hwcap);
     }
@@ -129,7 +127,7 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         },
     );
 
-    // Belt-and-suspenders volatile zeroization of all vault RAM before parking.
+    // Zeroize all vault key material before parking.
     state.engine.lock();
     RpcServer::shutdown_and_park(&mut sys, VAULT_SVC_SHUTDOWN_MARKER)
 }

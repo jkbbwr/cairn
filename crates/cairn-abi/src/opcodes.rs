@@ -169,6 +169,8 @@ pub mod opcode {
     pub const OP_VCORE_EXIT: u16 = 0x0045;
     pub const OP_VCORE_SET_TLS: u16 = 0x0046;
     pub const OP_VCORE_WAKE: u16 = 0x0047;
+    /// Sets a domain's kernel debug name (up to 24 ASCII bytes packed LE in `args[0..3]`).
+    pub const OP_DOMAIN_SET_NAME: u16 = 0x0048;
 
     // Hardware, IRQ & IOMMU DMA
     pub const OP_IOMMU_MAP: u16 = 0x0050;
@@ -206,6 +208,78 @@ pub mod opcode {
     pub const OP_BOOT_MODULE_MAP: u16 = 0x0075;
     /// Capability-gated (`SYSTEM_POWER`) intentional fatal panic trigger for testing CAIRN TOPPLED.
     pub const OP_DEBUG_TOPPLE: u16 = 0x007E;
+}
+
+/// Maximum byte length of a kernel domain debug name set via `OP_DOMAIN_SET_NAME`.
+pub const DOMAIN_DEBUG_NAME_MAX_LEN: usize = 24;
+
+/// Packs up to 24 printable ASCII bytes from `name` into 3 little-endian `u64` SQE args
+/// for zero-copy `OP_DOMAIN_SET_NAME`.
+///
+/// Stops at the first NUL byte (if any), truncates cleanly at 24 bytes, replaces
+/// non-printable ASCII bytes with `'?'`, and zero-pads unused trailing bytes.
+/// Returns `(args_0_to_2, byte_len)`.
+#[inline]
+pub const fn pack_domain_debug_name(name: &str) -> ([u64; 3], u8) {
+    let bytes = name.as_bytes();
+    let mut buf = [0u8; DOMAIN_DEBUG_NAME_MAX_LEN];
+    let mut len = 0usize;
+    while len < bytes.len() && len < DOMAIN_DEBUG_NAME_MAX_LEN {
+        let b = bytes[len];
+        if b == 0 {
+            break;
+        }
+        buf[len] = if b >= 0x20 && b <= 0x7E { b } else { b'?' };
+        len += 1;
+    }
+    let w0 = u64::from_le_bytes([
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+    ]);
+    let w1 = u64::from_le_bytes([
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]);
+    let w2 = u64::from_le_bytes([
+        buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+    ]);
+    ([w0, w1, w2], len as u8)
+}
+
+/// Unpacks a domain debug name from `OP_DOMAIN_SET_NAME` `args[0..3]` and optional
+/// `explicit_len` (when `0`, scans up to 24 bytes until the first NUL byte).
+///
+/// Guarantees every returned byte in `buf[..len]` is printable ASCII (`0x20..=0x7E`),
+/// replacing invalid bytes with `'?'`.
+#[inline]
+pub const fn unpack_domain_debug_name(args: [u64; 3], explicit_len: u8) -> ([u8; 24], u8) {
+    let b0 = args[0].to_le_bytes();
+    let b1 = args[1].to_le_bytes();
+    let b2 = args[2].to_le_bytes();
+    let mut raw = [0u8; DOMAIN_DEBUG_NAME_MAX_LEN];
+    let mut i = 0usize;
+    while i < 8 {
+        raw[i] = b0[i];
+        raw[8 + i] = b1[i];
+        raw[16 + i] = b2[i];
+        i += 1;
+    }
+    let limit = if explicit_len == 0 {
+        DOMAIN_DEBUG_NAME_MAX_LEN
+    } else if (explicit_len as usize) > DOMAIN_DEBUG_NAME_MAX_LEN {
+        DOMAIN_DEBUG_NAME_MAX_LEN
+    } else {
+        explicit_len as usize
+    };
+    let mut out = [0u8; DOMAIN_DEBUG_NAME_MAX_LEN];
+    let mut len = 0usize;
+    while len < limit {
+        let b = raw[len];
+        if b == 0 {
+            break;
+        }
+        out[len] = if b >= 0x20 && b <= 0x7E { b } else { b'?' };
+        len += 1;
+    }
+    (out, len as u8)
 }
 
 /// SQE flags.
@@ -297,6 +371,11 @@ pub mod syscall_reply {
     pub const RESUME_SET_TLS: u64 = 1;
     /// Terminate the trapped child domain cleanly with exit code `ret_val`.
     pub const TERMINATE: u64 = 2;
+    /// Clone the trapped source VCore's full register context into a `Created` destination
+    /// domain's VCore 0 (`args[1]` = destination domain CapId, `args[2]` = optional child SP
+    /// override or `0` to inherit), set child return register to `0`, and start it runnable.
+    /// The source VCore remains `SyscallTrapped` until a subsequent `RESUME` reply.
+    pub const CLONE_CONTEXT: u64 = 3;
 }
 
 /// Architecture identifiers stored in [`SyscallTrapFrame::arch_id`].
@@ -306,8 +385,17 @@ pub mod trap_arch {
     pub const RISCV64: u32 = 3;
 }
 
-/// Shared 1-page register snapshot mapped RW into the foreign-syscall supervisor by
-/// `OP_SYSCALL_TRAP_REGISTER` and populated by the microkernel on every trapped child syscall.
+/// Byte stride between per-VCore [`SyscallTrapFrame`] slots inside the 4 KiB trap frame page.
+/// 2 cache lines (128 bytes) per VCore avoids false sharing and fits all 32 VCores in one page.
+pub const SYSCALL_TRAP_FRAME_STRIDE: usize = 128;
+
+/// Maximum number of per-VCore [`SyscallTrapFrame`] slots inside one 4 KiB trap frame page.
+pub const SYSCALL_TRAP_FRAME_SLOTS: usize = crate::PAGE_SIZE / SYSCALL_TRAP_FRAME_STRIDE;
+
+/// Shared 1-page per-VCore register snapshot array mapped RW into the foreign-syscall supervisor by
+/// `OP_SYSCALL_TRAP_REGISTER`. Slot `vcore_id` (`0..SYSCALL_TRAP_FRAME_SLOTS`) lives at byte offset
+/// `vcore_id * SYSCALL_TRAP_FRAME_STRIDE`, and each `SYSCALL_TRAP` CQE carries `vcore_id` in
+/// `cqe.user_data`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyscallTrapFrame {
@@ -326,6 +414,9 @@ pub struct SyscallTrapFrame {
 const _: () = {
     assert!(core::mem::size_of::<SyscallTrapFrame>() == 104);
     assert!(core::mem::align_of::<SyscallTrapFrame>() == 8);
+    assert!(core::mem::size_of::<SyscallTrapFrame>() <= SYSCALL_TRAP_FRAME_STRIDE);
+    assert!(SYSCALL_TRAP_FRAME_SLOTS == 32);
+    assert!(SYSCALL_TRAP_FRAME_SLOTS * SYSCALL_TRAP_FRAME_STRIDE == crate::PAGE_SIZE);
 };
 
 /// Hardware IOMMU backend identifiers returned by `OP_IOMMU_DOMAIN_CREATE` (`Cqe.aux32`).
@@ -371,6 +462,51 @@ mod tests {
         assert_eq!(opcode::OP_VCORE_EXIT, 0x0045);
         assert_eq!(opcode::OP_VCORE_SET_TLS, 0x0046);
         assert_eq!(opcode::OP_VCORE_WAKE, 0x0047);
+        assert_eq!(opcode::OP_DOMAIN_SET_NAME, 0x0048);
+    }
+
+    #[test]
+    fn domain_debug_name_pack_unpack_roundtrip() {
+        // Empty string
+        let (w, len) = pack_domain_debug_name("");
+        assert_eq!(w, [0, 0, 0]);
+        assert_eq!(len, 0);
+        let (buf, ulen) = unpack_domain_debug_name(w, len);
+        assert_eq!(ulen, 0);
+        assert_eq!(&buf[..ulen as usize], b"");
+
+        // Short service name
+        let (w, len) = pack_domain_debug_name("fb-svc");
+        assert_eq!(len, 6);
+        let (buf, ulen) = unpack_domain_debug_name(w, len);
+        assert_eq!(ulen, 6);
+        assert_eq!(&buf[..ulen as usize], b"fb-svc");
+        // Zero explicit_len fallback reads NUL-terminated bytes cleanly
+        let (buf0, ulen0) = unpack_domain_debug_name(w, 0);
+        assert_eq!(ulen0, 6);
+        assert_eq!(&buf0[..ulen0 as usize], b"fb-svc");
+
+        // Exact 24-byte boundary and >24-byte truncation
+        let exact = "0123456789abcdefghijklmn";
+        assert_eq!(exact.len(), DOMAIN_DEBUG_NAME_MAX_LEN);
+        let (w, len) = pack_domain_debug_name(exact);
+        assert_eq!(len, 24);
+        let (buf, ulen) = unpack_domain_debug_name(w, len);
+        assert_eq!(ulen, 24);
+        assert_eq!(&buf[..24], exact.as_bytes());
+
+        let long = "0123456789abcdefghijklmnOPQRST";
+        let (w, len) = pack_domain_debug_name(long);
+        assert_eq!(len, 24);
+        let (buf, ulen) = unpack_domain_debug_name(w, 99);
+        assert_eq!(ulen, 24);
+        assert_eq!(&buf[..24], exact.as_bytes());
+
+        // Control chars and NUL bytes sanitized cleanly
+        let (w, len) = pack_domain_debug_name("hi\x1b!\0ignored");
+        assert_eq!(len, 4);
+        let (buf, ulen) = unpack_domain_debug_name(w, len);
+        assert_eq!(&buf[..ulen as usize], b"hi?!");
     }
 
     #[test]

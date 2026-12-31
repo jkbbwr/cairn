@@ -295,6 +295,24 @@ impl<M, const N: usize> ClientSlotTable<M, N> {
         all_empty
     }
 
+    /// Arms `SQ_NOTIFY_ON_EMPTY` on every active client ring except those matching `skip_client`.
+    #[inline]
+    pub fn arm_all_notify_and_check_empty_filtered(
+        &mut self,
+        mut skip_client: impl FnMut(&M) -> bool,
+    ) -> bool {
+        let mut all_empty = true;
+        for slot in self.slots.iter_mut().flatten() {
+            if skip_client(&slot.meta) {
+                continue;
+            }
+            if !slot.server.peer_mut().arm_notify_and_check_empty() {
+                all_empty = false;
+            }
+        }
+        all_empty
+    }
+
     /// Race-free multi-ring Dekker idle park: arms `SQ_NOTIFY_ON_EMPTY` on `primary` AND every
     /// active client ring, checks `active_bitmap`, and parks in `OP_WAIT_ANY(timeout_ns)`.
     #[inline]
@@ -306,8 +324,25 @@ impl<M, const N: usize> ClientSlotTable<M, N> {
         next_ud: &mut u64,
         timeout_ns: u64,
     ) -> bool {
+        self.park_with_wait_any_filtered(primary, sys, active_bitmap, next_ud, timeout_ns, |_| {
+            false
+        })
+    }
+
+    /// Like [`Self::park_with_wait_any`], skipping client slots for which `skip_client` returns
+    /// `true` (e.g. a stalled client whose CQ is full and backpressured).
+    #[inline]
+    pub fn park_with_wait_any_filtered(
+        &mut self,
+        primary: &mut RpcServer,
+        sys: &mut SystemRing,
+        active_bitmap: &ActiveBitmap,
+        next_ud: &mut u64,
+        timeout_ns: u64,
+        skip_client: impl FnMut(&M) -> bool,
+    ) -> bool {
         let primary_empty = primary.peer_mut().arm_notify_and_check_empty();
-        let clients_empty = self.arm_all_notify_and_check_empty();
+        let clients_empty = self.arm_all_notify_and_check_empty_filtered(skip_client);
         if primary_empty && clients_empty && !active_bitmap.any_pending(primary.watch_words()) {
             let _ = sys.park_until_wakeup(timeout_ns, bump_ud(next_ud));
             true

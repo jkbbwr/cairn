@@ -366,7 +366,7 @@ mod tests {
         assert_eq!(cqe.result, 17);
         assert_ne!(cqe.flags & cqe_flags::SLAB, 0);
         assert_eq!(cqe.slot_idx(), slot_idx);
-        // Slot is automatically reclaimed back into pool!
+        // Slot is automatically reclaimed back into pool.
         assert_eq!(pool.available_count(), 4);
         assert!(pool.is_available(slot_idx));
     }
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(dup.user_data, 2);
         assert_eq!(err, errno::ERR_DUP_SLOT);
         receiver.reject(&dup, err).unwrap();
-        // Original slot 1 must STILL be in-flight!
+        // Original slot 1 must remain in-flight.
         assert!(receiver.inflight().is_inflight(1));
 
         // Third SQE out-of-bounds is rejected with ERR_INVAL.
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn streaming_loopback_in_place_reply_and_slot_reuse() {
         let mut ring = LoopbackRing::new(4);
-        let mut backing = vec![0u8; 32 * 2]; // Only 2 slots for 20 messages!
+        let mut backing = vec![0u8; 32 * 2]; // 2 slots reused across 20 messages
         let view = unsafe { SlabView::new(backing.as_mut_ptr(), 1, 3, 32, 2) };
         let pool = SlabPool::new(view);
 
@@ -534,7 +534,7 @@ mod tests {
 
         let popped = sender.poll_completion().unwrap();
         assert_eq!(popped.user_data, 999);
-        // Slot 0 MUST remain unavailable while lease0 is still alive!
+        // Slot 0 must remain unavailable while lease0 is still alive.
         assert!(!pool.is_available(0));
         assert!(sender.try_acquire().is_none());
         lease0.as_mut_slice()[0] = 0xAB;

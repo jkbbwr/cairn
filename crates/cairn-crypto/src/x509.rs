@@ -1925,7 +1925,7 @@ mod tests {
                 .expect("valid cert chain");
         assert_eq!(parsed.spki, SubjectPublicKey::Ed25519(leaf_pk));
         assert!(parsed.matches_hostname("10.0.2.2"));
-        // SAN present -> CN fallback must NOT match!
+        // SAN present -> CN fallback must not match.
         assert!(!parsed.matches_hostname("unused-cn.example"));
 
         // 2. Wrong hostname -> ERR_PERM.
@@ -2543,7 +2543,7 @@ mod tests {
         )
         .expect("Root(pathLen=0) -> Leaf must succeed");
 
-        // Root(pathLen=0) -> Inter1 -> Leaf: 1 intermediate > 0 -> PathLenExceeded!
+        // Root(pathLen=0) -> Inter1 -> Leaf: 1 intermediate > 0 -> PathLenExceeded.
         let inter_under_plen0 = build_ed25519_cert_with_exts(
             4,
             "PLen0 Root CA",
@@ -2610,7 +2610,7 @@ mod tests {
         )
         .expect("Root(pathLen=1) -> Inter2(pathLen=0) -> Leaf must succeed");
 
-        // Root(pathLen=1) -> Inter2(pathLen=0) -> Inter1 -> Leaf: violates BOTH Inter2(0) and Root(1)!
+        // Root(pathLen=1) -> Inter2(pathLen=0) -> Inter1 -> Leaf: violates both Inter2(0) and Root(1).
         let inter1_under_inter2 = build_ed25519_cert_with_exts(
             8,
             "Inter2 CA",
@@ -2632,7 +2632,7 @@ mod tests {
             X509Error::PathLenExceeded
         );
 
-        // Root(pathLen=1) -> Inter2(no constraint) -> Inter1(no constraint) -> Leaf: 2 > Root(1) -> PathLenExceeded!
+        // Root(pathLen=1) -> Inter2(no constraint) -> Inter1(no constraint) -> Leaf: 2 > Root(1) -> PathLenExceeded.
         let inter2_unbounded = build_ed25519_cert_with_exts(
             9,
             "PLen1 Root CA",
@@ -2764,7 +2764,7 @@ mod tests {
             .verify_signature(&ca_cert.spki)
             .expect("self-signed RSA-2048 CA must verify");
 
-        // Verify full X.509 chain for RSASSA-PSS SHA-256 leaf cert!
+        // Verify full X.509 chain for RSASSA-PSS SHA-256 leaf cert.
         let verified_pss = verify_cert_chain_detailed(
             &[&leaf_pss_der],
             &[&ca_der],
@@ -2777,7 +2777,7 @@ mod tests {
             SignatureAlgorithm::RsaPssSha256 { salt_len: 32 }
         );
 
-        // Verify full X.509 chain for sha384WithRSAEncryption leaf cert!
+        // Verify full X.509 chain for sha384WithRSAEncryption leaf cert.
         let verified_384 = verify_cert_chain_detailed(
             &[&leaf_sha384_der],
             &[&ca_der],
@@ -2787,7 +2787,7 @@ mod tests {
         .expect("RSA-PKCS1-SHA384 leaf chain must verify");
         assert_eq!(verified_384.sig_alg, SignatureAlgorithm::RsaPkcs1Sha384);
 
-        // 1-bit tampered signature in leaf cert must fail verification!
+        // 1-bit tampered signature in leaf cert must fail verification.
         let mut tampered_pss = leaf_pss_der.clone();
         let last = tampered_pss.len() - 1;
         tampered_pss[last] ^= 0x01;

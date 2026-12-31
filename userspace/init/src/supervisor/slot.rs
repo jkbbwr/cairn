@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cairn_rt::RingProducer;
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_svc::audio::AudioServiceClient;
 use cairn_svc::crash::CrashServiceClient;
 use cairn_svc::dev::DevServiceClient;
@@ -236,6 +236,8 @@ impl InitShellHost {
             lifecycle_mailbox_va: 0,
             doorbell_cap: None,
             is_core_service: true,
+            last_ring_enters: 0,
+            last_liveness_ns: 0,
         });
     }
 
@@ -265,7 +267,8 @@ impl InitShellHost {
                 RING_CREATE_FLAG_RESET,
             )
         };
-        let (prod, slab, db_cap, ep_cap, ep_id, ring_len) = attach_res.ok()?;
+        let (prod, mut slab, db_cap, ep_cap, ep_id, ring_len) = attach_res.ok()?;
+        let _ = cairn_svc::init_lifecycle_mailbox_in_slab(&mut slab);
 
         let ud_qs = self.alloc_ud();
         if self
@@ -293,7 +296,17 @@ impl InitShellHost {
         };
         let spawn_res = {
             let sys = self.sys.as_mut().expect("SystemRing missing");
-            spawn_elf_from_bytes(sys, &elf_bytes, cfg, &mut self.next_ud)
+            let svc_name = desc.elf_name;
+            spawn_elf_from_bytes_with_hook(
+                sys,
+                &elf_bytes,
+                cfg,
+                &mut self.next_ud,
+                |sys, next_ud, dom_cap| {
+                    crate::proc_host::set_domain_debug_name(sys, next_ud, dom_cap, svc_name);
+                    Ok(())
+                },
+            )
         };
 
         if let Ok((dom_cap, dom_id)) = spawn_res {

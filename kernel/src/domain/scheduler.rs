@@ -1,6 +1,7 @@
 //! SMP VCore scheduling, dedicated `SQPOLL` core loop, timer/IRQ polling,
 //! lock-free idle fast-path dispatch, and userspace-kernel register context transfer.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -22,12 +23,15 @@ use crate::sqpoll;
 
 use super::state::{
     CONSOLE_OWNED_BY_USER, CORE_IDLE_DOMAIN, CORE_STATES, CPU_RUNQUEUES, DomainMemLock,
-    GLOBAL_DOORBELL_WAIT_ANY_COUNT, GLOBAL_PENDING_WAIT_ANY_COUNT, GLOBAL_QSBR_EPOCH,
-    GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE, LAST_HOUSEKEEP_NS,
-    PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, SCHED, SCHED_READY, SCHED_WAKE_SEQ,
-    SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, VCORE_FAST_DEAD,
-    VCORE_FAST_PARKED, VCORE_FAST_RUNNABLE, VCoreFastState, VCoreSchedHandle,
-    decrement_global_runnable, domain_meta,
+    EARLIEST_DMA_DRAIN_DEADLINE_NS, EARLIEST_ESCROW_EXPIRY_NS, GLOBAL_DOORBELL_WAIT_ANY_COUNT,
+    GLOBAL_IRQ_WAIT_ANY_COUNT, GLOBAL_PENDING_WAIT_ANY_COUNT, GLOBAL_QSBR_EPOCH,
+    GLOBAL_RUNNABLE_COUNT, HAS_CONSOLE_WAITERS, IDLE_SCHED_CORES, IPC_STATE, IRQ_STATE,
+    LAST_HOUSEKEEP_NS, PENDING_QSBR_RECLAIM, PENDING_WAIT_DEADLINES, Ring0WriterGuard, SCHED,
+    SCHED_READY,
+    SCHED_WAKE_SEQ, SHUTDOWN_PARKED_CPUS, SQPOLL_SLEEPING, SYSTEM_SHUTTING_DOWN, TIMER_STATE,
+    VCORE_FAST_DEAD, VCORE_FAST_PARKED, VCORE_FAST_RUNNABLE, VCoreFastState, VCoreSchedHandle,
+    decrement_global_runnable, domain_meta, register_futex_deadline, register_vcore_deadline,
+    sync_escrow_expiry_deadline,
 };
 
 /// Off-hot-path external IRQ / DMA housekeeping cadence (2 ms).
@@ -37,7 +41,7 @@ const USER_SLICE_NS: u64 = 4_000_000;
 /// Timeslice quantum for `Kernel` / `System` VCores before fair rotation (8 ms).
 const SYSTEM_SLICE_NS: u64 = 8_000_000;
 
-/// Count of live domains that have enabled zero-trap `SQPOLL`.
+/// Count of live domains with `SQPOLL` enabled.
 ///
 /// While `0`, Core 1 adaptively participates in `smp_vcore_scheduler_loop` so no physical
 /// core sits idle when no domain uses `SQPOLL`. As soon as any domain enables `SQPOLL`
@@ -91,10 +95,12 @@ fn park_if_shutting_down() {
     }
 }
 use super::{
-    CONSOLE_WRITE_FLAG_INLINE, DEFAULT_ESCROW_TTL_NS, FutexWaiter, IrqWatch, KernelRuntime,
-    MAX_ANON_RANGES, MAX_CONSOLE_RX_BUF, MAX_FUTEX_WAITERS, MAX_PENDING_WAIT_ANY, MAX_USER_VA_END,
-    PendingWaitAny, RESERVED_CTRL_CQ_HEADROOM, SQPOLL_IDLE_TIMEOUT_NS, SYS_PROD_VA, VCoreState,
-    VSpaceToken, WaitSource, complete_system_ring_wait_any_lockfree, enqueue_and_wake_slot,
+    CONSOLE_WRITE_FLAG_INLINE, DEFAULT_ESCROW_TTL_NS, DOMAIN_STATE_RUNNING, FutexWaiter, IrqWatch,
+    KernelRuntime, MAX_ANON_RANGES, MAX_CONSOLE_RX_BUF, MAX_FUTEX_WAITERS, MAX_PENDING_WAIT_ANY,
+    MAX_USER_VA_END, PendingWaitAny, RESERVED_CTRL_CQ_HEADROOM, SQPOLL_IDLE_TIMEOUT_NS,
+    SYS_PROD_VA, VCORE_WAKE_WATCH_IDX, VCoreState, VSpaceToken, WaitSource,
+    complete_system_ring_wait_any_lockfree, enqueue_and_wake_slot,
+    migrate_sqpoll_cpu_runqueue_lockfree, refresh_system_telemetry_if_due_lockfree,
     try_handle_demand_zero_fault, validate_user_va_range, wake_vcore_sched_if_parked,
 };
 use cairn_rt::USER_BOOTSTRAP_VA;
@@ -174,9 +180,10 @@ enum FastEnterOutcome {
 /// - Level 3 strict leaf locks (`IPC_STATE`, `CPU_RUNQUEUES`, or `VCoreFastState::sys_ring`,
 ///   never nested; caller's own `sys_ring` lock is NOT held while this function runs).
 fn try_fast_execute_sqe(
-    dom_mem: &DomainMemLock,
+    dom_mem: &Arc<DomainMemLock>,
     caller_sched: &Arc<VCoreSchedHandle>,
     caller_fast: &VCoreFastState,
+    local_ctx: &mut UserContext,
     sqe: Sqe,
 ) -> FastSqeResult {
     match sqe.opcode {
@@ -398,8 +405,85 @@ fn try_fast_execute_sqe(
             caller_fast.clear_pending_wakeup();
             caller_sched.lock().timer_deadline_ns = Some((deadline, sqe.user_data));
             caller_fast.pending_timer.store(true, Ordering::SeqCst);
-            PENDING_WAIT_DEADLINES.fetch_min(deadline, Ordering::AcqRel);
+            register_vcore_deadline(deadline, caller_sched);
             FastSqeResult::Deferred
+        }
+
+        opcode::OP_IRQ_ACK => {
+            let Some(hw_irq) = dom_mem.lookup_irq_cap(sqe.cap_or_grant) else {
+                return FastSqeResult::FallbackToSched;
+            };
+            IRQ_STATE.lock().pending_irqs.retain(|&irq| irq != hw_irq);
+            crate::arch::unmask_external_irq(hw_irq);
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::OK, 0))
+        }
+
+        opcode::OP_VCORE_SET_TLS => {
+            let tls_base = sqe.args[0];
+            if tls_base > MAX_USER_VA_END {
+                return FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::ERR_INVAL, 0));
+            }
+            local_ctx.set_tls(tls_base);
+            caller_sched.lock().ctx.set_tls(tls_base);
+            FastSqeResult::Completed(Cqe::simple(sqe.user_data, errno::OK, 0))
+        }
+
+        opcode::OP_VCORE_WAKE => {
+            let target_vcore = sqe.args[0] as usize;
+            let Some(target_sched) = dom_mem.lookup_vcore_handle(target_vcore) else {
+                return FastSqeResult::FallbackToSched;
+            };
+            let Some(ref target_fast) = target_sched.vcore_fast else {
+                return FastSqeResult::FallbackToSched;
+            };
+            if target_fast.state.load(Ordering::Acquire) == VCORE_FAST_DEAD {
+                return FastSqeResult::FallbackToSched;
+            }
+            let _ring0_guard = if target_vcore == 0 {
+                match Ring0WriterGuard::try_enter(dom_mem.domain_id) {
+                    Some(g) => Some(g),
+                    None => return FastSqeResult::FallbackToSched,
+                }
+            } else {
+                None
+            };
+            let transitioned = target_fast
+                .active_bitmap()
+                .mark_active(VCORE_WAKE_WATCH_IDX as usize);
+            target_fast.signal_wakeup(VCORE_WAKE_WATCH_IDX);
+            let mut watch_cqe_pushed = false;
+            if transitioned || target_fast.pending_wait_any_count.load(Ordering::Acquire) > 0 {
+                let mut ring = target_fast.lock_ring();
+                if ring.consumer.cq_free_slots() > RESERVED_CTRL_CQ_HEADROOM {
+                    let watch_cqe =
+                        Cqe::watch(VCORE_WAKE_WATCH_IDX as u64, errno::OK, 0, 0, 0);
+                    let _ = ring.consumer.push_cqe(watch_cqe);
+                    ring.consumer.flush_cq();
+                    watch_cqe_pushed = true;
+                }
+            }
+            fence(Ordering::SeqCst);
+            let mut all_waits_resolved = true;
+            if target_fast.pending_wait_any_count.load(Ordering::Acquire) > 0 {
+                all_waits_resolved = complete_system_ring_wait_any_lockfree(&target_sched);
+            }
+            fence(Ordering::SeqCst);
+            if target_fast.state.load(Ordering::Acquire) == VCORE_FAST_PARKED {
+                let _ = wake_vcore_sched_if_parked(&target_sched);
+            }
+            let cqe = Cqe::simple(sqe.user_data, errno::OK, 0);
+            if all_waits_resolved {
+                FastSqeResult::Completed(cqe)
+            } else {
+                FastSqeResult::CompletedNeedWake {
+                    cqe,
+                    target_domain_id: dom_mem.domain_id,
+                    target_vcore,
+                    watch_idx: VCORE_WAKE_WATCH_IDX,
+                    watch_gen: 0,
+                    watch_cqe_pushed,
+                }
+            }
         }
 
         opcode::OP_WAIT_ANY => {
@@ -465,7 +549,7 @@ fn try_fast_execute_sqe(
                 if ready_now {
                     return FastSqeResult::Completed(Cqe::simple(sqe.user_data, 1, 0));
                 }
-                PENDING_WAIT_DEADLINES.fetch_min(deadline_ns, Ordering::AcqRel);
+                register_vcore_deadline(deadline_ns, caller_sched);
                 return FastSqeResult::Deferred;
             }
             FastSqeResult::FallbackToSched
@@ -491,23 +575,39 @@ fn try_fast_execute_sqe(
                     if max_wake == 0 || dom_mem.futex_waiter_count() == 0 {
                         return FastSqeResult::Completed(Cqe::simple(sqe.user_data, 0, 0));
                     }
+                    let _ring0_guard = Ring0WriterGuard::try_enter(dom_mem.domain_id);
+                    let dom_sqpoll = _ring0_guard.is_none();
                     let mut woken_waiters: Vec<FutexWaiter> = Vec::new();
-                    let remaining = {
+                    let mut need_sched_fallback = false;
+                    {
                         let mut mem = dom_mem.lock();
-                        let mut i = 0usize;
-                        while i < mem.futex_waiters.len() && woken_waiters.len() < max_wake {
-                            if mem.futex_waiters[i].uaddr == uaddr {
-                                woken_waiters.push(mem.futex_waiters.remove(i));
-                            } else {
-                                i += 1;
+                        if dom_sqpoll
+                            && mem
+                                .futex_waiters
+                                .iter()
+                                .any(|w| w.uaddr == uaddr && w.vcore_idx == 0)
+                        {
+                            // VCore 0's SystemRing is owned by Core 1 SQPOLL: bail out BEFORE
+                            // removing any waiter so Level 1 `SCHED` delivers the wake cleanly.
+                            need_sched_fallback = true;
+                        } else {
+                            let mut i = 0usize;
+                            while i < mem.futex_waiters.len() && woken_waiters.len() < max_wake {
+                                if mem.futex_waiters[i].uaddr == uaddr {
+                                    woken_waiters.push(mem.futex_waiters.remove(i));
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if !woken_waiters.is_empty() {
+                                dom_mem.sync_futex_waiter_count(mem.futex_waiters.len());
                             }
                         }
-                        mem.futex_waiters.len()
-                    };
-                    let woken = woken_waiters.len() as i64;
-                    if woken > 0 {
-                        dom_mem.sync_futex_waiter_count(remaining);
                     }
+                    if need_sched_fallback {
+                        return FastSqeResult::FallbackToSched;
+                    }
+                    let woken = woken_waiters.len() as i64;
                     for w in woken_waiters {
                         if w.sched.dom_mem.is_dead() {
                             continue;
@@ -576,9 +676,7 @@ fn try_fast_execute_sqe(
                             ));
                         }
                         let deadline_ns = if timeout_ns > 0 {
-                            let dl = crate::arch::monotonic_ns().saturating_add(timeout_ns);
-                            PENDING_WAIT_DEADLINES.fetch_min(dl, Ordering::AcqRel);
-                            dl
+                            crate::arch::monotonic_ns().saturating_add(timeout_ns)
                         } else {
                             0
                         };
@@ -589,6 +687,10 @@ fn try_fast_execute_sqe(
                             deadline_ns,
                             sched: Arc::clone(caller_sched),
                         });
+                        drop(mem);
+                        if deadline_ns > 0 {
+                            register_futex_deadline(deadline_ns, dom_mem);
+                        }
                     }
                     caller_fast.clear_pending_wakeup();
                     FastSqeResult::Deferred
@@ -660,7 +762,7 @@ fn try_fast_execute_sqe(
             }
 
             // Dekker SeqCst post-check: complete any pure `SystemRing` `OP_WAIT_ANY` and wake
-            // any `Parked` target VCore directly via Level 2 `target_sched` — ZERO `SCHED.lock()`!
+            // any `Parked` target VCore directly via Level 2 `target_sched` without `SCHED`.
             fence(Ordering::SeqCst);
             let mut all_waits_resolved = true;
             if target_fast.pending_wait_any_count.load(Ordering::Acquire) > 0 {
@@ -701,12 +803,14 @@ fn try_fast_execute_sqe(
 /// without acquiring Level 1 [`SCHED`], switching `VSpace`, or flushing FPU/SIMD state.
 #[allow(clippy::too_many_arguments)]
 fn try_fast_ring_enter(
-    dom_mem: &DomainMemLock,
+    dom_mem: &Arc<DomainMemLock>,
     caller_sched: &Arc<VCoreSchedHandle>,
     vcore_fast: &VCoreFastState,
+    local_ctx: &mut UserContext,
     flags: u64,
     min_complete: u64,
     deadline_ns: u64,
+    now_ns: u64,
 ) -> FastEnterOutcome {
     struct FastEnterGuard<'a>(&'a VCoreFastState);
     impl Drop for FastEnterGuard<'_> {
@@ -723,26 +827,94 @@ fn try_fast_ring_enter(
         return FastEnterOutcome::Fallthrough { wake_target: None };
     }
 
+    let ts = dom_mem.coarsen_timestamp_ns(now_ns);
     let mut drained = false;
     let mut hit_slow = false;
     let mut wake_target: Option<FastWakeTarget> = None;
+    let mut sqe_count = 0u64;
+    let mut flight_buf = [cairn_abi::FlightRecord {
+        timestamp_ns: 0,
+        event_kind: 0,
+        domain_id: 0,
+        aux32: 0,
+        arg0: 0,
+        arg1: 0,
+    }; 32];
+    let mut flight_len = 0usize;
+
+    #[inline]
+    fn push_flight_rec(
+        dom_mem: &DomainMemLock,
+        buf: &mut [cairn_abi::FlightRecord; 32],
+        len: &mut usize,
+        rec: cairn_abi::FlightRecord,
+    ) {
+        if *len == buf.len() {
+            dom_mem.flight_page().record_batch(&buf[..*len]);
+            *len = 0;
+        }
+        buf[*len] = rec;
+        *len += 1;
+    }
 
     if (flags & enter_flags::SUBMIT) != 0 {
+        let meta = domain_meta(dom_id);
         loop {
             let next_sqe = {
                 let mut ring = vcore_fast.lock_ring();
-                if domain_meta(dom_id).is_none_or(|m| m.sqpoll_enabled.load(Ordering::Acquire)) {
+                if meta.is_none_or(|m| m.sqpoll_enabled.load(Ordering::Acquire)) {
                     hit_slow = true;
                     break;
                 }
-                ring.consumer.peek_sqe()
+                // Pure Level-0 burst fast path: drain consecutive `OP_NOP` SQEs under a
+                // single `vcore_fast.lock_ring()` acquisition (cuts 65 ring locks -> 1).
+                let mut last_nop_ud: Option<u64> = None;
+                let mut next_non_nop = None;
+                while let Some(sqe) = ring.consumer.peek_sqe() {
+                    if sqe.opcode == opcode::OP_NOP {
+                        drained = true;
+                        ring.consumer.advance_sq();
+                        let _ = ring
+                            .consumer
+                            .push_cqe(Cqe::simple(sqe.user_data, errno::OK, 0));
+                        last_nop_ud = Some(sqe.user_data);
+                        sqe_count += 1;
+                        push_flight_rec(
+                            dom_mem,
+                            &mut flight_buf,
+                            &mut flight_len,
+                            cairn_abi::FlightRecord {
+                                timestamp_ns: ts,
+                                event_kind: flight_event::SQE_EXEC,
+                                domain_id: dom_id as u16,
+                                aux32: opcode::OP_NOP as u32,
+                                arg0: sqe.user_data,
+                                arg1: errno::OK as u64,
+                            },
+                        );
+                    } else {
+                        next_non_nop = Some(sqe);
+                        break;
+                    }
+                }
+                if let Some(ud) = last_nop_ud {
+                    if let Some(m) = meta {
+                        m.last_nop_user_data.store(ud, Ordering::Relaxed);
+                    }
+                }
+                if next_non_nop.is_none() && drained {
+                    ring.consumer.commit_sq();
+                    ring.consumer.flush_cq();
+                    drained = false;
+                }
+                next_non_nop
             };
             let Some(sqe) = next_sqe else {
                 break;
             };
             let op = sqe.opcode;
             let ud = sqe.user_data;
-            match try_fast_execute_sqe(dom_mem, caller_sched, vcore_fast, sqe) {
+            match try_fast_execute_sqe(dom_mem, caller_sched, vcore_fast, local_ctx, sqe) {
                 FastSqeResult::Completed(cqe) => {
                     drained = true;
                     {
@@ -750,22 +922,19 @@ fn try_fast_ring_enter(
                         ring.consumer.advance_sq();
                         let _ = ring.consumer.push_cqe(cqe);
                     }
-                    dom_mem
-                        .telemetry()
-                        .sqes_processed
-                        .fetch_add(1, Ordering::Relaxed);
-                    if let Some(meta) = domain_meta(dom_id) {
-                        meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let ts = dom_mem.domain_timestamp_ns();
-                    emit_flight(
-                        dom_mem.flight_page(),
-                        ts,
-                        flight_event::SQE_EXEC,
-                        dom_id,
-                        op as u32,
-                        ud,
-                        cqe.result as u64,
+                    sqe_count += 1;
+                    push_flight_rec(
+                        dom_mem,
+                        &mut flight_buf,
+                        &mut flight_len,
+                        cairn_abi::FlightRecord {
+                            timestamp_ns: ts,
+                            event_kind: flight_event::SQE_EXEC,
+                            domain_id: dom_id as u16,
+                            aux32: op as u32,
+                            arg0: ud,
+                            arg1: cqe.result as u64,
+                        },
                     );
                 }
                 FastSqeResult::Deferred => {
@@ -774,22 +943,19 @@ fn try_fast_ring_enter(
                         let mut ring = vcore_fast.lock_ring();
                         ring.consumer.advance_sq();
                     }
-                    dom_mem
-                        .telemetry()
-                        .sqes_processed
-                        .fetch_add(1, Ordering::Relaxed);
-                    if let Some(meta) = domain_meta(dom_id) {
-                        meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let ts = dom_mem.domain_timestamp_ns();
-                    emit_flight(
-                        dom_mem.flight_page(),
-                        ts,
-                        flight_event::SQE_EXEC,
-                        dom_id,
-                        op as u32,
-                        ud,
-                        0,
+                    sqe_count += 1;
+                    push_flight_rec(
+                        dom_mem,
+                        &mut flight_buf,
+                        &mut flight_len,
+                        cairn_abi::FlightRecord {
+                            timestamp_ns: ts,
+                            event_kind: flight_event::SQE_EXEC,
+                            domain_id: dom_id as u16,
+                            aux32: op as u32,
+                            arg0: ud,
+                            arg1: 0,
+                        },
                     );
                 }
                 FastSqeResult::CompletedNeedWake {
@@ -806,22 +972,19 @@ fn try_fast_ring_enter(
                         ring.consumer.advance_sq();
                         let _ = ring.consumer.push_cqe(cqe);
                     }
-                    dom_mem
-                        .telemetry()
-                        .sqes_processed
-                        .fetch_add(1, Ordering::Relaxed);
-                    if let Some(meta) = domain_meta(dom_id) {
-                        meta.sqes_processed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let ts = dom_mem.domain_timestamp_ns();
-                    emit_flight(
-                        dom_mem.flight_page(),
-                        ts,
-                        flight_event::SQE_EXEC,
-                        dom_id,
-                        op as u32,
-                        ud,
-                        cqe.result as u64,
+                    sqe_count += 1;
+                    push_flight_rec(
+                        dom_mem,
+                        &mut flight_buf,
+                        &mut flight_len,
+                        cairn_abi::FlightRecord {
+                            timestamp_ns: ts,
+                            event_kind: flight_event::SQE_EXEC,
+                            domain_id: dom_id as u16,
+                            aux32: op as u32,
+                            arg0: ud,
+                            arg1: cqe.result as u64,
+                        },
                     );
                     wake_target = Some((
                         target_domain_id,
@@ -844,9 +1007,21 @@ fn try_fast_ring_enter(
             ring.consumer.commit_sq();
             ring.consumer.flush_cq();
         }
+        if sqe_count > 0 {
+            dom_mem
+                .telemetry()
+                .sqes_processed
+                .fetch_add(sqe_count, Ordering::Relaxed);
+            if let Some(m) = meta {
+                m.sqes_processed.fetch_add(sqe_count, Ordering::Relaxed);
+            }
+        }
     }
 
     if hit_slow {
+        if flight_len > 0 {
+            dom_mem.flight_page().record_batch(&flight_buf[..flight_len]);
+        }
         return FastEnterOutcome::Fallthrough { wake_target };
     }
 
@@ -862,7 +1037,7 @@ fn try_fast_ring_enter(
                     .active_bitmap()
                     .any_pending(vcore_fast.watch_word_limit()));
         if ready < min_complete && !bm_pending {
-            if deadline_ns > 0 && crate::arch::monotonic_ns() >= deadline_ns {
+            if deadline_ns > 0 && now_ns >= deadline_ns {
                 dom_mem
                     .telemetry()
                     .ring_enters
@@ -870,17 +1045,24 @@ fn try_fast_ring_enter(
                 if let Some(meta) = domain_meta(dom_id) {
                     meta.ring_enters.fetch_add(1, Ordering::Relaxed);
                 }
-                let ts = dom_mem.domain_timestamp_ns();
-                emit_flight(
-                    dom_mem.flight_page(),
-                    ts,
-                    flight_event::RING_ENTER,
-                    dom_id,
-                    flags as u32,
-                    min_complete,
-                    deadline_ns,
+                push_flight_rec(
+                    dom_mem,
+                    &mut flight_buf,
+                    &mut flight_len,
+                    cairn_abi::FlightRecord {
+                        timestamp_ns: ts,
+                        event_kind: flight_event::RING_ENTER,
+                        domain_id: dom_id as u16,
+                        aux32: flags as u32,
+                        arg0: min_complete,
+                        arg1: deadline_ns,
+                    },
                 );
+                dom_mem.flight_page().record_batch(&flight_buf[..flight_len]);
                 return FastEnterOutcome::TimedOut;
+            }
+            if flight_len > 0 {
+                dom_mem.flight_page().record_batch(&flight_buf[..flight_len]);
             }
             return FastEnterOutcome::NeedPark {
                 min_complete,
@@ -889,7 +1071,7 @@ fn try_fast_ring_enter(
         }
     }
 
-    // Entire `RingEnter` completed cleanly with zero `SCHED` lock acquisition!
+    // Entire `RingEnter` completed without acquiring `SCHED`.
     dom_mem
         .telemetry()
         .ring_enters
@@ -897,16 +1079,20 @@ fn try_fast_ring_enter(
     if let Some(meta) = domain_meta(dom_id) {
         meta.ring_enters.fetch_add(1, Ordering::Relaxed);
     }
-    let ts = dom_mem.domain_timestamp_ns();
-    emit_flight(
-        dom_mem.flight_page(),
-        ts,
-        flight_event::RING_ENTER,
-        dom_id,
-        flags as u32,
-        min_complete,
-        deadline_ns,
+    push_flight_rec(
+        dom_mem,
+        &mut flight_buf,
+        &mut flight_len,
+        cairn_abi::FlightRecord {
+            timestamp_ns: ts,
+            event_kind: flight_event::RING_ENTER,
+            domain_id: dom_id as u16,
+            aux32: flags as u32,
+            arg0: min_complete,
+            arg1: deadline_ns,
+        },
     );
+    dom_mem.flight_page().record_batch(&flight_buf[..flight_len]);
     FastEnterOutcome::Resumed
 }
 
@@ -965,8 +1151,7 @@ pub(super) fn nudge_idle_scheduler_core_prefer_if_sleeping(
         {
             pref
         } else {
-            // Round-robin across idle SMP cores instead of always hammering CPU 0
-            // (`mask.trailing_zeros()`), spreading periodic wakeups evenly across cores.
+            // Round-robin across idle SMP cores to spread periodic wakeups evenly.
             let start = (NEXT_IDLE_WAKE_CPU.fetch_add(1, Ordering::Relaxed) as usize) % MAX_CPUS;
             let upper = mask >> start;
             if upper != 0 {
@@ -1007,15 +1192,8 @@ fn check_lockfree_work(cpu_idx: usize) -> Option<IdleWakeReason> {
         return Some(IdleWakeReason::Runnable);
     }
     let deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
-    if deadline != u64::MAX {
-        let now = crate::arch::monotonic_ns();
-        if now >= deadline
-            && PENDING_WAIT_DEADLINES
-                .compare_exchange(deadline, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            return Some(IdleWakeReason::Deadline);
-        }
+    if deadline != u64::MAX && crate::arch::monotonic_ns() >= deadline {
+        return Some(IdleWakeReason::Deadline);
     }
     if let Some(hw_irq) = crate::arch::pop_pending_external_irq() {
         return Some(IdleWakeReason::ExternalIrq(hw_irq));
@@ -1053,15 +1231,8 @@ fn check_dekker_before_sleep(
         return Some(IdleWakeReason::Runnable);
     }
     let deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
-    if deadline != u64::MAX {
-        let now = crate::arch::monotonic_ns();
-        if now >= deadline
-            && PENDING_WAIT_DEADLINES
-                .compare_exchange(deadline, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            return Some(IdleWakeReason::Deadline);
-        }
+    if deadline != u64::MAX && crate::arch::monotonic_ns() >= deadline {
+        return Some(IdleWakeReason::Deadline);
     }
     if let Some(hw_irq) = crate::arch::pop_pending_external_irq() {
         return Some(IdleWakeReason::ExternalIrq(hw_irq));
@@ -1074,18 +1245,352 @@ fn check_dekker_before_sleep(
     None
 }
 
+/// Zero-`SCHED` hardware external IRQ delivery.
+///
+/// Records `hw_irq` in Level 3 [`IRQ_STATE`], delivers watch CQEs + `ActiveBitmap` bits +
+/// `OP_WAIT_ANY(SELF_SYSTEM_RING)` completions + parked-VCore wakeups directly through
+/// Level 2 [`VCoreSchedHandle`] and Level 3 [`VCoreFastState::sys_ring`].
+///
+/// Returns `Ok(true)` if completely handled with zero `SCHED` lock acquisition,
+/// `Ok(false)` if watch CQEs were delivered but a complex `OP_WAIT_ANY` (e.g. direct
+/// `WaitSource::Irq`) requires Level 1 `SCHED` `poll_all_wait_any()`, or `Err(hw_irq)` if a
+/// target watcher has `SQPOLL` enabled and must be delivered under `SCHED`.
+fn deliver_external_irq_lockfree(hw_irq: u32) -> Result<bool, u32> {
+    let watchers: Vec<IrqWatch> = {
+        let mut irq_state = IRQ_STATE.lock();
+        if !irq_state.pending_irqs.contains(&hw_irq) {
+            irq_state.pending_irqs.push(hw_irq);
+        }
+        irq_state
+            .watches
+            .iter()
+            .filter(|w| w.hw_irq == hw_irq)
+            .cloned()
+            .collect()
+    };
+
+    // Acquire VCore 0 SQPOLL writer guards for ALL live watchers upfront so we never
+    // partially deliver an IRQ to some watchers and then bail out to `SCHED` (duplicating CQEs).
+    let mut guards: Vec<Option<Ring0WriterGuard>> = Vec::with_capacity(watchers.len());
+    for w in &watchers {
+        if !w.target_sched.dom_mem.is_dead()
+            && w.target_fast.state.load(Ordering::Acquire) != VCORE_FAST_DEAD
+        {
+            match Ring0WriterGuard::try_enter(w.domain_id) {
+                Some(g) => guards.push(Some(g)),
+                None => return Err(hw_irq),
+            }
+        } else {
+            guards.push(None);
+        }
+    }
+
+    let mut all_resolved = true;
+    for (w, _guard) in watchers.into_iter().zip(guards.into_iter()) {
+        if w.target_sched.dom_mem.is_dead()
+            || w.target_fast.state.load(Ordering::Acquire) == VCORE_FAST_DEAD
+        {
+            continue;
+        }
+        w.target_fast
+            .active_bitmap()
+            .mark_active(w.watch_idx as usize);
+        w.target_fast.signal_wakeup(w.watch_idx);
+        {
+            let mut ring = w.target_fast.lock_ring();
+            let cqe = Cqe::watch(
+                w.user_data,
+                hw_irq as i64,
+                cqe_flags::MORE,
+                w.watch_idx / 64,
+                w.watch_gen,
+            );
+            let _ = ring.consumer.push_cqe(cqe);
+            ring.consumer.flush_cq();
+        }
+        fence(Ordering::SeqCst);
+        if w.target_fast.pending_wait_any_count.load(Ordering::Acquire) > 0
+            && !complete_system_ring_wait_any_lockfree(&w.target_sched)
+        {
+            all_resolved = false;
+        }
+        fence(Ordering::SeqCst);
+        if w.target_fast.state.load(Ordering::Acquire) == VCORE_FAST_PARKED {
+            let _ = wake_vcore_sched_if_parked(&w.target_sched);
+        }
+    }
+
+    Ok(all_resolved && GLOBAL_IRQ_WAIT_ANY_COUNT.load(Ordering::Acquire) == 0)
+}
+
+/// Drains all queued hardware external IRQs without acquiring Level 1 [`SCHED`].
+///
+/// Returns `(fully_handled, deferred_sqpoll_irq)`:
+/// - `fully_handled == true`: zero `SCHED` work required.
+/// - `fully_handled == false`: caller must run `rt.poll_all_wait_any()` (and deliver
+///   `deferred_sqpoll_irq` if `Some`) under `SCHED.lock()`.
+fn drain_external_irqs_lockfree() -> (bool, Option<u32>) {
+    let mut fully_handled = true;
+    while let Some(hw_irq) = crate::arch::pop_pending_external_irq() {
+        match deliver_external_irq_lockfree(hw_irq) {
+            Ok(true) => {}
+            Ok(false) => fully_handled = false,
+            Err(sqpoll_irq) => return (false, Some(sqpoll_irq)),
+        }
+    }
+    (fully_handled, None)
+}
+
+/// Zero-`SCHED` tickless timer, `OP_WAIT_ANY`, `Parked`, and `OP_FUTEX` deadline expiration.
+///
+/// Lock order strictly respected:
+/// 1. Level 3 [`TIMER_STATE`] -> drain expired handles & recompute `PENDING_WAIT_DEADLINES` -> DROP.
+/// 2. Level 2 `VCoreSchedHandle` / `DomainMemLock` -> clear expired entries -> DROP.
+/// 3. Level 3 `VCoreFastState::sys_ring` / `CPU_RUNQUEUES` / `TIMER_STATE` (re-arm) -> DROP.
+///
+/// Returns `true` if ALL expired deadlines were resolved without Level 1 [`SCHED`]; returns
+/// `false` only if an IOMMU DMA drain, escrow grant TTL, `WaitSource::OtherDomain` wait, or
+/// `SQPOLL`-enabled timer expired and needs Level 1 `SCHED`.
+fn poll_timers_and_deadlines_lockfree(now_ns: u64) -> bool {
+    let (exp_vcores, exp_futexes) = TIMER_STATE.lock().drain_expired(now_ns);
+    let mut need_sched = now_ns >= EARLIEST_DMA_DRAIN_DEADLINE_NS.load(Ordering::Acquire)
+        || now_ns >= EARLIEST_ESCROW_EXPIRY_NS.load(Ordering::Acquire);
+
+    for handle in exp_vcores {
+        if handle.dom_mem.is_dead() {
+            continue;
+        }
+        let _ring0_guard = if handle.vcore_idx == 0 {
+            Ring0WriterGuard::try_enter(handle.dom_id)
+        } else {
+            None
+        };
+        let sqpoll_now = handle.vcore_idx == 0 && _ring0_guard.is_none();
+
+        let mut rearm_dl: u64 = u64::MAX;
+        let mut expired_timer_ud: Option<u64> = None;
+        let mut expired_waits: Vec<Cqe> = Vec::new();
+        let mut park_timed_out = false;
+        let mut need_enqueue_park = false;
+
+        {
+            let mut st = handle.lock();
+            if st.dead {
+                continue;
+            }
+            if let Some((dl, ud)) = st.timer_deadline_ns {
+                if now_ns >= dl {
+                    if sqpoll_now {
+                        need_sched = true;
+                    } else {
+                        st.timer_deadline_ns = None;
+                        if let Some(ref vf) = handle.vcore_fast {
+                            vf.pending_timer.store(false, Ordering::SeqCst);
+                        }
+                        expired_timer_ud = Some(ud);
+                    }
+                } else {
+                    rearm_dl = rearm_dl.min(dl);
+                }
+            }
+
+            if !st.pending_wait_any.is_empty() {
+                let mut removed_total = 0u32;
+                let mut removed_db = 0u32;
+                let mut removed_irq = 0u32;
+                let mut i = 0usize;
+                while i < st.pending_wait_any.len() {
+                    let w = st.pending_wait_any[i];
+                    if w.deadline_ns > 0 && now_ns >= w.deadline_ns {
+                        let has_other_domain = w
+                            .sources
+                            .iter()
+                            .any(|s| matches!(s, WaitSource::OtherDomain(_)));
+                        if has_other_domain || sqpoll_now {
+                            need_sched = true;
+                            i += 1;
+                            continue;
+                        }
+                        if expired_waits.len() < MAX_PENDING_WAIT_ANY {
+                            st.pending_wait_any.remove(i);
+                            removed_total += 1;
+                            if w.sources.iter().any(|s| {
+                                matches!(s, WaitSource::Doorbell(_) | WaitSource::CapEndpoint(_))
+                            }) {
+                                removed_db += 1;
+                            }
+                            if w.sources.iter().any(|s| matches!(s, WaitSource::Irq(_))) {
+                                removed_irq += 1;
+                            }
+                            expired_waits.push(Cqe::simple(w.user_data, errno::ERR_TIMEOUT, 0));
+                            continue;
+                        }
+                    } else if w.deadline_ns > 0 {
+                        rearm_dl = rearm_dl.min(w.deadline_ns);
+                    }
+                    i += 1;
+                }
+                if removed_total > 0 {
+                    let rem_len = st.pending_wait_any.len() as u32;
+                    GLOBAL_PENDING_WAIT_ANY_COUNT.fetch_sub(removed_total, Ordering::AcqRel);
+                    if removed_db > 0 {
+                        GLOBAL_DOORBELL_WAIT_ANY_COUNT.fetch_sub(removed_db, Ordering::AcqRel);
+                    }
+                    if removed_irq > 0 {
+                        GLOBAL_IRQ_WAIT_ANY_COUNT.fetch_sub(removed_irq, Ordering::AcqRel);
+                    }
+                    if let Some(ref vf) = handle.vcore_fast {
+                        vf.pending_wait_any_count.store(rem_len, Ordering::Release);
+                    }
+                }
+            }
+
+            if let VCoreState::Parked { deadline_ns, .. } = st.state {
+                if deadline_ns > 0 {
+                    if now_ns >= deadline_ns {
+                        st.state = VCoreState::Runnable;
+                        if let Some(ref vf) = handle.vcore_fast {
+                            vf.state.store(VCORE_FAST_RUNNABLE, Ordering::SeqCst);
+                        }
+                        st.ctx.set_return(errno::ERR_TIMEOUT);
+                        park_timed_out = true;
+                        need_enqueue_park = st.running_on.is_none() && st.queued_on.is_none();
+                    } else {
+                        rearm_dl = rearm_dl.min(deadline_ns);
+                    }
+                }
+            }
+        }
+
+        if expired_timer_ud.is_some() || !expired_waits.is_empty() {
+            if let Some(ref vf) = handle.vcore_fast {
+                if vf.state.load(Ordering::Acquire) != VCORE_FAST_DEAD {
+                    {
+                        let mut ring = vf.lock_ring();
+                        if let Some(ud) = expired_timer_ud {
+                            let ts = handle.dom_mem.domain_timestamp_ns();
+                            let _ = ring.consumer.push_cqe(Cqe {
+                                user_data: ud,
+                                result: errno::OK,
+                                flags: 0,
+                                aux32: 0,
+                                aux64: ts,
+                            });
+                        }
+                        for cqe in &expired_waits {
+                            let _ = ring.consumer.push_cqe(*cqe);
+                        }
+                        ring.consumer.flush_cq();
+                    }
+                    if expired_timer_ud.is_some()
+                        && vf.pending_wait_any_count.load(Ordering::Acquire) > 0
+                        && !complete_system_ring_wait_any_lockfree(&handle)
+                    {
+                        need_sched = true;
+                    }
+                }
+            }
+            let _ = wake_vcore_sched_if_parked(&handle);
+        }
+
+        if park_timed_out {
+            if let Some(meta) = domain_meta(handle.dom_id) {
+                let _ = meta.state.compare_exchange(
+                    super::DOMAIN_STATE_PARKED as u8,
+                    DOMAIN_STATE_RUNNING as u8,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+            }
+            if need_enqueue_park {
+                enqueue_and_wake_slot(&handle);
+            }
+        }
+
+        if rearm_dl != u64::MAX && !handle.dom_mem.is_dead() {
+            register_vcore_deadline(rearm_dl, &handle);
+        }
+    }
+
+    for dom_mem in exp_futexes {
+        if dom_mem.is_dead() {
+            continue;
+        }
+        let _ring0_guard = Ring0WriterGuard::try_enter(dom_mem.domain_id);
+        let dom_sqpoll = _ring0_guard.is_none();
+        let mut expired_waiters: Vec<FutexWaiter> = Vec::new();
+        let mut rearm_dl: u64 = u64::MAX;
+        {
+            let mut mem = dom_mem.lock();
+            if mem.dead {
+                continue;
+            }
+            let mut i = 0usize;
+            while i < mem.futex_waiters.len() {
+                let dl = mem.futex_waiters[i].deadline_ns;
+                if dl > 0 && now_ns >= dl {
+                    if dom_sqpoll && mem.futex_waiters[i].vcore_idx == 0 {
+                        // Never touch VCore 0's SystemRing while Core 1 SQPOLL owns it;
+                        // leave waiter in place for Level 1 `SCHED` `poll_domain_futex_timeouts`.
+                        need_sched = true;
+                        i += 1;
+                    } else {
+                        expired_waiters.push(mem.futex_waiters.remove(i));
+                    }
+                } else {
+                    if dl > 0 {
+                        rearm_dl = rearm_dl.min(dl);
+                    }
+                    i += 1;
+                }
+            }
+            if !expired_waiters.is_empty() {
+                dom_mem.sync_futex_waiter_count(mem.futex_waiters.len());
+            }
+        }
+        if !expired_waiters.is_empty() {
+            for w in expired_waiters {
+                if w.sched.dom_mem.is_dead() {
+                    continue;
+                }
+                if let Some(ref wf) = w.sched.vcore_fast {
+                    if wf.state.load(Ordering::Acquire) == VCORE_FAST_DEAD {
+                        continue;
+                    }
+                    {
+                        let mut ring = wf.lock_ring();
+                        let _ = ring
+                            .consumer
+                            .push_cqe(Cqe::simple(w.user_data, errno::ERR_TIMEOUT, 0));
+                        ring.consumer.flush_cq();
+                    }
+                    let _ = wake_vcore_sched_if_parked(&w.sched);
+                }
+            }
+        }
+        if rearm_dl != u64::MAX && !dom_mem.is_dead() {
+            register_futex_deadline(rearm_dl, &dom_mem);
+        }
+    }
+
+    !need_sched
+}
+
 impl KernelRuntime {
     pub(super) fn deliver_external_irq(&mut self, hw_irq: u32) -> bool {
         let mut woke_any = false;
-        if !self.pending_irqs.contains(&hw_irq) {
-            self.pending_irqs.push(hw_irq);
-        }
-        let watchers: Vec<IrqWatch> = self
-            .irq_watches
-            .iter()
-            .copied()
-            .filter(|w| w.hw_irq == hw_irq)
-            .collect();
+        let watchers: Vec<IrqWatch> = {
+            let mut irq_state = IRQ_STATE.lock();
+            if !irq_state.pending_irqs.contains(&hw_irq) {
+                irq_state.pending_irqs.push(hw_irq);
+            }
+            irq_state
+                .watches
+                .iter()
+                .filter(|w| w.hw_irq == hw_irq)
+                .cloned()
+                .collect()
+        };
         for w in watchers {
             if let Some(tidx) = self.find_domain_idx(w.domain_id) {
                 if self.domains[tidx].is_dead() {
@@ -1133,8 +1638,10 @@ impl KernelRuntime {
         let _ = self.escrow.purge_expired(now);
         if self.escrow.is_empty() {
             self.earliest_escrow_expiry_ns = u64::MAX;
+            sync_escrow_expiry_deadline(u64::MAX);
         } else if now >= self.earliest_escrow_expiry_ns {
             self.earliest_escrow_expiry_ns = now.saturating_add(DEFAULT_ESCROW_TTL_NS);
+            sync_escrow_expiry_deadline(self.earliest_escrow_expiry_ns);
         }
         for idx in 0..self.domains.len() {
             if self.domains[idx].is_dead() {
@@ -1145,19 +1652,16 @@ impl KernelRuntime {
                 if self.domains[idx].vcores[vidx].state() == VCoreState::Dead {
                     continue;
                 }
-                if let Some((dl, ud)) = self.domains[idx].vcores[vidx].timer_deadline() {
-                    if now >= dl {
-                        self.domains[idx].vcores[vidx].set_timer_deadline(None);
-                        let ts = self.domain_timestamp_ns(idx);
-                        let cqe = Cqe {
-                            user_data: ud,
-                            result: errno::OK,
-                            flags: 0,
-                            aux32: 0,
-                            aux64: ts,
-                        };
-                        self.push_system_cqe_vcore(idx, vidx, cqe);
-                    }
+                if let Some(ud) = self.domains[idx].vcores[vidx].take_expired_timer(now) {
+                    let ts = self.domain_timestamp_ns(idx);
+                    let cqe = Cqe {
+                        user_data: ud,
+                        result: errno::OK,
+                        flags: 0,
+                        aux32: 0,
+                        aux64: ts,
+                    };
+                    self.push_system_cqe_vcore(idx, vidx, cqe);
                 }
                 if self.domains[idx].vcores[vidx].has_pending_wait_any() {
                     let _ = self.poll_vcore_wait_any(idx, vidx, now);
@@ -1169,17 +1673,10 @@ impl KernelRuntime {
             let mut woke_timeout = false;
             let vcount = self.domains[idx].vcores.len();
             for vidx in 0..vcount {
-                let timed_out = matches!(
-                    self.domains[idx].vcores[vidx].state(),
-                    VCoreState::Parked { deadline_ns, .. } if deadline_ns > 0 && now >= deadline_ns
-                );
-                if timed_out {
-                    self.domains[idx].vcores[vidx].set_state(VCoreState::Runnable);
-                    self.domains[idx].vcores[vidx]
-                        .lock_sched()
-                        .ctx
-                        .set_return(errno::ERR_TIMEOUT);
-                    self.enqueue_and_wake(idx, vidx);
+                if let Some(need_enqueue) = self.domains[idx].vcores[vidx].try_timeout_parked(now) {
+                    if need_enqueue {
+                        self.enqueue_and_wake(idx, vidx);
+                    }
                     woke_timeout = true;
                 }
             }
@@ -1190,10 +1687,15 @@ impl KernelRuntime {
     }
 
     /// Selects the next runnable, unowned VCore for `cpu_id` via the lock-free per-CPU
-    /// runqueue + work-stealing picker (zero `SCHED` lock dependency).
+    /// runqueue + work-stealing picker (zero `SCHED` lock dependency), writing its context
+    /// directly into `out_ctx` (zero stack `UserContext` copies).
     #[inline]
-    pub(super) fn pick_next_vcore(&mut self, cpu_id: u32) -> Option<(PickedVCore, UserContext)> {
-        pick_next_vcore_lockfree(cpu_id)
+    pub(super) fn pick_next_vcore(
+        &mut self,
+        cpu_id: u32,
+        out_ctx: &mut UserContext,
+    ) -> Option<PickedVCore> {
+        pick_next_vcore_lockfree(cpu_id, out_ctx)
     }
 }
 
@@ -1207,14 +1709,15 @@ impl KernelRuntime {
 ///    and **DROP** Level 3.
 /// 2. Acquire Level 2 `candidate.lock()` to verify `!dead && Runnable && running_on.is_none()
 ///    && queued_on == Some(q_cpu) && !dom_mem.is_dead()`, atomically claim `running_on = Some(cpu_id)`,
-///    and clone `UserContext`.
+///    and copy `UserContext` directly into `out_ctx`.
 fn pop_eligible_from_queue_lockfree<F>(
     q_cpu: usize,
     cpu_id: u32,
     use_try_lock: bool,
     require_smt_isolated: bool,
     is_smt_isolated: &F,
-) -> Option<(PickedVCore, UserContext)>
+    out_ctx: &mut UserContext,
+) -> Option<PickedVCore>
 where
     F: Fn(TrustTier) -> bool,
 {
@@ -1268,22 +1771,27 @@ where
             drop(st);
             continue;
         }
+        let cpu_idx = (cpu_id as usize).min(MAX_CPUS - 1);
+        CORE_STATES[cpu_idx]
+            .need_resched
+            .store(false, Ordering::Release);
         st.queued_on = None;
         st.running_on = Some(cpu_id);
         st.last_cpu = Some(cpu_id);
         st.slice_used_ns = 0;
-        let ctx = st.ctx.clone();
-        drop(st);
-
-        let cpu_idx = (cpu_id as usize).min(MAX_CPUS - 1);
+        out_ctx.clone_from(&st.ctx);
         CORE_STATES[cpu_idx].set_running(candidate.dom_id, candidate.tier);
-        return Some((PickedVCore::from_handle(candidate), ctx));
+        drop(st);
+        return Some(PickedVCore::from_handle(candidate));
     }
 }
 
 /// Zero-`SCHED` per-CPU runqueue picker with cache-local pop, non-blocking `try_lock()`
 /// busiest-first work-stealing, and starvation-free SMT-relaxed fallback.
-pub(super) fn pick_next_vcore_lockfree(cpu_id: u32) -> Option<(PickedVCore, UserContext)> {
+pub(super) fn pick_next_vcore_lockfree(
+    cpu_id: u32,
+    out_ctx: &mut UserContext,
+) -> Option<PickedVCore> {
     if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
@@ -1300,22 +1808,27 @@ pub(super) fn pick_next_vcore_lockfree(cpu_id: u32) -> Option<(PickedVCore, User
         }
     };
 
-    // 1. O(1) local runqueue pop (warm L1/L2 cache affinity) with SMT trust-tier isolation.
+    // Local runqueue pop (warm L1/L2 cache affinity) with SMT trust-tier isolation.
     if CORE_STATES[cpu_idx]
         .local_runnable_hint
         .load(Ordering::Acquire)
         > 0
     {
-        if let Some(picked) =
-            pop_eligible_from_queue_lockfree(cpu_idx, cpu_id, false, true, &is_smt_isolated)
-        {
+        if let Some(picked) = pop_eligible_from_queue_lockfree(
+            cpu_idx,
+            cpu_id,
+            false,
+            true,
+            &is_smt_isolated,
+            out_ctx,
+        ) {
             return Some(picked);
         }
     }
 
-    // 2. O(MAX_CPUS) lock-free candidate discovery + busiest-first work-stealing:
-    //    first pass uses non-blocking `try_lock()` to avoid spin contention on hot remote
-    //    queues; second pass falls back to `lock()` if work still remains so no core idles.
+    // Lock-free candidate discovery + busiest-first work-stealing:
+    // first pass uses non-blocking `try_lock()` to avoid spin contention on hot remote
+    // queues; second pass falls back to `lock()` if work still remains so no core idles.
     if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) > 0 {
         let idle_mask = IDLE_SCHED_CORES.load(Ordering::Acquire);
         let mut candidates: [(usize, usize); MAX_CPUS] = [(0, 0); MAX_CPUS];
@@ -1343,34 +1856,49 @@ pub(super) fn pick_next_vcore_lockfree(cpu_id: u32) -> Option<(PickedVCore, User
             candidates[j] = key;
         }
         for &(c, _) in &candidates[..cand_count] {
-            if let Some(picked) =
-                pop_eligible_from_queue_lockfree(c, cpu_id, true, true, &is_smt_isolated)
-            {
+            if let Some(picked) = pop_eligible_from_queue_lockfree(
+                c,
+                cpu_id,
+                true,
+                true,
+                &is_smt_isolated,
+                out_ctx,
+            ) {
                 return Some(picked);
             }
         }
         if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) > 0 {
             for &(c, _) in &candidates[..cand_count] {
-                if let Some(picked) =
-                    pop_eligible_from_queue_lockfree(c, cpu_id, false, true, &is_smt_isolated)
-                {
+                if let Some(picked) = pop_eligible_from_queue_lockfree(
+                    c,
+                    cpu_id,
+                    false,
+                    true,
+                    &is_smt_isolated,
+                    out_ctx,
+                ) {
                     return Some(picked);
                 }
             }
         }
     }
 
-    // 3. Starvation-free fallback if all queued VCores conflict with SMT sibling tier
-    //    (`cross_tier_barrier()` always runs on tier transitions).
+    // Starvation-free fallback if all queued VCores conflict with SMT sibling tier
+    // (`cross_tier_barrier()` always runs on tier transitions).
     if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) > 0 {
         if CORE_STATES[cpu_idx]
             .local_runnable_hint
             .load(Ordering::Acquire)
             > 0
         {
-            if let Some(picked) =
-                pop_eligible_from_queue_lockfree(cpu_idx, cpu_id, false, false, &is_smt_isolated)
-            {
+            if let Some(picked) = pop_eligible_from_queue_lockfree(
+                cpu_idx,
+                cpu_id,
+                false,
+                false,
+                &is_smt_isolated,
+                out_ctx,
+            ) {
                 return Some(picked);
             }
         }
@@ -1378,9 +1906,14 @@ pub(super) fn pick_next_vcore_lockfree(cpu_id: u32) -> Option<(PickedVCore, User
             if c == cpu_idx || CORE_STATES[c].local_runnable_hint.load(Ordering::Acquire) == 0 {
                 continue;
             }
-            if let Some(picked) =
-                pop_eligible_from_queue_lockfree(c, cpu_id, false, false, &is_smt_isolated)
-            {
+            if let Some(picked) = pop_eligible_from_queue_lockfree(
+                c,
+                cpu_id,
+                false,
+                false,
+                &is_smt_isolated,
+                out_ctx,
+            ) {
                 return Some(picked);
             }
         }
@@ -1393,7 +1926,7 @@ pub(super) fn pick_next_vcore_lockfree(cpu_id: u32) -> Option<(PickedVCore, User
 ///
 /// - **Core 1** (`cpu_id == 1`): adaptive `SQPOLL` / VCore core. Participates in
 ///   `smp_vcore_scheduler_loop` whenever `SQPOLL_DOMAIN_COUNT == 0`, and immediately
-///   switches into dedicated zero-trap `SQPOLL` polling as soon as any domain enables `SQPOLL`.
+///   switches into dedicated `SQPOLL` polling as soon as any domain enables `SQPOLL`.
 /// - **Cores 2..N** (`cpu_id >= 2`): full SMP VCore scheduler cores executing runnable VCores
 ///   concurrently alongside Core 0 once `boot_root_supervisor` publishes `SCHED_READY`.
 pub fn ap_main(cpu_id: u32) -> ! {
@@ -1432,7 +1965,7 @@ pub fn ap_main(cpu_id: u32) -> ! {
     smp_vcore_scheduler_loop(cpu_id);
 }
 
-/// Dedicated zero-trap `SQPOLL` loop executed on Core 1 while `SQPOLL_DOMAIN_COUNT > 0`,
+/// Dedicated `SQPOLL` loop executed on Core 1 while `SQPOLL_DOMAIN_COUNT > 0`,
 /// with adaptive idle sleep. Returns cleanly back to `ap_main` when no domains remain
 /// registered for `SQPOLL` so Core 1 can resume VCore scheduling.
 fn sqpoll_core_loop_while_active(cpu_id: u32) {
@@ -1500,7 +2033,7 @@ fn sqpoll_core_loop_while_active(cpu_id: u32) {
             continue;
         }
 
-        // Stay in zero-trap active spin while at least one ring is registered and inside
+        // Stay in active spin while at least one ring is registered and inside
         // the adaptive 5 ms idle grace window; otherwise enter Dekker-safe WFI/HLT sleep.
         let idle_elapsed = now_ns.saturating_sub(last_active_ns);
         if active_rings > 0 && last_active_ns != 0 && idle_elapsed < SQPOLL_IDLE_TIMEOUT_NS {
@@ -1569,7 +2102,7 @@ fn sqpoll_core_loop_while_active(cpu_id: u32) {
         }
 
         // If woken while rings are registered (e.g. OP_SQPOLL_ENABLE or SUBMIT kick),
-        // grant a fresh 5 ms zero-trap polling window.
+        // grant a fresh 5 ms active polling window.
         if sqpoll::active_count() > 0 {
             sqpoll::set_notify_on_empty(false);
             last_active_ns = crate::arch::monotonic_ns();
@@ -1599,7 +2132,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
     crate::arch::enable_interrupts();
 
     let mut picked: Option<PickedVCore> = None;
-    let mut local_ctx = UserContext::new(0, 0, 0);
+    let mut local_ctx = Box::new(UserContext::new(0, 0, 0));
+    let mut next_ctx = Box::new(UserContext::new(0, 0, 0));
     let mut fpu_in_hw = false;
     let mut vspace_active = false;
     let mut fast_slice_ns: u64 = 0;
@@ -1668,22 +2202,58 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 continue;
             };
 
-            // Fast Path 1: Zero-`SCHED` idle-to-runnable wake & busiest-first work-stealing.
-            if matches!(reason, IdleWakeReason::Runnable | IdleWakeReason::WakePending)
-                && !(stop_on_sqpoll && sqpoll_mode_active())
-                && !PENDING_QSBR_RECLAIM.load(Ordering::Acquire)
-                && !crate::arch::has_pending_external_irq()
-                && !(cpu_idx == 0 && HAS_CONSOLE_WAITERS.load(Ordering::Acquire))
-            {
-                let now_fp = crate::arch::monotonic_ns();
-                if now_fp < PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
-                    && (cpu_idx != 0
-                        || now_fp.saturating_sub(LAST_HOUSEKEEP_NS.load(Ordering::Relaxed))
-                            < 25_000_000)
+            // Zero-`SCHED` idle wakeup covering runnable work, external hardware
+            // IRQs, tickless timer/wait/futex expiry, and 40 Hz system telemetry refresh.
+            let mut need_sched_irqs = false;
+            let mut deferred_sqpoll_irq: Option<u32> = None;
+            let mut need_sched_timers = false;
+            let now_fp = crate::arch::monotonic_ns();
+            refresh_system_telemetry_if_due_lockfree(now_fp);
+
+            if matches!(
+                reason,
+                IdleWakeReason::Runnable
+                    | IdleWakeReason::WakePending
+                    | IdleWakeReason::ExternalIrq(_)
+                    | IdleWakeReason::Deadline
+            ) {
+                if let IdleWakeReason::ExternalIrq(hw_irq) = reason {
+                    match deliver_external_irq_lockfree(hw_irq) {
+                        Ok(true) => {}
+                        Ok(false) => need_sched_irqs = true,
+                        Err(sqpoll_irq) => {
+                            need_sched_irqs = true;
+                            deferred_sqpoll_irq = Some(sqpoll_irq);
+                        }
+                    }
+                }
+                if deferred_sqpoll_irq.is_none() && crate::arch::has_pending_external_irq() {
+                    let (ok, sqpoll_irq) = drain_external_irqs_lockfree();
+                    if !ok {
+                        need_sched_irqs = true;
+                        deferred_sqpoll_irq = sqpoll_irq;
+                    }
+                }
+                if matches!(reason, IdleWakeReason::Deadline)
+                    || now_fp >= PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
                 {
-                    if let Some((p, ctx)) = pick_next_vcore_lockfree(cpu_id) {
+                    if !poll_timers_and_deadlines_lockfree(now_fp) {
+                        need_sched_timers = true;
+                    }
+                }
+
+                if !need_sched_irqs
+                    && !need_sched_timers
+                    && !PENDING_QSBR_RECLAIM.load(Ordering::Acquire)
+                    && !(cpu_idx == 0 && HAS_CONSOLE_WAITERS.load(Ordering::Acquire))
+                {
+                    if stop_on_sqpoll && sqpoll_mode_active() {
+                        migrate_sqpoll_cpu_runqueue_lockfree();
+                        return;
+                    }
+                    let seen_seq_fp = SCHED_WAKE_SEQ.load(Ordering::Acquire);
+                    if let Some(p) = pick_next_vcore_lockfree(cpu_id, &mut local_ctx) {
                         picked = Some(p);
-                        local_ctx = ctx;
                         fast_slice_ns = 0;
                         if GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) > 0 {
                             fence(Ordering::SeqCst);
@@ -1691,6 +2261,52 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                         }
                         continue;
                     }
+                    // All external IRQs and timers were processed without `SCHED` and
+                    // no VCore is runnable on this core: return directly to Dekker idle WFI/HLT.
+                    if let Some(telem) = crate::kmsg::sys_telemetry() {
+                        telem.cpus[cpu_idx].online.store(1, Ordering::Relaxed);
+                        telem.cpus[cpu_idx]
+                            .role
+                            .store(cpu_role::IDLE, Ordering::Relaxed);
+                        telem.cpus[cpu_idx]
+                            .current_domain_id
+                            .store(0, Ordering::Relaxed);
+                        telem.cpus[cpu_idx].ipi_count.store(
+                            cpu.ipi_count.load(Ordering::Relaxed) as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
+                    CORE_STATES[cpu_idx].quiescent_epoch.store(
+                        GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
+                        Ordering::Release,
+                    );
+                    crate::arch::disable_interrupts();
+                    IDLE_SCHED_CORES.fetch_or(1u64 << cpu_idx, Ordering::AcqRel);
+                    fence(Ordering::SeqCst);
+                    park_if_shutting_down();
+                    if let Some(r) = check_dekker_before_sleep(cpu_idx, seen_seq_fp, false) {
+                        IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
+                        crate::arch::enable_interrupts();
+                        pending_wake = Some(r);
+                        continue;
+                    }
+                    let idle_start_ns = crate::arch::monotonic_ns();
+                    let next_deadline = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
+                    if next_deadline != u64::MAX {
+                        crate::arch::arm_timer_deadline(idle_start_ns, next_deadline);
+                    }
+                    crate::arch::wait_for_interrupt_atomic();
+                    IDLE_SCHED_CORES.fetch_and(!(1u64 << cpu_idx), Ordering::AcqRel);
+                    let idle_ns = crate::arch::monotonic_ns()
+                        .saturating_sub(idle_start_ns)
+                        .max(1);
+                    if let Some(telem) = crate::kmsg::sys_telemetry() {
+                        telem.cpus[cpu_idx]
+                            .idle_ticks
+                            .fetch_add(idle_ns, Ordering::Relaxed);
+                    }
+                    continue;
                 }
             }
 
@@ -1698,9 +2314,13 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 let mut guard = SCHED.lock();
                 let rt = guard.as_mut().expect("SCHED uninitialized");
                 match reason {
-                    IdleWakeReason::ExternalIrq(hw_irq) => {
-                        let _ = rt.deliver_external_irq(hw_irq);
-                        let _ = rt.poll_all_wait_any();
+                    IdleWakeReason::ExternalIrq(_) => {
+                        if let Some(hw_irq) = deferred_sqpoll_irq.take() {
+                            let _ = rt.deliver_external_irq(hw_irq);
+                        }
+                        if need_sched_irqs {
+                            let _ = rt.poll_all_wait_any();
+                        }
                     }
                     IdleWakeReason::ConsoleByte(b) => {
                         if rt.console_rx_buf.len() < MAX_CONSOLE_RX_BUF {
@@ -1711,7 +2331,14 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     IdleWakeReason::WakePending
                     | IdleWakeReason::Runnable
                     | IdleWakeReason::Deadline
-                    | IdleWakeReason::QsbrReclaim => {}
+                    | IdleWakeReason::QsbrReclaim => {
+                        if let Some(hw_irq) = deferred_sqpoll_irq.take() {
+                            let _ = rt.deliver_external_irq(hw_irq);
+                        }
+                        if need_sched_irqs {
+                            let _ = rt.poll_all_wait_any();
+                        }
+                    }
                 }
                 rt.sync_remote_quiescent_states();
                 rt.drain_qsbr_reclaimable();
@@ -1721,7 +2348,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     rt.poll_expired_dma_drains();
                     rt.sched_hints_dirty = true;
                 }
-                if matches!(reason, IdleWakeReason::Deadline)
+                if need_sched_timers
+                    || matches!(reason, IdleWakeReason::Deadline)
                     || now_hk >= PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
                     || now_hk >= rt.earliest_escrow_expiry_ns
                 {
@@ -1729,21 +2357,21 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
                 let _ = rt.poll_external_irqs();
                 rt.refresh_system_telemetry_if_due(now_hk);
+                let seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
                 if stop_on_sqpoll && sqpoll_mode_active() {
                     rt.migrate_sqpoll_cpu_runqueue();
                     picked = None;
                     rt.sync_sched_fastpath_state(true);
                 } else {
-                    if let Some((p, ctx)) = rt.pick_next_vcore(cpu_id) {
+                    if let Some(p) = rt.pick_next_vcore(cpu_id, &mut local_ctx) {
                         picked = Some(p);
-                        local_ctx = ctx;
                         fast_slice_ns = 0;
                     } else {
                         picked = None;
                     }
                     rt.sync_sched_fastpath_state(picked.is_some());
                 }
-                SCHED_WAKE_SEQ.load(Ordering::Acquire)
+                seen_seq_before_pick
             };
 
             if stop_on_sqpoll && sqpoll_mode_active() {
@@ -1831,6 +2459,56 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             );
         }
 
+        // Publish `on_cpu` BEFORE verifying liveness so a concurrent `OP_VCORE_STOP` or
+        // `teardown_domain` cannot race with userspace entry and unmap our stack/VSpace.
+        sched.on_cpu.store(cpu_id, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        if dom_mem.is_dead()
+            || vcore_fast
+                .as_ref()
+                .is_some_and(|vf| vf.state.load(Ordering::Acquire) == VCORE_FAST_DEAD)
+        {
+            if vspace_active {
+                VSpace::activate_kernel();
+                vspace_active = false;
+            }
+            sched.on_cpu.store(u32::MAX, Ordering::Release);
+            CORE_STATES[cpu_idx].set_idle();
+            {
+                let mut st = sched.lock();
+                if fpu_in_hw {
+                    unsafe {
+                        user::discard_fpu_on_switch_out(&mut fpu_in_hw);
+                    }
+                }
+                st.running_on = None;
+                st.slice_used_ns = 0;
+            }
+            drop(sched);
+            drop(vcore_fast);
+            drop(dom_mem);
+            {
+                let mut guard = SCHED.lock();
+                let rt = guard.as_mut().expect("SCHED uninitialized");
+                if vcore_idx >= 1
+                    && !rt.domains[dom_idx].is_dead()
+                    && rt.domains[dom_idx].vcores[vcore_idx].state() == VCoreState::Dead
+                    && rt.domains[dom_idx].vcores[vcore_idx].sys_ring.is_some()
+                {
+                    rt.reclaim_vcore_sysring(dom_idx, vcore_idx);
+                }
+                if rt.domains[dom_idx].is_dead()
+                    && !rt.domains[dom_idx].page_tables_freed
+                    && !rt.domains[dom_idx].any_vcore_running()
+                {
+                    rt.finalize_dead_domain_resources(dom_idx);
+                }
+                rt.qsbr.quiescent_state(cpu_idx);
+                rt.sync_sched_fastpath_state(false);
+            }
+            continue;
+        }
+
         if !vspace_active {
             vspace_token.activate();
             vspace_active = true;
@@ -1847,11 +2525,32 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 .fetch_add(user_ns, Ordering::Relaxed);
         }
 
+        // Lock-free 40 Hz telemetry & inline tickless timer/IRQ servicing BEFORE deciding
+        // whether any fast path needs to fall back to Level 1 `SCHED`.
+        refresh_system_telemetry_if_due_lockfree(exit_ns);
+        let mut need_sched_timers = false;
+        let mut need_sched_irqs = false;
+        let mut deferred_sqpoll_irq: Option<u32> = None;
+        if exit_ns >= PENDING_WAIT_DEADLINES.load(Ordering::Acquire)
+            && !poll_timers_and_deadlines_lockfree(exit_ns)
+        {
+            need_sched_timers = true;
+        }
+        if crate::arch::has_pending_external_irq() {
+            let (ok, sqpoll_irq) = drain_external_irqs_lockfree();
+            if !ok {
+                need_sched_irqs = true;
+                deferred_sqpoll_irq = sqpoll_irq;
+            }
+        }
+
         // Lock-free fast-path pure `YIELD`: when no other VCore is runnable on this CPU or
-        // globally, no reschedule/SQPOLL handoff is pending, no timer/wait deadline is due,
-        // and this is a native (non-syscall-trapped) live domain, resume immediately with ZERO
-        // `SCHED` lock acquisition, ZERO VSpace reload, and ZERO FPU flush.
+        // globally, no reschedule/SQPOLL handoff is pending, no timer/wait deadline requires
+        // `SCHED`, and this is a native (non-syscall-trapped) live domain, resume immediately
+        // without acquiring `SCHED`, reloading `VSpace`, or flushing FPU state.
         if matches!(exit, UserExit::RingEnter { flags, .. } if flags == enter_flags::YIELD)
+            && !need_sched_irqs
+            && !need_sched_timers
             && !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
             && !dom_mem.is_dead()
             && vcore_fast
@@ -1863,7 +2562,6 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 == 0
             && GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0
             && !(stop_on_sqpoll && sqpoll_mode_active())
-            && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
             && domain_meta(dom_id).is_some_and(|m| !m.syscall_trapped.load(Ordering::Acquire))
         {
             if let Some(telem) = crate::kmsg::sys_telemetry() {
@@ -1909,12 +2607,13 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             deadline_ns,
         } = exit
             && (flags & enter_flags::YIELD) == 0
+            && !need_sched_irqs
+            && !need_sched_timers
             && let Some(ref vf) = vcore_fast
             && !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
             && !dom_mem.is_dead()
             && vf.state.load(Ordering::Acquire) == VCORE_FAST_RUNNABLE
             && !(stop_on_sqpoll && sqpoll_mode_active())
-            && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
             && (next_fast_slice_ns < slice_budget_fast
                 || GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0)
             && domain_meta(dom_id).is_some_and(|m| {
@@ -1922,7 +2621,16 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     && !m.sqpoll_enabled.load(Ordering::Acquire)
             })
         {
-            match try_fast_ring_enter(&dom_mem, &sched, vf, flags, min_complete, deadline_ns) {
+            match try_fast_ring_enter(
+                &dom_mem,
+                &sched,
+                vf,
+                &mut local_ctx,
+                flags,
+                min_complete,
+                deadline_ns,
+                exit_ns,
+            ) {
                 outcome @ (FastEnterOutcome::Resumed | FastEnterOutcome::TimedOut) => {
                     let ret_code = if matches!(outcome, FastEnterOutcome::TimedOut) {
                         errno::ERR_TIMEOUT
@@ -1976,13 +2684,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     if !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
                         && !dom_mem.is_dead()
                         && !(stop_on_sqpoll && sqpoll_mode_active())
-                        && !crate::arch::has_pending_external_irq()
+                        && !need_sched_irqs
+                        && !need_sched_timers
                         && !PENDING_QSBR_RECLAIM.load(Ordering::Acquire)
-                        && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
                         && !(cpu_idx == 0 && HAS_CONSOLE_WAITERS.load(Ordering::Acquire))
-                        && (cpu_idx != 0
-                            || exit_ns.saturating_sub(LAST_HOUSEKEEP_NS.load(Ordering::Relaxed))
-                                < 25_000_000)
                         && domain_meta(dom_id)
                             .is_some_and(|m| !m.sqpoll_enabled.load(Ordering::Acquire))
                     {
@@ -2012,9 +2717,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                         );
                         local_ctx.set_return(errno::OK);
 
-                        // Detach VSpace BEFORE clearing `running_domain`.
+                        // Detach VSpace BEFORE clearing `running_domain` and `on_cpu`.
                         VSpace::activate_kernel();
                         vspace_active = false;
+                        sched.on_cpu.store(u32::MAX, Ordering::Release);
                         CORE_STATES[cpu_idx].set_idle();
 
                         enum FastParkAction {
@@ -2055,6 +2761,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                             .any_pending(vf.watch_word_limit()));
                                 if ready_now >= park_min || bm_pending {
                                     vf.state.store(VCORE_FAST_RUNNABLE, Ordering::Release);
+                                    CORE_STATES[cpu_idx].set_running(dom_id, tier);
                                     FastParkAction::WokenEarly
                                 } else {
                                     st.ctx.commit_from_run(&mut local_ctx, fpu_in_hw);
@@ -2079,7 +2786,6 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
 
                         match action {
                             FastParkAction::WokenEarly => {
-                                CORE_STATES[cpu_idx].set_running(dom_id, tier);
                                 fast_slice_ns = next_fast_slice_ns;
                                 cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
                                 CORE_STATES[cpu_idx].quiescent_epoch.store(
@@ -2100,16 +2806,17 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                             }
                             FastParkAction::Parked => {
                                 if park_dl > 0 {
-                                    PENDING_WAIT_DEADLINES.fetch_min(park_dl, Ordering::AcqRel);
+                                    register_vcore_deadline(park_dl, &sched);
                                 }
                                 cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
                                 CORE_STATES[cpu_idx].quiescent_epoch.store(
                                     GLOBAL_QSBR_EPOCH.load(Ordering::Acquire),
                                     Ordering::Release,
                                 );
-                                if let Some((next_p, next_ctx)) = pick_next_vcore_lockfree(cpu_id) {
+                                if let Some(next_p) =
+                                    pick_next_vcore_lockfree(cpu_id, &mut local_ctx)
+                                {
                                     picked = Some(next_p);
-                                    local_ctx = next_ctx;
                                     fast_slice_ns = 0;
                                 }
                                 continue;
@@ -2157,20 +2864,21 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             ..
         } = exit
             && !is_exec
-            && try_handle_demand_zero_fault(&dom_mem, far, pc, is_write)
+            && try_handle_demand_zero_fault(&dom_mem, far, pc, is_write, exit_ns)
         {
             dom_mem
                 .telemetry()
                 .cpu_ns
                 .fetch_add(exit_ns.saturating_sub(enter_ns), Ordering::Relaxed);
             fast_slice_ns = next_fast_slice_ns;
-            if !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
+            if !need_sched_irqs
+                && !need_sched_timers
+                && !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
                 && !dom_mem.is_dead()
                 && vcore_fast
                     .as_ref()
                     .is_none_or(|vf| vf.state.load(Ordering::Acquire) == VCORE_FAST_RUNNABLE)
                 && !(stop_on_sqpoll && sqpoll_mode_active())
-                && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
                 && (next_fast_slice_ns < slice_budget_fast
                     || GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0)
             {
@@ -2194,21 +2902,19 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             fault_handled_fast = true;
         }
 
-        // Fast Path 2: Zero-`SCHED` timer-tick / stray-IPI same-VCore resume with warm
-        // `VSpace` and live FPU/SIMD registers (no global lock, no TLB/FPU flush).
+        // Fast Path 2: Zero-`SCHED` timer-tick / external-IRQ / stray-IPI same-VCore resume with
+        // warm `VSpace` and live FPU/SIMD registers (no global lock, no TLB/FPU flush).
         if matches!(exit, UserExit::Irq)
+            && !need_sched_irqs
+            && !need_sched_timers
             && !CORE_STATES[cpu_idx].need_resched.load(Ordering::Acquire)
             && !dom_mem.is_dead()
             && vcore_fast
                 .as_ref()
                 .is_none_or(|vf| vf.state.load(Ordering::Acquire) == VCORE_FAST_RUNNABLE)
             && !(stop_on_sqpoll && sqpoll_mode_active())
-            && !crate::arch::has_pending_external_irq()
             && !PENDING_QSBR_RECLAIM.load(Ordering::Acquire)
-            && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
             && !(cpu_idx == 0 && HAS_CONSOLE_WAITERS.load(Ordering::Acquire))
-            && (cpu_idx != 0
-                || exit_ns.saturating_sub(LAST_HOUSEKEEP_NS.load(Ordering::Relaxed)) < 25_000_000)
             && (next_fast_slice_ns < slice_budget_fast
                 || GLOBAL_RUNNABLE_COUNT.load(Ordering::Acquire) == 0)
         {
@@ -2236,21 +2942,19 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
         }
 
         // Fast Path 3: Zero-`SCHED` context switch + work-stealing on pure `YIELD` or
-        // timer slice-expiry / priority-preemption IPI.
+        // timer slice-expiry / external-IRQ / priority-preemption IPI.
         let is_pure_yield = matches!(exit, UserExit::RingEnter { flags, .. } if flags == enter_flags::YIELD)
             && domain_meta(dom_id).is_some_and(|m| !m.syscall_trapped.load(Ordering::Acquire));
         if (is_pure_yield || matches!(exit, UserExit::Irq))
+            && !need_sched_irqs
+            && !need_sched_timers
             && !dom_mem.is_dead()
             && vcore_fast
                 .as_ref()
                 .is_none_or(|vf| vf.state.load(Ordering::Acquire) == VCORE_FAST_RUNNABLE)
             && !(stop_on_sqpoll && sqpoll_mode_active())
-            && !crate::arch::has_pending_external_irq()
             && !PENDING_QSBR_RECLAIM.load(Ordering::Acquire)
-            && PENDING_WAIT_DEADLINES.load(Ordering::Acquire) > exit_ns
             && !(cpu_idx == 0 && HAS_CONSOLE_WAITERS.load(Ordering::Acquire))
-            && (cpu_idx != 0
-                || exit_ns.saturating_sub(LAST_HOUSEKEEP_NS.load(Ordering::Relaxed)) < 25_000_000)
         {
             dom_mem
                 .telemetry()
@@ -2266,15 +2970,16 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 local_ctx.set_return(errno::OK);
             }
 
-            // Detach user VSpace BEFORE clearing `running_domain` so TLB shootdowns stay exact.
+            // Detach user VSpace BEFORE clearing `running_domain` and `on_cpu`.
             VSpace::activate_kernel();
             vspace_active = false;
+            sched.on_cpu.store(u32::MAX, Ordering::Release);
             CORE_STATES[cpu_idx]
                 .need_resched
                 .store(false, Ordering::Release);
             CORE_STATES[cpu_idx].set_idle();
 
-            if let Some((next_p, next_ctx)) = pick_next_vcore_lockfree(cpu_id) {
+            if let Some(next_p) = pick_next_vcore_lockfree(cpu_id, &mut next_ctx) {
                 // Commit registers + flush/discard FPU under Level 2 `sched.lock()` BEFORE
                 // clearing `running_on` and re-enqueueing `sched` so SMP migration is 100% safe.
                 let (still_runnable, need_dead_cleanup) = {
@@ -2325,7 +3030,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     Ordering::Release,
                 );
                 picked = Some(next_p);
-                local_ctx = next_ctx;
+                core::mem::swap(&mut local_ctx, &mut next_ctx);
                 fast_slice_ns = 0;
                 continue;
             }
@@ -2336,6 +3041,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 let mut st = sched.lock();
                 if !st.dead && st.state == VCoreState::Runnable && !sched.dom_mem.is_dead() {
                     st.slice_used_ns = 0;
+                    CORE_STATES[cpu_idx].set_running(dom_id, tier);
                     true
                 } else {
                     if fpu_in_hw {
@@ -2349,7 +3055,6 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
             };
             if still_runnable {
-                CORE_STATES[cpu_idx].set_running(dom_id, tier);
                 fast_slice_ns = 0;
                 cpu.qsbr_epoch.fetch_add(1, Ordering::Release);
                 CORE_STATES[cpu_idx].quiescent_epoch.store(
@@ -2390,14 +3095,15 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             }
             continue;
         }
+        // Detach the user VSpace and clear lock-free per-CPU running state + `on_cpu`
+        // BEFORE re-acquiring `SCHED` so SMT siblings immediately see this core idle, dead
+        // page tables are safe, and `OP_VCORE_STOP` can wait synchronously without deadlock.
+        VSpace::activate_kernel();
+        vspace_active = false;
+        sched.on_cpu.store(u32::MAX, Ordering::Release);
         drop(sched);
         drop(vcore_fast);
         drop(dom_mem);
-
-        // Detach the user VSpace and clear lock-free per-CPU running state before re-acquiring
-        // `SCHED` so SMT siblings immediately see this core idle and dead page tables are safe.
-        VSpace::activate_kernel();
-        vspace_active = false;
         let resched_requested = CORE_STATES[cpu_idx].need_resched.swap(false, Ordering::AcqRel);
         CORE_STATES[cpu_idx].set_idle();
 
@@ -2485,6 +3191,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
             }
 
+            let mut parked_during_trap = false;
             if !fault_handled_fast
                 && !ring_enter_handled_fast
                 && rt.domains[dom_idx].vcores[vcore_idx].state() != VCoreState::Dead
@@ -2562,7 +3269,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     }
                                 };
                                 drop(st_trap);
+                                let slot_off = (vcore_idx % cairn_abi::SYSCALL_TRAP_FRAME_SLOTS)
+                                    * cairn_abi::SYSCALL_TRAP_FRAME_STRIDE;
                                 let frame_ptr = frame::phys_to_virt(PhysAddr(frame_pa))
+                                    .wrapping_add(slot_off)
                                     as *mut SyscallTrapFrame;
                                 unsafe {
                                     core::ptr::write_volatile(frame_ptr, trap_frame);
@@ -2572,7 +3282,7 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                     .set_state(VCoreState::SyscallTrapped);
                                 rt.sync_domain_meta(dom_idx);
                                 let trap_cqe = Cqe {
-                                    user_data: 0,
+                                    user_data: vcore_idx as u64,
                                     result: trap_frame.nr as i64,
                                     flags: cqe_flags::SYSCALL_TRAP,
                                     aux32: dom_id,
@@ -2681,9 +3391,12 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                                         }
                                     }
                                     if parked_now {
+                                        parked_during_trap = true;
                                         if deadline_ns > 0 {
-                                            PENDING_WAIT_DEADLINES
-                                                .fetch_min(deadline_ns, Ordering::AcqRel);
+                                            register_vcore_deadline(
+                                                deadline_ns,
+                                                &rt.domains[dom_idx].vcores[vcore_idx].sched,
+                                            );
                                         }
                                         rt.sync_domain_meta(dom_idx);
                                     }
@@ -2712,17 +3425,24 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             // Deadline-gated housekeeping (zero wasted full-domain scans under global `SCHED`):
             // - `poll_timers_and_deadlines()` ONLY runs when a deadline actually expired.
             // - `poll_expired_dma_drains()` ONLY runs when a DMA drain deadline actually expired.
-            // - `refresh_system_telemetry_if_due()` runs at 40 Hz (every 25 ms), not 2,000 Hz.
+            // - `refresh_system_telemetry_if_due()` is lock-free 40 Hz.
             let is_irq = matches!(exit, UserExit::Irq);
             let last_hk = LAST_HOUSEKEEP_NS.load(Ordering::Relaxed);
             let mut did_housekeep = false;
+            if let Some(hw_irq) = deferred_sqpoll_irq.take() {
+                let _ = rt.deliver_external_irq(hw_irq);
+            }
+            if need_sched_irqs {
+                let _ = rt.poll_all_wait_any();
+            }
             let next_dl = PENDING_WAIT_DEADLINES.load(Ordering::Acquire);
             if exit_ns >= rt.earliest_dma_drain_deadline_ns {
                 rt.poll_expired_dma_drains();
                 rt.sched_hints_dirty = true;
                 did_housekeep = true;
             }
-            if (next_dl != u64::MAX && exit_ns >= next_dl)
+            if need_sched_timers
+                || (next_dl != u64::MAX && exit_ns >= next_dl)
                 || exit_ns >= rt.earliest_escrow_expiry_ns
             {
                 rt.poll_timers_and_deadlines();
@@ -2737,19 +3457,29 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
 
             let ran_ns = fast_slice_ns.saturating_add(exit_ns.saturating_sub(enter_ns));
             fast_slice_ns = 0;
-            let still_runnable = !rt.domains[dom_idx].is_dead()
-                && rt.domains[dom_idx].vcores[vcore_idx].state() == VCoreState::Runnable;
-            let slice_expired = if still_runnable {
+            // Verify under Level 2 `sched.lock()` that this VCore is still unowned and unqueued
+            // (not parked and concurrently woken/claimed by a zero-`SCHED` waker on another CPU).
+            let (still_runnable, slice_expired) = if !parked_during_trap
+                && !rt.domains[dom_idx].is_dead()
+            {
                 let slice_budget = if rt.domains[dom_idx].trust_tier <= TrustTier::System {
                     SYSTEM_SLICE_NS
                 } else {
                     USER_SLICE_NS
                 };
                 let mut st = rt.domains[dom_idx].vcores[vcore_idx].lock_sched();
-                st.slice_used_ns = st.slice_used_ns.saturating_add(ran_ns);
-                st.slice_used_ns >= slice_budget
+                if !st.dead
+                    && st.state == VCoreState::Runnable
+                    && st.running_on.is_none()
+                    && st.queued_on.is_none()
+                {
+                    st.slice_used_ns = st.slice_used_ns.saturating_add(ran_ns);
+                    (true, st.slice_used_ns >= slice_budget)
+                } else {
+                    (false, false)
+                }
             } else {
-                false
+                (false, false)
             };
             let explicit_yield =
                 matches!(exit, UserExit::RingEnter { flags, .. } if (flags & enter_flags::YIELD) != 0);
@@ -2776,7 +3506,8 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 }
             };
 
-            let mut next_picked_ctx: Option<UserContext> = None;
+            let mut next_picked_ready = false;
+            let mut seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
 
             if stop_on_sqpoll && sqpoll_mode_active() {
                 if still_runnable {
@@ -2795,66 +3526,97 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 rt.domains[dom_idx].vcores[vcore_idx]
                     .lock_sched()
                     .slice_used_ns = 0;
-                if let Some((p, ctx)) = rt.pick_next_vcore(cpu_id) {
+                seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
+                if let Some(p) = rt.pick_next_vcore(cpu_id, &mut next_ctx) {
                     flush_outgoing_fpu(rt, &mut fpu_in_hw);
                     rt.enqueue_and_wake(dom_idx, vcore_idx);
                     picked = Some(p);
-                    next_picked_ctx = Some(ctx);
+                    next_picked_ready = true;
                 } else {
                     let dom = &mut rt.domains[dom_idx];
                     let tier_now = dom.trust_tier;
                     let sched_now = Arc::clone(&dom.vcores[vcore_idx].sched);
-                    {
+                    let claimed = {
                         let mut st = sched_now.lock();
-                        st.running_on = Some(cpu_id);
-                        st.last_cpu = Some(cpu_id);
-                    }
-                    if cpu_idx < MAX_CPUS {
-                        CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
-                    }
-                    picked = Some(PickedVCore::from_handle(sched_now));
+                        if !st.dead
+                            && st.state == VCoreState::Runnable
+                            && st.running_on.is_none()
+                            && st.queued_on.is_none()
+                            && !sched_now.dom_mem.is_dead()
+                        {
+                            st.running_on = Some(cpu_id);
+                            st.last_cpu = Some(cpu_id);
+                            if cpu_idx < MAX_CPUS {
+                                CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    picked = if claimed {
+                        Some(PickedVCore::from_handle(sched_now))
+                    } else {
+                        None
+                    };
                 }
                 rt.sync_sched_fastpath_state(true);
             } else if still_runnable {
                 // Non-yielding syscall / inline fault: keep running same VCore in O(1) when
                 // local runqueue is empty; otherwise rotate fairly without exposing un-flushed FPU.
+                seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
                 let rotated = if CORE_STATES[cpu_idx]
                     .local_runnable_hint
                     .load(Ordering::Acquire)
                     > 0
                 {
-                    rt.pick_next_vcore(cpu_id)
+                    rt.pick_next_vcore(cpu_id, &mut next_ctx)
                 } else {
                     None
                 };
-                if let Some((p, ctx)) = rotated {
+                if let Some(p) = rotated {
                     rt.domains[dom_idx].vcores[vcore_idx]
                         .lock_sched()
                         .slice_used_ns = 0;
                     flush_outgoing_fpu(rt, &mut fpu_in_hw);
                     rt.enqueue_and_wake(dom_idx, vcore_idx);
                     picked = Some(p);
-                    next_picked_ctx = Some(ctx);
+                    next_picked_ready = true;
                 } else {
                     let dom = &mut rt.domains[dom_idx];
                     let tier_now = dom.trust_tier;
                     let sched_now = Arc::clone(&dom.vcores[vcore_idx].sched);
-                    {
+                    let claimed = {
                         let mut st = sched_now.lock();
-                        st.running_on = Some(cpu_id);
-                        st.last_cpu = Some(cpu_id);
-                    }
-                    if cpu_idx < MAX_CPUS {
-                        CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
-                    }
-                    picked = Some(PickedVCore::from_handle(sched_now));
+                        if !st.dead
+                            && st.state == VCoreState::Runnable
+                            && st.running_on.is_none()
+                            && st.queued_on.is_none()
+                            && !sched_now.dom_mem.is_dead()
+                        {
+                            st.running_on = Some(cpu_id);
+                            st.last_cpu = Some(cpu_id);
+                            if cpu_idx < MAX_CPUS {
+                                CORE_STATES[cpu_idx].set_running(dom_id, tier_now);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    picked = if claimed {
+                        Some(PickedVCore::from_handle(sched_now))
+                    } else {
+                        None
+                    };
                 }
                 rt.sync_sched_fastpath_state(picked.is_some());
             } else {
                 // Outgoing VCore parked, faulted, trapped, or exited: pick next runnable VCore.
-                if let Some((p, ctx)) = rt.pick_next_vcore(cpu_id) {
+                seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
+                if let Some(p) = rt.pick_next_vcore(cpu_id, &mut next_ctx) {
                     picked = Some(p);
-                    next_picked_ctx = Some(ctx);
+                    next_picked_ready = true;
                 } else {
                     picked = None;
                 }
@@ -2873,9 +3635,10 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                     let _ = rt.poll_external_irqs();
                     rt.refresh_system_telemetry_if_due(now_hk);
                     if !(stop_on_sqpoll && sqpoll_mode_active()) {
-                        if let Some((p, ctx)) = rt.pick_next_vcore(cpu_id) {
+                        seen_seq_before_pick = SCHED_WAKE_SEQ.load(Ordering::Acquire);
+                        if let Some(p) = rt.pick_next_vcore(cpu_id, &mut next_ctx) {
                             picked = Some(p);
-                            next_picked_ctx = Some(ctx);
+                            next_picked_ready = true;
                         }
                     }
                 }
@@ -2883,11 +3646,11 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
             }
 
             // SMP-safe lazy FPU switch-out flush:
-            // - Same VCore resumed: leave live FPU/SIMD state in hardware (zero save/restore!)
-            //   and refresh only the non-FPU registers (e.g. syscall return value).
-            // - Different VCore, idle, or SQPOLL transition: flush hardware FPU state into
-            //   the outgoing VCore's UserContext BEFORE releasing `SCHED` so SMP migration is
-            //   100% race-free with zero cross-CPU FPU IPIs.
+            // - Same VCore resumed with live FPU state still in hardware (`same_vcore && fpu_in_hw`):
+            //   leave live FPU/SIMD state in hardware (no save/restore) and refresh only the
+            //   non-FPU registers (e.g. syscall return value).
+            // - Otherwise (different VCore, or same VCore whose FPU was already flushed to `st.ctx`
+            //   on park): reload full context from `next_ctx` / `st.ctx` so FPU/AVX/RVV state is intact.
             let same_vcore = matches!(
                 picked,
                 Some(ref p)
@@ -2897,16 +3660,16 @@ fn smp_vcore_scheduler_loop_inner(cpu_id: u32, stop_on_sqpoll: bool) {
                 flush_outgoing_fpu(rt, &mut fpu_in_hw);
             }
             if let Some(ref p) = picked {
-                if same_vcore {
+                if same_vcore && fpu_in_hw {
                     let st = p.sched.lock();
                     local_ctx.copy_non_fpu_from(&st.ctx);
-                } else if let Some(ctx) = next_picked_ctx {
-                    local_ctx = ctx;
+                } else if next_picked_ready {
+                    core::mem::swap(&mut local_ctx, &mut next_ctx);
                 } else {
-                    local_ctx = p.sched.lock().ctx.clone();
+                    (*local_ctx).clone_from(&p.sched.lock().ctx);
                 }
             }
-            SCHED_WAKE_SEQ.load(Ordering::Acquire)
+            seen_seq_before_pick
         };
 
         if let Some(telem) = crate::kmsg::sys_telemetry() {

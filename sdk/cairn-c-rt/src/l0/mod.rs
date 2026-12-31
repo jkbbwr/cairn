@@ -7,9 +7,11 @@ mod audio;
 mod env;
 mod fb;
 mod fs;
+mod ipc;
 mod net;
 mod store;
 mod sys;
+mod thread;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +26,9 @@ pub use audio::{
     cairn_audio_close, cairn_audio_open, cairn_audio_write,
 };
 pub(crate) use env::env_overlay_reset;
-pub use env::{cairn_env_get, cairn_env_remove, cairn_env_set, cairn_wall_clock_unix_secs};
+pub use env::{
+    cairn_env_get, cairn_env_list, cairn_env_remove, cairn_env_set, cairn_wall_clock_unix_secs,
+};
 pub(crate) use fb::FbClientState;
 pub use fb::{
     CAIRN_FB_EVENT_CLOSE, CAIRN_FB_EVENT_KEY, CAIRN_FB_EVENT_NONE, CAIRN_FB_EVENT_POINTER_BUTTON,
@@ -34,6 +38,10 @@ pub use fb::{
     cairn_fb_window_close, cairn_fb_window_open,
 };
 pub use fs::{cairn_fs_list, cairn_fs_list_dir, cairn_fs_mkdir, cairn_fs_remove, cairn_fs_stat};
+pub use ipc::{
+    CairnIpcChannel, cairn_ipc_attach_parent, cairn_ipc_call, cairn_ipc_poll_reply,
+    cairn_ipc_recv, cairn_ipc_reply, cairn_ipc_send, cairn_ipc_spawn, cairn_ipc_wait,
+};
 pub use net::{
     cairn_net_http_get, cairn_net_resolve, cairn_net_tcp_accept, cairn_net_tcp_close,
     cairn_net_tcp_connect, cairn_net_tcp_listen, cairn_net_tcp_recv, cairn_net_tcp_send,
@@ -48,7 +56,13 @@ pub use store::{
 pub(crate) use sys::WxState;
 pub use sys::{
     cairn_lifecycle_poll, cairn_mem_alloc_wx, cairn_mem_free_wx, cairn_mem_protect_rx,
-    cairn_proc_run, cairn_random_fill, cairn_sys_hwcap, cairn_sys_mono_ns, cairn_sys_wall_secs,
+    cairn_perm_poll, cairn_perm_request, cairn_proc_run, cairn_random_fill, cairn_sys_hwcap,
+    cairn_sys_mono_ns, cairn_sys_wall_secs,
+};
+pub(crate) use thread::init_vcore0_tls;
+pub use thread::{
+    cairn_futex_wait, cairn_futex_wake, cairn_thread_available_parallelism, cairn_thread_join,
+    cairn_thread_spawn, cairn_tls_get, cairn_tls_set,
 };
 
 // ---------------------------------------------------------------------------

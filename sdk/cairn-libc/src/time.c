@@ -21,6 +21,9 @@ static uint64_t query_wall_clock_unix_secs(void) {
     return 0ULL;
 }
 
+static uint64_t s_wall_anchor_secs = 0ULL;
+static uint64_t s_wall_anchor_mono_ns = 0ULL;
+
 int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     if (tp == NULL) {
         errno = EFAULT;
@@ -35,11 +38,20 @@ int clock_gettime(clockid_t clk_id, struct timespec *tp) {
     }
 
     if (clk_id == CLOCK_REALTIME) {
-        uint64_t wall_secs = query_wall_clock_unix_secs();
         uint64_t mono_ns = cairn_clock_ns();
-        if (wall_secs > 0ULL) {
-            tp->tv_sec = (time_t)wall_secs;
-            tp->tv_nsec = (long)(mono_ns % NS_PER_SEC);
+        if (s_wall_anchor_secs == 0ULL) {
+            uint64_t wall_secs = query_wall_clock_unix_secs();
+            if (wall_secs > 0ULL) {
+                s_wall_anchor_secs = wall_secs;
+                s_wall_anchor_mono_ns = mono_ns;
+            }
+        }
+        if (s_wall_anchor_secs > 0ULL) {
+            uint64_t delta_ns = (mono_ns >= s_wall_anchor_mono_ns)
+                ? (mono_ns - s_wall_anchor_mono_ns)
+                : 0ULL;
+            tp->tv_sec = (time_t)(s_wall_anchor_secs + delta_ns / NS_PER_SEC);
+            tp->tv_nsec = (long)(delta_ns % NS_PER_SEC);
         } else {
             tp->tv_sec = (time_t)(mono_ns / NS_PER_SEC);
             tp->tv_nsec = (long)(mono_ns % NS_PER_SEC);
@@ -95,7 +107,7 @@ int gettimeofday(struct timeval *tv, void *tz) {
         return -1;
     }
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         return -1;
     }
     tv->tv_sec = ts.tv_sec;

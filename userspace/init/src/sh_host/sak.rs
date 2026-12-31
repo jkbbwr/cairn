@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cairn_sh::{ShellHost, domain_state_name};
-use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes};
+use cairn_std::{DEFAULT_LOADER_SCRATCH_VA, SpawnConfig, spawn_elf_from_bytes_with_hook};
 use cairn_svc::log_svc::AuditKind;
 use cairn_test::{
     CapId, Sqe, TrustTier, domain_state, enter_flags, opcode, ring_enter, spawn_role,
@@ -13,7 +13,7 @@ use cairn_test::{
 };
 
 use super::InitShellHost;
-use crate::proc_host::{MAX_PROC_SQE_BATCH, push_proc_cqe};
+use crate::proc_host::{MAX_PROC_SQE_BATCH, push_proc_cqe, set_domain_debug_name};
 use crate::supervisor::{RestartPolicy, TrackedDomain, create_consumer_ring, unmap_peer_ring};
 use crate::{CAP_SHELL_USER_QUOTA, SH_RING_VA, proportional_child_quota};
 
@@ -136,7 +136,16 @@ impl InitShellHost {
             };
             let spawn_res = {
                 let sys = self.sys.as_mut().expect("SystemRing missing");
-                spawn_elf_from_bytes(sys, &sh_elf, cfg, &mut self.next_ud)
+                spawn_elf_from_bytes_with_hook(
+                    sys,
+                    &sh_elf,
+                    cfg,
+                    &mut self.next_ud,
+                    |sys, next_ud, dom_cap| {
+                        set_domain_debug_name(sys, next_ud, dom_cap, "sh");
+                        Ok(())
+                    },
+                )
             };
             let Ok((sh_cap, sh_dom_id)) = spawn_res else {
                 let ud_q = self.alloc_ud();
@@ -170,6 +179,8 @@ impl InitShellHost {
                 lifecycle_mailbox_va: 0,
                 doorbell_cap: None,
                 is_core_service: false,
+                last_ring_enters: 0,
+                last_liveness_ns: 0,
             });
 
             let mut idle_polls = 0u32;

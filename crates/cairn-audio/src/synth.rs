@@ -66,7 +66,7 @@ pub fn generate_tone_s16(freq_hz: u32, duration_ms: u32, amplitude_pct: u8) -> V
     out
 }
 
-/// Generates a warm C-major triad chord (C4 + E4 + G4) at 48 kHz stereo S16LE.
+/// Generates a C-major triad chord (C4 + E4 + G4) at 48 kHz stereo S16LE.
 pub fn generate_chord_s16(duration_ms: u32, amplitude_pct: u8) -> Vec<u8> {
     let total_frames = ((MIXER_SAMPLE_RATE as u64) * (duration_ms.min(5000) as u64) / 1000) as usize;
     let amp = (amplitude_pct.min(100) as i32) * 240;
@@ -98,7 +98,7 @@ pub fn generate_chord_s16(duration_ms: u32, amplitude_pct: u8) -> Vec<u8> {
     out
 }
 
-/// Generates a crisp two-note startup/timer chime (A5 -> E6) at 48 kHz stereo S16LE.
+/// Generates a two-note startup/timer chime (A5 -> E6) at 48 kHz stereo S16LE.
 pub fn generate_chime_s16(amplitude_pct: u8) -> Vec<u8> {
     let mut out = generate_tone_s16(880, 140, amplitude_pct);
     out.extend_from_slice(&generate_tone_s16(1319, 220, amplitude_pct));

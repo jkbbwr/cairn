@@ -2,7 +2,7 @@
 //! compact `#![no_std]` binary TLV [`ErrorDetail`] wire codec for `BufferSlab` error replies
 //! (`cqe_flags::ERROR_DETAIL`).
 //!
-//! Designed to be 100% backwards-compatible with negative `errno::*` fast paths:
+//! Backwards-compatible with negative `errno::*` fast paths:
 //! - Services continue returning a negative `errno::*` in `Cqe.result`.
 //! - When rich diagnostics are helpful (e.g., capability rights diffs, ambiguous store
 //!   lookups, missing objects, actionable hints, causal chains), the service writes an
@@ -134,7 +134,7 @@ impl ErrorKind {
         }
     }
 
-    /// Best-effort mapping from a legacy flat `errno::*` code to a semantic [`ErrorKind`].
+    /// Best-effort mapping from a flat `errno::*` code to a semantic [`ErrorKind`].
     #[inline]
     pub const fn from_errno(code: i64) -> Self {
         match code {
@@ -332,7 +332,7 @@ pub struct ErrorDetail {
 
 #[cfg(any(feature = "alloc", test))]
 impl ErrorDetail {
-    /// Creates a new [`ErrorDetail`] with subsystem, semantic kind, legacy errno, and summary.
+    /// Creates a new [`ErrorDetail`] with subsystem, semantic kind, errno, and summary.
     pub fn new(
         subsys: ErrorSubsys,
         kind: ErrorKind,
@@ -352,7 +352,7 @@ impl ErrorDetail {
         }
     }
 
-    /// Synthesizes a clean [`ErrorDetail`] from a subsystem and legacy negative `errno::*` code.
+    /// Synthesizes an [`ErrorDetail`] from a subsystem and negative `errno::*` code.
     pub fn from_errno(subsys: ErrorSubsys, code: i64) -> Self {
         let kind = ErrorKind::from_errno(code);
         Self::new(subsys, kind, code, kind.as_str())

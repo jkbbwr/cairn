@@ -42,12 +42,10 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     let active_bitmap = unsafe { boot.active_bitmap() };
     let mut next_ud: u64 = 1;
 
-    // 1. Initialize lazy demand-zero heap.
     if HEAP.init_default(&mut sys).is_err() {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 1);
     }
 
-    // 2. Attach bootstrap SPSC ring (pre-mapped or via OP_RING_CREATE on BOOTSTRAP_ENDPOINT).
     let Some(mut server) = attach_bootstrap_or_endpoint(
         &boot,
         &mut sys,
@@ -58,7 +56,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
         RpcServer::shutdown_and_park(&mut sys, FAIL_MARKER_BASE | 2);
     };
 
-    // 3. Map Ring-0's read-only ClockVdsoPage for monotonic timestamps & SHA-256 hwcap.
     let mut clock = ClockVdso::map(&mut sys, &mut next_ud);
     if let Some(hwcap) = clock.hwcap() {
         init_crypto_hwcap(hwcap);
@@ -69,7 +66,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
     // Bootstrap channel is paired with the system supervisor (`init`, Admin privilege).
     let is_admin = true;
 
-    // 4. Serve `cairn.log.v1` SPSC requests with Dekker + `OP_WAIT_ANY` idle parking.
     loop {
         server.drain_wakeups(&mut sys, active_bitmap, |_| {});
 
@@ -100,7 +96,6 @@ pub extern "C" fn _start(boot_ptr: usize) -> ! {
             continue;
         }
 
-        // Race-free Dekker idle park using Ring-0 `OP_WAIT_ANY`.
         park_with_wait_any(
             &mut server,
             &mut sys,

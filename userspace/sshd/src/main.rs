@@ -222,8 +222,7 @@ fn connect_vault_from_env() -> Option<VaultClient> {
 }
 
 enum VaultHostKeyOutcome {
-    /// Unsealed a vault-protected Ed25519 host key envelope into a [`HostKey`] for
-    /// `cairn-ssh::SshServer` (which currently takes a concrete `HostKey` value).
+    /// Unsealed a vault-protected Ed25519 host key envelope into a [`HostKey`].
     UnsealedHostKey(HostKey, &'static str),
     /// Verified a hardware-isolated Ed25519 oracle key held strictly inside `vault-svc`
     /// (`vault_op::PUBLIC_KEY` + `vault_op::SIGN_ED25519`), printing its OpenSSH pubkey/fingerprint.
@@ -232,14 +231,13 @@ enum VaultHostKeyOutcome {
 
 /// Resolves `--vault-key <selector>` against `vault-svc` (`cairn.vault.v1`).
 ///
-/// Architectural note: `cairn-ssh::SshServer::new` currently requires a concrete `HostKey`
-/// value rather than a pluggable `SshHostSigner` trait (keeping `crates/cairn-ssh/` untouched).
-/// Therefore `--vault-key <selector>` supports:
+/// Because `cairn-ssh::SshServer::new` takes a concrete `HostKey` value, `--vault-key <selector>`
+/// supports:
 /// 1. Unsealing a vault-DEK-encrypted host key envelope stored in `cairn-store`
 ///    (`vault-host-key-<selector>` or `--host-key <obj>`) via `vault_op::UNSEAL_SECRET`
 ///    (and creating/sealing one via `vault_op::SEAL_SECRET` under `--keygen`) so the host
 ///    key is never stored in plaintext at rest.
-/// 2. Querying & self-testing a hardware-isolated Ed25519 key managed directly inside
+/// 2. Querying and self-testing a hardware-isolated Ed25519 key managed directly inside
 ///    `vault-svc` via `vault_op::PUBLIC_KEY` + `vault_op::SIGN_ED25519`.
 fn load_vault_host_key(
     vault_key: &str,

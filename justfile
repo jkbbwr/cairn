@@ -22,6 +22,26 @@ test-qemu-direct arch="all":
 build-libc arch="all":
     ./scripts/build-libc.sh {{arch}}
 
+# Prebuild Rust `std` rlibs and link `+cairn` into rustup (arch: all | aarch64 | x86_64 | riscv64)
+install-rust-toolchain arch="all":
+    ./scripts/install-rust-toolchain.sh {{arch}}
+
+# Build native Rust `std` sysroot overlay & app (arch: aarch64 | x86_64 | riscv64 | all)
+build-rust-std arch="aarch64" manifest="sdk/rust-std/examples/hello-std/Cargo.toml":
+    ./scripts/build-rust-std.sh {{arch}} {{manifest}}
+
+# Build the native Rust `std` + `egui` GUI demo using the `+cairn` rustup toolchain
+build-egui-demo arch="aarch64":
+    cargo +cairn build --release --manifest-path sdk/rust-std/examples/egui-demo/Cargo.toml --target-dir build/rust-cairn-test --target targets/{{ if arch == "riscv64" { "riscv64gc" } else { arch } }}-unknown-cairn.json -Z json-target-spec
+
+# Build the native Rust `std` + `egui` File Explorer & Inspector (`cairn-files`)
+build-cairn-files arch="aarch64":
+    cargo +cairn build --release --manifest-path sdk/rust-std/examples/cairn-files/Cargo.toml --target-dir build/rust-cairn-test --target targets/{{ if arch == "riscv64" { "riscv64gc" } else { arch } }}-unknown-cairn.json -Z json-target-spec
+
+# Stage Arch Linux ARM (aarch64) glibc + busybox + lua + jq sysroot onto build/ext4-aarch64.img
+stage-linux-sysroot *ARGS:
+    ./scripts/stage-linux-sysroot.sh {{ARGS}}
+
 # Launch interactive fish-like cairn-sh in QEMU (arch: aarch64 | x86_64 | riscv64; optional --reseed)
 shell arch="aarch64" *ARGS:
     ./scripts/run-shell.sh {{arch}} {{ARGS}}
@@ -96,10 +116,10 @@ clippy:
 
 # Verify C11 (cairn.h, cairn_app.h) and C++20 (cairn.hpp) SDK headers compile cleanly
 check-c-header:
-    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include "cairn.h"'
-    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include "cairn_app.h"'
-    c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c++ - <<< '#include "cairn.h"'
-    c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -ffreestanding -Iinclude -fsyntax-only -x c++ - <<< '#include "cairn.hpp"'
+    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include <cairn.h>'
+    cc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c - <<< '#include <cairn_app.h>'
+    c++ -std=c++11 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only -x c++ - <<< '#include <cairn.h>'
+    c++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fno-exceptions -fno-rtti -ffreestanding -Iinclude -fsyntax-only -x c++ - <<< '#include <cairn.hpp>'
 
 # Print the single workspace version (from Cargo.toml)
 version:

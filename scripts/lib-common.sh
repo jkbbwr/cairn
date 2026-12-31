@@ -247,7 +247,7 @@ CAIRN_STAGE1_COMMON_PKGS=(
 )
 
 CAIRN_STAGE1_GUI_EXTRA_PKGS=(
-    cairn-fb-svc cairn-term cairn-clock
+    cairn-fb-svc cairn-term cairn-gclock
 )
 
 CAIRN_STAGE2_PKGS=(
@@ -256,15 +256,15 @@ CAIRN_STAGE2_PKGS=(
     cairn-crash-svc cairn-dns-svc cairn-dev-svc cairn-audio-svc
     cairn-play cairn-httpd cairn-sshd cairn-ssh-bin cairn-curl
     cairn-nc cairn-dig cairn-tar cairn-hexdump cairn-sh-bin
-    cairn-edit cairn-top cairn-dmesg cairn-lspci cairn-stone
-    cairn-bench cairn-term cairn-clock cairn-mixer cairn-tracker cairn-fb-svc
-    cairn-linux-emu
+    cairn-edit cairn-top cairn-gtop cairn-sak-ui cairn-dmesg cairn-lspci cairn-shutdown cairn-stone
+    cairn-bench cairn-term cairn-clock cairn-gclock cairn-mixer cairn-gmixer
+    cairn-tracker cairn-fb-svc cairn-linux-emu
 )
 
 CAIRN_STAGE2_BINS=(
     net-svc vault-svc pty-svc usb-svc hid-svc time-svc log-svc session-svc
     crash-svc dns-svc dev-svc audio-svc play httpd sshd ssh curl nc dig tar hexdump sh
-    edit top dmesg lspci stone bench term clock mixer tracker fb-svc linux-emu
+    edit top gtop sak-ui dmesg lspci shutdown stone bench term clock gclock mixer gmixer tracker fb-svc linux-emu
 )
 
 CAIRN_EXTRA_WORKSPACE_PKGS=(
@@ -308,7 +308,7 @@ cairn_build_all() {
     local target pkg_flags=()
     target="$(cairn_target_for_arch "$arch")"
     cairn_pkg_args pkg_flags "${CAIRN_ALL_WORKSPACE_PKGS[@]}"
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
+    RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
         "${pkg_flags[@]}" \
@@ -409,7 +409,7 @@ cairn_build_and_seed_stage2() {
     echo "[$tag] Building Stage-2 userspace + SDK/guest payloads for arch=$arch ($target, profile=$CAIRN_PROFILE)..."
     local stage2_pkg_flags=()
     cairn_pkg_args stage2_pkg_flags "${CAIRN_STAGE2_PKGS[@]}"
-    RUSTFLAGS="-C relocation-model=pic" cargo build \
+    RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build \
         --manifest-path "$ROOT_DIR/Cargo.toml" \
         ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
         "${stage2_pkg_flags[@]}" \
@@ -428,6 +428,8 @@ cairn_build_and_seed_stage2() {
         cp "$bin_dir/$prog" "$stage2_stage/$prog"
     done
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-c.elf" "$stage2_stage/hello-c"
+    cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-ping.elf" "$stage2_stage/ipc-ping"
+    cp "$ROOT_DIR/build/sdk-bins-$arch/ipc-pong.elf" "$stage2_stage/ipc-pong"
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-cpp.elf" "$stage2_stage/hello-cpp"
     cp "$ROOT_DIR/build/sdk-bins-$arch/hello-zig.elf" "$stage2_stage/hello-zig"
     cp "$ROOT_DIR/build/sdk-bins-$arch/python.elf" "$stage2_stage/python"
@@ -448,6 +450,117 @@ cairn_build_and_seed_stage2() {
         "$seed_bin" put "$store_img" --size-mb "$store_mb" \
             --name cairn-boot-jingle --kind audio --space system --tag format=wav --tag role=boot-jingle \
             "$ROOT_DIR/assets/audio/cairn-boot-jingle.wav"
+    fi
+
+    # Optional native Rust `std` + `egui` File Explorer (`cairn-files`) in Start Menu.
+    local cairn_target=""
+    case "$arch" in
+        aarch64) cairn_target="aarch64-unknown-cairn" ;;
+        x86_64)  cairn_target="x86_64-unknown-cairn" ;;
+        riscv64) cairn_target="riscv64gc-unknown-cairn" ;;
+    esac
+    if [[ -n "$cairn_target" ]]; then
+        local cairn_files_dir="$ROOT_DIR/sdk/rust-std/examples/cairn-files"
+        local cairn_files_bin="$ROOT_DIR/build/rust-cairn-test/$cairn_target/release/cairn-files"
+        local cairn_files_alt="$cairn_files_dir/target/$cairn_target/release/cairn-files"
+        local cairn_target_json="$ROOT_DIR/targets/${cairn_target}.json"
+
+        if command -v rustup >/dev/null 2>&1 \
+            && rustup toolchain list 2>/dev/null | grep -q '^cairn' \
+            && [[ -f "$cairn_target_json" ]]; then
+            local cairn_sysroot
+            cairn_sysroot="$(rustc +cairn --print sysroot 2>/dev/null || true)"
+            local sysroot_lib="$cairn_sysroot/lib/rustlib/$cairn_target/lib"
+            if [[ -d "$sysroot_lib" ]]; then
+                if ! cairn_outputs_up_to_date "$cairn_files_bin" -- \
+                    "$cairn_files_dir/src" \
+                    "$cairn_files_dir/Cargo.toml" \
+                    "$ROOT_DIR/sdk/cairn-egui/src" \
+                    "$ROOT_DIR/sdk/cairn-window/src" \
+                    "$sysroot_lib"; then
+                    echo "[$tag] Building native egui cairn-files ($cairn_target)..."
+                    cargo +cairn build --release \
+                        --manifest-path "$cairn_files_dir/Cargo.toml" \
+                        --target-dir "$ROOT_DIR/build/rust-cairn-test" \
+                        --target "$cairn_target_json" \
+                        -Z json-target-spec
+                fi
+            fi
+        fi
+
+        local seed_files_bin=""
+        if [[ -s "$cairn_files_bin" ]]; then
+            seed_files_bin="$cairn_files_bin"
+        elif [[ -s "$cairn_files_alt" ]]; then
+            seed_files_bin="$cairn_files_alt"
+        fi
+
+        if [[ -n "$seed_files_bin" ]]; then
+            echo "[$tag] Seeding cairn-files into $store_img (Start Menu GUI app)..."
+            "$seed_bin" put "$store_img" --size-mb "$store_mb" \
+                --name cairn-files --kind bin --space system --seal \
+                --tag format=elf \
+                --tag ui=gui \
+                --tag label=Files \
+                --tag "desc=Native egui File Explorer" \
+                --tag icon=FL \
+                --tag caps=fs,store,gui \
+                --tag tier=user \
+                "$seed_files_bin"
+        else
+            echo "[$tag] Skipping cairn-files (+cairn toolchain/sysroot for $cairn_target not installed)"
+        fi
+
+        # Optional native Rust `std` + `egui` Code Editor (`cairn-edit-gui`) in Start Menu.
+        local cairn_edit_dir="$ROOT_DIR/sdk/rust-std/examples/cairn-edit"
+        local cairn_edit_bin="$ROOT_DIR/build/rust-cairn-test/$cairn_target/release/cairn-edit-gui"
+        local cairn_edit_alt="$cairn_edit_dir/target/$cairn_target/release/cairn-edit-gui"
+
+        if command -v rustup >/dev/null 2>&1 \
+            && rustup toolchain list 2>/dev/null | grep -q '^cairn' \
+            && [[ -f "$cairn_target_json" ]]; then
+            local cairn_sysroot
+            cairn_sysroot="$(rustc +cairn --print sysroot 2>/dev/null || true)"
+            local sysroot_lib="$cairn_sysroot/lib/rustlib/$cairn_target/lib"
+            if [[ -d "$sysroot_lib" ]]; then
+                if ! cairn_outputs_up_to_date "$cairn_edit_bin" -- \
+                    "$cairn_edit_dir/src" \
+                    "$cairn_edit_dir/Cargo.toml" \
+                    "$ROOT_DIR/sdk/cairn-egui/src" \
+                    "$ROOT_DIR/sdk/cairn-window/src" \
+                    "$sysroot_lib"; then
+                    echo "[$tag] Building native egui cairn-edit-gui ($cairn_target)..."
+                    cargo +cairn build --release \
+                        --manifest-path "$cairn_edit_dir/Cargo.toml" \
+                        --target-dir "$ROOT_DIR/build/rust-cairn-test" \
+                        --target "$cairn_target_json" \
+                        -Z json-target-spec
+                fi
+            fi
+        fi
+
+        local seed_edit_bin=""
+        if [[ -s "$cairn_edit_bin" ]]; then
+            seed_edit_bin="$cairn_edit_bin"
+        elif [[ -s "$cairn_edit_alt" ]]; then
+            seed_edit_bin="$cairn_edit_alt"
+        fi
+
+        if [[ -n "$seed_edit_bin" ]]; then
+            echo "[$tag] Seeding cairn-edit-gui as cairn-edit into $store_img (Start Menu GUI app)..."
+            "$seed_bin" put "$store_img" --size-mb "$store_mb" \
+                --name cairn-edit --kind bin --space system --seal \
+                --tag format=elf \
+                --tag ui=gui \
+                --tag label=Editor \
+                --tag "desc=Native egui Code Editor" \
+                --tag icon=ED \
+                --tag caps=fs,store,gui \
+                --tag tier=user \
+                "$seed_edit_bin"
+        else
+            echo "[$tag] Skipping cairn-edit (+cairn toolchain/sysroot for $cairn_target not installed)"
+        fi
     fi
 }
 
@@ -888,7 +1001,7 @@ cairn_launch_vm() {
     local stage1_desc="core services"
     if [[ "$mode" == "gui" ]]; then
         stage1_pkgs+=("${CAIRN_STAGE1_GUI_EXTRA_PKGS[@]}")
-        stage1_bins+=(fb-svc term clock)
+        stage1_bins+=(fb-svc term gclock)
         stage1_desc="GUI core services"
     fi
 
@@ -913,7 +1026,7 @@ cairn_launch_vm() {
 
         local stage1_pkg_flags=()
         cairn_pkg_args stage1_pkg_flags "${stage1_pkgs[@]}"
-        RUSTFLAGS="-C relocation-model=pic" cargo build \
+        RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build \
             --manifest-path "$ROOT_DIR/Cargo.toml" \
             ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"} \
             "${stage1_pkg_flags[@]}" \

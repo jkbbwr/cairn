@@ -619,6 +619,21 @@ impl AsyncHttpStream {
         }
     }
 
+    pub(crate) async fn write_all_pair(&mut self, head: &[u8], tail: &[u8]) -> cairn::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all_pair(head, tail).await,
+            Self::Tls(s) => {
+                if !head.is_empty() {
+                    s.write_all(head).await?;
+                }
+                if !tail.is_empty() {
+                    s.write_all(tail).await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn close(self) -> cairn::Result<()> {
         match self {
             Self::Plain(s) => s.close(),
@@ -631,31 +646,33 @@ impl AsyncHttpStream {
 pub(crate) struct HttpBufReader {
     buf: Vec<u8>,
     pos: usize,
+    filled: usize,
 }
 
 impl HttpBufReader {
     pub(crate) fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(READ_CHUNK_BYTES),
+            buf: alloc::vec![0u8; READ_CHUNK_BYTES],
             pos: 0,
+            filled: 0,
         }
     }
 
     #[inline]
     pub(crate) fn available(&self) -> &[u8] {
-        &self.buf[self.pos..]
+        &self.buf[self.pos..self.filled]
     }
 
     #[inline]
     pub(crate) fn consume(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.buf.len());
-        if self.pos == self.buf.len() {
-            self.buf.clear();
+        self.pos = (self.pos + n).min(self.filled);
+        if self.pos == self.filled {
             self.pos = 0;
-        } else if self.pos >= READ_CHUNK_BYTES && self.pos * 2 >= self.buf.len() {
-            let rem = self.buf.len() - self.pos;
-            self.buf.copy_within(self.pos.., 0);
-            self.buf.truncate(rem);
+            self.filled = 0;
+        } else if self.pos >= READ_CHUNK_BYTES && self.pos * 2 >= self.filled {
+            let rem = self.filled - self.pos;
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled = rem;
             self.pos = 0;
         }
     }
@@ -665,17 +682,15 @@ impl HttpBufReader {
         stream: &mut AsyncHttpStream,
         deadline_ns: Option<u64>,
     ) -> cairn::Result<usize> {
-        let old_len = self.buf.len();
-        self.buf.resize(old_len + READ_CHUNK_BYTES, 0);
-        match stream.read_until(&mut self.buf[old_len..], deadline_ns).await {
-            Ok(n) => {
-                self.buf.truncate(old_len + n);
-                Ok(n)
-            }
-            Err(e) => {
-                self.buf.truncate(old_len);
-                Err(e)
-            }
+        let need = self.filled + READ_CHUNK_BYTES;
+        if self.buf.len() < need {
+            self.buf.resize(need, 0);
         }
+        let end = self.filled + READ_CHUNK_BYTES;
+        let n = stream
+            .read_until(&mut self.buf[self.filled..end], deadline_ns)
+            .await?;
+        self.filled += n;
+        Ok(n)
     }
 }

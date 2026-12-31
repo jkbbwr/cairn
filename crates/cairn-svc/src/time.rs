@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(s_done.wall_unix_ns, base_wall + 25_000_000_000 + 10 * ms);
         assert_eq!(s_done.slew_ppb, 0);
 
-        // 2. High-delay sample (> 1s RTT) rejected!
+        // 2. High-delay sample (> 1s RTT) rejected.
         let high_delay = SyncSample {
             t1_ns: s_done.wall_unix_ns,
             t2_ns: s_done.wall_unix_ns + 600 * ms,
@@ -1640,7 +1640,7 @@ mod tests {
         assert!(!out_hd.applied);
         assert_eq!(out_hd.reject_reason, sync_reject::HIGH_DELAY);
 
-        // 3. High-jitter outlier (400 ms RTT vs 10 ms baseline -> 390 ms > 250 ms jitter cap) rejected!
+        // 3. High-jitter outlier (400 ms RTT vs 10 ms baseline -> 390 ms > 250 ms jitter cap) rejected.
         let high_jitter = SyncSample {
             t1_ns: s_done.wall_unix_ns,
             t2_ns: s_done.wall_unix_ns + 250 * ms,
@@ -1652,7 +1652,7 @@ mod tests {
         assert!(!out_hj.applied);
         assert_eq!(out_hj.reject_reason, sync_reject::HIGH_JITTER);
 
-        // 4. Clean low-delay large offset (+500 ms >= 128 ms) -> must STEP immediately!
+        // 4. Clean low-delay large offset (+500 ms >= 128 ms) -> must step immediately.
         let t_step_mono = t0_mono + 30_000_000_000;
         let pre_step = engine.snapshot(t_step_mono).wall_unix_ns;
         let large = SyncSample {
@@ -1708,7 +1708,7 @@ mod tests {
         // 1970-01-01T00:00:00.000000000Z
         assert_eq!(format_iso8601_local(0, 0), "1970-01-01T00:00:00.000000000Z");
 
-        // 2024-02-29T23:30:15.123456789Z (leap day!)
+        // 2024-02-29T23:30:15.123456789Z (leap day)
         // Days from 1970-01-01 to 2024-02-29 = 19782
         let leap_secs = 19_782u64 * 86_400 + 23 * 3600 + 30 * 60 + 15;
         let leap_ns = leap_secs * 1_000_000_000 + 123_456_789;
@@ -1868,7 +1868,7 @@ mod tests {
         assert_eq!(snap0.tz_name_str(), "America/New_York");
         assert!(snap0.synced);
 
-        // Submit small SNTP sample (+20 ms) over IPC -> slewed!
+        // Submit small SNTP sample (+20 ms) over IPC -> slewed.
         let ms = 1_000_000u64;
         let outcome = client
             .sync_sample(

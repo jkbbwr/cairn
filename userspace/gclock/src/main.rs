@@ -1,4 +1,8 @@
-//! Native graphical Analog/Digital Clock & Stopwatch widget (`clock --gui`) over
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), no_main)]
+#![cfg_attr(test, allow(dead_code, unused_imports))]
+
+//! Native graphical Analog/Digital Clock & Stopwatch widget (`gclock`) over
 //! `cairn.fb.v1` + `cairn-gpu`.
 //!
 //! Renders a responsive dark-slate pixel UI into a zero-copy `MemoryObject` surface:
@@ -12,14 +16,128 @@
 //!   bottom control pills, honoring `cairn::lifecycle` (`Stop`/`Shutdown`/`Interrupt`).
 //! - Zero busy-spinning: parks in `OP_WAIT_ANY` between input polls and 100 ms / 250 ms ticks.
 
+extern crate alloc;
+
 use alloc::format;
 use alloc::string::String;
 
 use cairn::gui::{Canvas, FbInputEvent, GuiWindow, GuiWindowConfig, Rect, fb_input_kind};
 use cairn::prelude::*;
-use cairn::std::time;
+use cairn::std::{env, time};
 
-use crate::{UtcDateTime, format_uptime};
+const USAGE: &str = "\
+usage: gclock [--help]
+
+Cairn OS native graphical Analog/Digital Clock & Stopwatch widget (cairn.fb.v1 + cairn-gpu).
+Launch from the CAIRN Start Menu, Super+C, or type `gclock` inside GUI term.
+For the CLI date/time printout, run `clock`.
+
+GUI Keybindings & Clickable Controls:
+  m        Toggle Clock <-> Stopwatch mode
+  Space    Start / Pause Stopwatch
+  r        Reset Stopwatch
+  h        Toggle 24h / 12h clock format
+  s        Toggle smooth 10 Hz sweep vs crisp 1 Hz second tick
+  q / Esc  Quit";
+
+/// Decoded UTC Gregorian calendar date and wall-clock time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UtcDateTime {
+    year: i32,
+    month: u8,
+    day: u8,
+    /// `0 = Sun`, `1 = Mon`, ..., `6 = Sat`.
+    weekday: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+impl UtcDateTime {
+    /// Converts a Unix timestamp in seconds (`0` = `1970-01-01 00:00:00 UTC`) into a
+    /// proleptic Gregorian UTC date and time (pure `#![no_std]`, zero floats).
+    const fn from_unix_secs(unix_secs: u64) -> Self {
+        let secs_of_day = (unix_secs % 86_400) as u32;
+        let hour = (secs_of_day / 3600) as u8;
+        let minute = ((secs_of_day % 3600) / 60) as u8;
+        let second = (secs_of_day % 60) as u8;
+
+        let days = (unix_secs / 86_400) as i64;
+        let weekday = ((days + 4).rem_euclid(7)) as u8;
+
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+
+        Self {
+            year,
+            month: m as u8,
+            day: d as u8,
+            weekday,
+            hour,
+            minute,
+            second,
+        }
+    }
+
+    #[inline]
+    const fn weekday_str(&self) -> &'static str {
+        WEEKDAY_NAMES[(self.weekday as usize) % 7]
+    }
+
+    fn format_date(&self) -> String {
+        format!(
+            "{} {:04}-{:02}-{:02} UTC",
+            self.weekday_str(),
+            self.year,
+            self.month,
+            self.day
+        )
+    }
+
+    fn format_time(&self, use_24h: bool) -> (String, Option<&'static str>) {
+        if use_24h {
+            (
+                format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second),
+                None,
+            )
+        } else {
+            let am_pm = if self.hour < 12 { "AM" } else { "PM" };
+            let h12 = match self.hour % 12 {
+                0 => 12,
+                h => h,
+            };
+            (
+                format!("{:02}:{:02}:{:02}", h12, self.minute, self.second),
+                Some(am_pm),
+            )
+        }
+    }
+}
+
+/// Formats monotonic uptime nanoseconds as `"HH:MM:SS"` (or `"Dd HH:MM:SS"` when >= 24h).
+fn format_uptime(uptime_ns: u64) -> String {
+    let total_s = uptime_ns / 1_000_000_000;
+    let days = total_s / 86_400;
+    let rem = total_s % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    if days > 0 {
+        format!("{days}d {hh:02}:{mm:02}:{ss:02}")
+    } else {
+        format!("{hh:02}:{mm:02}:{ss:02}")
+    }
+}
 
 // Evdev keycodes for interactive controls.
 const KEY_ESC: u32 = 1;
@@ -44,7 +162,7 @@ const STEP_FRAME_NS: u64 = 250_000_000;
 /// Maximum `OP_WAIT_ANY` sleep slice (`40 ms`) for crisp input responsiveness.
 const INPUT_WAIT_SLICE_NS: u64 = 40_000_000;
 
-// Dark observability slate palette (`0x00RRGGBB`) matching `top --gui` & `fb-svc`.
+// Dark observability slate palette (`0x00RRGGBB`) matching `gtop` & `fb-svc`.
 const BG_ROOT: u32 = 0x000B_1120;
 const BG_CARD: u32 = 0x0011_1C33;
 const BG_WELL: u32 = 0x0009_0F1D;
@@ -538,7 +656,7 @@ impl ClockWidgetState {
         draw_circle_ring(canvas, cx, cy, r, r - 2, BORDER_DIAL, 255);
         draw_circle_ring(canvas, cx, cy, r, r - 1, ring_accent, 140);
 
-        // In Stopwatch mode, paint a glowing clockwise radial progress sweep around the rim!
+        // In Stopwatch mode, paint a clockwise radial progress sweep around the rim.
         if self.mode == ClockMode::Stopwatch {
             let sw_ms = (self.stopwatch_elapsed_ns() / 1_000_000) % 60_000;
             let sweep_tenths = ((sw_ms * 3600) / 60_000) as i32;
@@ -1203,9 +1321,9 @@ fn draw_centered_clipped_8x8(
 
 // --- Zero-copy `GuiWindow` event loop ---
 
-/// Entrypoint for `clock --gui`: connects to `fb-svc`, creates `"Cairn Clock"`,
+/// Entrypoint for `gclock`: connects to `fb-svc`, creates `"Cairn Clock"`,
 /// and runs the zero-busy-spin `OP_WAIT_ANY` analog/digital clock & stopwatch loop.
-pub(crate) fn run_gui() -> Result<()> {
+fn run_gui() -> Result<()> {
     let cfg = GuiWindowConfig::new("Cairn Clock", DEFAULT_GUI_W, DEFAULT_GUI_H)
         .with_min_size(MIN_GUI_W, MIN_GUI_H)
         .with_max_size(MAX_GUI_W, MAX_GUI_H)
@@ -1315,6 +1433,22 @@ pub(crate) fn run_gui() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+#[cairn::main]
+fn main() -> Result<()> {
+    for arg in env::args() {
+        if arg == "--help" || arg == "-h" {
+            println!("{USAGE}");
+            return Ok(());
+        }
+    }
+    if !GuiWindow::has_fb_env() {
+        println!("gclock: requires Cairn graphical desktop (launch via [CAIRN] -> Clock or Super+C; use `clock` for CLI)");
+        return Ok(());
+    }
+    run_gui()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,7 +1507,7 @@ mod tests {
         assert!(canvas_land.dirty_rect().is_some());
         assert_eq!(st.pill_count, 4);
 
-        // Click first pill ([M] Stopw) -> switches into Stopwatch mode!
+        // Click first pill ([M] Stopw) -> switches into Stopwatch mode.
         let p0 = st.pills[0];
         assert_eq!(
             st.handle_click((p0.rect.x + 8) as i32, (p0.rect.y + 8) as i32),

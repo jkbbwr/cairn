@@ -1,4 +1,4 @@
-//! Zero-dependency `#![no_std]` + `alloc` TLS 1.3 (RFC 8446) client implementing
+//! `#![no_std]` + `alloc` TLS 1.3 (RFC 8446) client implementing
 //! `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `TLS_AES_128_GCM_SHA256` (`0x1301`),
 //! and `TLS_AES_256_GCM_SHA384` (`0x1302`) with X25519 key exchange and X.509v3 +
 //! Ed25519 / ECDSA P-256 / ECDSA P-384 authentication.

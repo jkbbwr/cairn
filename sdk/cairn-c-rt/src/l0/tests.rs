@@ -526,3 +526,130 @@ fn wx_memory_guards_va_allocator_and_sqe_encoding() {
     assert_eq!(rev.opcode, opcode::OP_CAP_REVOKE);
     assert_eq!(rev.cap_or_grant, 33);
 }
+
+#[test]
+fn ipc_multi_slot_send_poll_reply_and_out_of_order_child_replies() {
+    use core::mem::size_of;
+    use super::ipc::DEFAULT_IPC_SLAB_SLOTS;
+
+    assert_eq!(size_of::<CairnIpcChannel>(), 176);
+
+    #[repr(C, align(4096))]
+    struct TestIpcRegion([u8; (2 + DEFAULT_IPC_SLAB_SLOTS) * PAGE_SIZE]);
+
+    let mut region = Box::new(TestIpcRegion([0u8; (2 + DEFAULT_IPC_SLAB_SLOTS) * PAGE_SIZE]));
+    let base = region.0.as_mut_ptr();
+    unsafe {
+        base.cast::<ProducerControl>().write(ProducerControl::new());
+        base.add(PAGE_SIZE)
+            .cast::<ConsumerControl>()
+            .write(ConsumerControl::new());
+    }
+    let va = base as usize as u64;
+
+    let mut parent = CairnIpcChannel {
+        ring_va: va,
+        child_handle: 1,
+        peer_domain_id: 2,
+        db_cap: CapId::INVALID.raw(),
+        ring_len: 32,
+        slot_size: PAGE_SIZE as u32,
+        slab_slot: 4,
+        slab_gen: 9,
+        is_producer: 1,
+        active: 1,
+        last_slot_idx: 0,
+        in_flight_mask: 0,
+        next_slot: 0,
+        next_tag: 1,
+        slot_tags: [0; DEFAULT_IPC_SLAB_SLOTS],
+    };
+    let mut child = CairnIpcChannel {
+        is_producer: 0,
+        child_handle: 0,
+        peer_domain_id: 1,
+        ..parent
+    };
+
+    // Null & empty poll guards.
+    let mut out_tag = 99u64;
+    let mut resp = [0u8; 64];
+    assert_eq!(
+        unsafe { cairn_ipc_send(ptr::null_mut(), 1, ptr::null(), 0) },
+        errno::ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { cairn_ipc_poll_reply(&mut parent, &mut out_tag, resp.as_mut_ptr(), resp.len(), 0) },
+        errno::ERR_AGAIN
+    );
+    assert_eq!(out_tag, 0);
+
+    // Pipeline all 16 slab slots simultaneously.
+    let mut tags = [0u64; DEFAULT_IPC_SLAB_SLOTS];
+    for (i, slot_tag) in tags.iter_mut().enumerate() {
+        let req = [i as u8; 12];
+        let rc = unsafe { cairn_ipc_send(&mut parent, 10 + i as u16, req.as_ptr(), req.len()) };
+        assert_eq!(rc, (i as i64) + 1);
+        *slot_tag = rc as u64;
+    }
+    assert_eq!(parent.in_flight_mask, 0xFFFF);
+
+    // 17th send must fail with ERR_AGAIN while all 16 slots are in flight.
+    assert_eq!(
+        unsafe { cairn_ipc_send(&mut parent, 99, b"full".as_ptr(), 4) },
+        errno::ERR_AGAIN
+    );
+
+    // Child receives all 16 messages before replying.
+    let mut rx_tags = [0u64; DEFAULT_IPC_SLAB_SLOTS];
+    for i in 0..DEFAULT_IPC_SLAB_SLOTS {
+        let mut op = 0u16;
+        let mut tag = 0u64;
+        let mut rx = [0u8; 32];
+        let n = unsafe { cairn_ipc_recv(&mut child, &mut op, &mut tag, rx.as_mut_ptr(), rx.len(), 0) };
+        assert_eq!(n, 12);
+        assert_eq!(op, 10 + i as u16);
+        assert_eq!(tag, tags[i]);
+        assert_eq!(&rx[..12], &[i as u8; 12]);
+        rx_tags[i] = tag;
+    }
+    assert_eq!(
+        unsafe { cairn_ipc_recv(&mut child, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0, 0) },
+        errno::ERR_AGAIN
+    );
+
+    // Child replies in reverse order (with slot 5 returning negative error status).
+    for (i, &tag) in rx_tags.iter().enumerate().rev() {
+        if i == 5 {
+            assert_eq!(
+                unsafe { cairn_ipc_reply(&mut child, tag, errno::ERR_NOSYS, ptr::null(), 0) },
+                errno::OK
+            );
+        } else {
+            let reply = [(0x50 + i) as u8; 6];
+            assert_eq!(
+                unsafe { cairn_ipc_reply(&mut child, tag, 0, reply.as_ptr(), reply.len()) },
+                errno::OK
+            );
+        }
+    }
+
+    // Parent polls all 16 replies and confirms every slot is released and payload matches.
+    for i in (0..DEFAULT_IPC_SLAB_SLOTS).rev() {
+        let mut tag = 0u64;
+        let rc = unsafe { cairn_ipc_poll_reply(&mut parent, &mut tag, resp.as_mut_ptr(), resp.len(), 0) };
+        assert_eq!(tag, tags[i]);
+        if i == 5 {
+            assert_eq!(rc, errno::ERR_NOSYS);
+        } else {
+            assert_eq!(rc, 6);
+            assert_eq!(&resp[..6], &[(0x50 + i) as u8; 6]);
+        }
+    }
+    assert_eq!(parent.in_flight_mask, 0);
+
+    // Slot rotation continues cleanly after draining.
+    let next_rc = unsafe { cairn_ipc_send(&mut parent, 42, b"hi".as_ptr(), 2) };
+    assert_eq!(next_rc, (DEFAULT_IPC_SLAB_SLOTS as i64) + 1);
+    assert_eq!(parent.in_flight_mask, 1u16 << 0);
+}

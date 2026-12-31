@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` + `alloc` RFC 8446 TLS 1.3 server state machine.
+//! `#![no_std]` + `alloc` RFC 8446 TLS 1.3 server state machine.
 //!
 //! Supports `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), `TLS_AES_256_GCM_SHA384` (`0x1302`),
 //! and `TLS_AES_128_GCM_SHA256` (`0x1301`) with X25519 ECDH key exchange, pluggable
@@ -660,7 +660,7 @@ impl<S: TlsSigner> Tls13Server<S> {
             return Err(TlsError::DecryptFailed);
         }
 
-        // Handshake authenticated! Switch both directions to application traffic keys and
+        // Handshake authenticated; switch both directions to application traffic keys and
         // immediately scrub handshake secrets.
         self.tx_keys = self.app_tx_keys.take();
         self.rx_keys = self.app_rx_keys.take();
@@ -712,7 +712,12 @@ impl<S: TlsSigner> Tls13Server<S> {
             }
             let msg: Vec<u8> = self.rx_hs_buf.drain(..total).collect();
             match msg_type {
-                HS_KEY_UPDATE => self.handle_key_update(&msg[4..], out)?,
+                HS_KEY_UPDATE => {
+                    if !self.rx_hs_buf.is_empty() {
+                        return Err(TlsError::UnexpectedMessage);
+                    }
+                    self.handle_key_update(&msg[4..], out)?;
+                }
                 _ => return Err(TlsError::UnexpectedMessage),
             }
         }
@@ -722,7 +727,7 @@ impl<S: TlsSigner> Tls13Server<S> {
     /// Feeds raw TCP bytes from the client into the TLS 1.3 server state machine,
     /// returning a structured [`TlsError`] on failure.
     ///
-    /// Handles all phases seamlessly — including fragmented records, legacy client
+    /// Handles all handshake and application phases, including fragmented records, legacy client
     /// `ChangeCipherSpec` compatibility records (RFC 8446 §D.4), and application data
     /// coalesced immediately after client `Finished`.
     pub fn process_client_bytes_typed(

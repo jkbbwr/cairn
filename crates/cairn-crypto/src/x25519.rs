@@ -173,9 +173,45 @@ impl Fe {
         Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64])
     }
 
+    /// Dedicated 15-product constant-time field squaring in `GF(2^255 - 19)`.
     #[inline]
     pub(crate) fn sq(self) -> Self {
-        self.mul(self)
+        let a = self.0;
+        let a0 = a[0] as u128;
+        let a1 = a[1] as u128;
+        let a2 = a[2] as u128;
+        let a3 = a[3] as u128;
+        let a4 = a[4] as u128;
+
+        let a0_2 = a0 * 2;
+        let a1_2 = a1 * 2;
+        let a1_38 = a1 * 38;
+        let a2_38 = a2 * 38;
+        let a3_19 = a3 * 19;
+        let a3_38 = a3 * 38;
+        let a4_19 = a4 * 19;
+
+        let mut t0 = a0 * a0 + a1_38 * a4 + a2_38 * a3;
+        let mut t1 = a0_2 * a1 + a2_38 * a4 + a3_19 * a3;
+        let mut t2 = a0_2 * a2 + a1 * a1 + a3_38 * a4;
+        let mut t3 = a0_2 * a3 + a1_2 * a2 + a4_19 * a4;
+        let mut t4 = a0_2 * a4 + a1_2 * a3 + a2 * a2;
+
+        let m = MASK51 as u128;
+        t1 += t0 >> 51;
+        t0 &= m;
+        t2 += t1 >> 51;
+        t1 &= m;
+        t3 += t2 >> 51;
+        t2 &= m;
+        t4 += t3 >> 51;
+        t3 &= m;
+        t0 += (t4 >> 51) * 19;
+        t4 &= m;
+        t1 += t0 >> 51;
+        t0 &= m;
+
+        Self([t0 as u64, t1 as u64, t2 as u64, t3 as u64, t4 as u64])
     }
 
     fn sq_n(mut self, n: usize) -> Self {

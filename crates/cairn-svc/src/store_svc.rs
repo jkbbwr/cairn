@@ -907,7 +907,7 @@ impl StoreServiceClient {
     /// returning its assigned `ObjId`.
     ///
     /// Automatically uses single-RPC [`store_svc_op::PUT`] when the encoded request fits in one
-    /// slab slot, and seamlessly upgrades to chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` when
+    /// slab slot, and upgrades to chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT` when
     /// `data` exceeds single-slot capacity (up to [`STORE_MAX_STAGED_PUT_BYTES`]).
     pub fn put(
         &mut self,
@@ -964,7 +964,7 @@ impl StoreServiceClient {
     }
 
     /// Scoped, policy-enforced upsert keyed by `(owner, space, kind, name)`
-    /// (`store_svc_op::PUT_SCOPED`, upgrading seamlessly to strict chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT`
+    /// (`store_svc_op::PUT_SCOPED`, upgrading to chunked `PUT_BEGIN`/`PUT_CHUNK`/`PUT_COMMIT`
     /// when `data` exceeds single-slot capacity).
     #[allow(clippy::too_many_arguments)]
     pub fn put_scoped_in_space(
@@ -2688,7 +2688,7 @@ mod tests {
         let dtext = core::str::from_utf8(&dbuf[..dlen]).unwrap();
         assert!(dtext.contains(STORE_SVC_PROTOCOL));
 
-        // Chunked >4 KiB PUT (12 KiB across 3 slab chunks) + get_vec + large-slice get!
+        // Chunked >4 KiB PUT (12 KiB across 3 slab chunks) + get_vec + large-slice get.
         let large_payload: Vec<u8> = (0..12_288usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
         let big_id = client
             .put(&mut sys, "large.bin", &[("kind", "stream")], &large_payload)
@@ -2706,7 +2706,7 @@ mod tests {
             .expect("get_vec capped failed");
         assert_eq!(partial, &large_payload[..5000]);
 
-        // Verify large-slice `get()` seamlessly uses chunked reads without 4 KiB truncation.
+        // Verify large-slice `get()` uses chunked reads without 4 KiB truncation.
         let mut big_out = vec![0u8; 16_384];
         let big_n = client
             .get(&mut sys, "large.bin", &mut big_out)
@@ -2714,7 +2714,7 @@ mod tests {
         assert_eq!(big_n, large_payload.len());
         assert_eq!(&big_out[..big_n], large_payload.as_slice());
 
-        // Scoped PUT/GET, ObjId GET/META/DELETE, and FIND_AMBIGUOUS loopback verification!
+        // Scoped PUT/GET, ObjId GET/META/DELETE, and FIND_AMBIGUOUS loopback verification.
         let sshd_cfg = client
             .put_scoped(&mut sys, "sshd", "config", "config", &[("schema", "1")], b"port=22")
             .expect("PUT_SCOPED sshd");

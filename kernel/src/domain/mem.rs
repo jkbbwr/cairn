@@ -19,7 +19,9 @@ use crate::arch::MapFlags;
 use crate::hw;
 use crate::mm::frame::{self, PhysAddr};
 
-use super::state::{IPC_STATE, QUOTAS, domain_meta};
+use super::state::{
+    IOMMU_DOMAINS_COUNT, IPC_STATE, QUOTAS, domain_meta, sync_dma_drain_deadline,
+};
 use super::{
     IommuMapping, KernelRuntime, MAX_ANON_RANGES, MemMapping, MemoryObject, SYS_PROD_VA,
     VCoreState, validate_user_va_range,
@@ -110,6 +112,7 @@ impl KernelRuntime {
             hw::iommu::with_backend(|be| be.free_domain(entry.iommu_domain_id));
             self.iommu_devices
                 .retain(|&(dom, _)| dom != entry.iommu_domain_id);
+            IOMMU_DOMAINS_COUNT.store(self.iommu_devices.len() as u32, Ordering::Relaxed);
             self.revoked_iommu_domains
                 .retain(|&dom| dom != entry.iommu_domain_id);
         }
@@ -121,6 +124,7 @@ impl KernelRuntime {
     pub(super) fn poll_expired_dma_drains(&mut self) {
         if self.dma_drain.is_empty() {
             self.earliest_dma_drain_deadline_ns = u64::MAX;
+            sync_dma_drain_deadline(u64::MAX);
             return;
         }
         let now = crate::arch::monotonic_ns();
@@ -130,8 +134,10 @@ impl KernelRuntime {
         }
         if self.dma_drain.is_empty() {
             self.earliest_dma_drain_deadline_ns = u64::MAX;
+            sync_dma_drain_deadline(u64::MAX);
         } else if now >= self.earliest_dma_drain_deadline_ns {
             self.earliest_dma_drain_deadline_ns = now.saturating_add(1_000_000);
+            sync_dma_drain_deadline(self.earliest_dma_drain_deadline_ns);
         }
     }
 
@@ -203,6 +209,9 @@ impl KernelRuntime {
                     Err(e) => return Cqe::simple(sqe.user_data, e, 0),
                 }
             } else {
+                if let Err(e) = mem.vma.reserve_fixed_va(requested_va, total_map_bytes) {
+                    return Cqe::simple(sqe.user_data, e, 0);
+                }
                 requested_va
             };
             for p in 0..pages {
@@ -212,9 +221,7 @@ impl KernelRuntime {
                     for r in 0..p {
                         let _ = mem.vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                     }
-                    if auto_allocated {
-                        mem.vma.free_auto_va(dst_va, total_map_bytes);
-                    }
+                    mem.vma.free_auto_va(dst_va, total_map_bytes);
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
             }
@@ -233,6 +240,9 @@ impl KernelRuntime {
                         Err(e) => return Cqe::simple(sqe.user_data, e, 0),
                     }
                 } else {
+                    if let Err(e) = mem.vma.reserve_fixed_va(requested_va, total_map_bytes) {
+                        return Cqe::simple(sqe.user_data, e, 0);
+                    }
                     requested_va
                 };
                 for p in 0..pages {
@@ -241,9 +251,7 @@ impl KernelRuntime {
                             let _ = mem.vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                             frame::free_frame(prev_pa);
                         }
-                        if auto_allocated {
-                            mem.vma.free_auto_va(dst_va, total_map_bytes);
-                        }
+                        mem.vma.free_auto_va(dst_va, total_map_bytes);
                         return Cqe::simple(sqe.user_data, errno::ERR_NOMEM, 0);
                     };
                     let src_off = p * PAGE_SIZE;
@@ -262,9 +270,7 @@ impl KernelRuntime {
                             let _ = mem.vspace.unmap_page(dst_va + (r * PAGE_SIZE) as u64);
                             frame::free_frame(prev_pa);
                         }
-                        if auto_allocated {
-                            mem.vma.free_auto_va(dst_va, total_map_bytes);
-                        }
+                        mem.vma.free_auto_va(dst_va, total_map_bytes);
                         return Cqe::simple(sqe.user_data, e, 0);
                     }
                     allocated.push(pa);
@@ -428,7 +434,7 @@ impl KernelRuntime {
 
         // Enforce per-domain W^X dual-aliasing invariant: a domain may not concurrently map
         // the same MemoryObject with both WRITE and EXEC in its own address space (while
-        // permitting cross-domain supervisor RW mirrors such as `linux-emu`).
+        // permitting cross-domain supervisor RW mirrors).
         let want_write = (map_rights & cap_rights::WRITE) != 0;
         let want_exec = (map_rights & cap_rights::EXEC) != 0;
         if want_exec
@@ -695,14 +701,20 @@ impl KernelRuntime {
         }
         // Also prune/trim/split overlapping StandaloneSlab mappings so auto-VA reuse
         // followed by slab revocation can never unmap an unrelated mapping.
-        IPC_STATE.lock().prune_slab_mappings(target_id, va, len);
+        if super::STANDALONE_SLAB_PAGES.load(Ordering::Acquire) > 0 {
+            IPC_STATE.lock().prune_slab_mappings(target_id, va, len);
+        }
         // Prune any observer telemetry/flight mapping records unmapped by this domain.
         for dom in &mut self.domains {
-            dom.observer_maps
-                .retain(|&(obs_id, obs_va)| !(obs_id == target_id && obs_va >= va && obs_va < unmap_end));
+            if !dom.observer_maps.is_empty() {
+                dom.observer_maps
+                    .retain(|&(obs_id, obs_va)| !(obs_id == target_id && obs_va >= va && obs_va < unmap_end));
+            }
         }
 
-        self.shootdown_domain_tlb(target_id, asid);
+        if !super::VSpace::UNMAP_RANGE_BROADCASTS_TLB {
+            self.shootdown_domain_tlb(target_id, asid);
+        }
         Cqe::simple(sqe.user_data, errno::OK, 0)
     }
 
@@ -1091,10 +1103,17 @@ impl KernelRuntime {
             if mem.dead || mem.page_tables_freed {
                 return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
+            if let Err(e) = mem.vma.reserve_fixed_va(dst_va, PAGE_SIZE as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
             if let Err(e) = mem.vspace.map_page(dst_va, PhysAddr(uart_pa), flags) {
+                mem.vma.free_auto_va(dst_va, PAGE_SIZE as u64);
                 return Cqe::simple(sqe.user_data, e, 0);
             }
         }
+        let dom_id = self.domains[domain_idx].id;
+        let asid = self.domains[domain_idx].vspace_token.asid;
+        self.shootdown_domain_tlb(dom_id, asid);
         self.console_uart_mmio_owner = Some(self.domains[domain_idx].id);
         super::CONSOLE_OWNED_BY_USER.store(true, Ordering::Release);
         super::HAS_CONSOLE_WAITERS.store(false, Ordering::Release);
@@ -1139,6 +1158,9 @@ impl KernelRuntime {
             if mem.dead || mem.page_tables_freed {
                 return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
             }
+            if let Err(e) = mem.vma.reserve_fixed_va(dst_va, (pages * PAGE_SIZE) as u64) {
+                return Cqe::simple(sqe.user_data, e, 0);
+            }
             for p in 0..pages {
                 let va = dst_va.wrapping_add((p * PAGE_SIZE) as u64);
                 let pa = PhysAddr(base_aligned.wrapping_add((p * PAGE_SIZE) as u64));
@@ -1148,10 +1170,14 @@ impl KernelRuntime {
                             .vspace
                             .unmap_page(dst_va.wrapping_add((r * PAGE_SIZE) as u64));
                     }
+                    mem.vma.free_auto_va(dst_va, (pages * PAGE_SIZE) as u64);
                     return Cqe::simple(sqe.user_data, e, 0);
                 }
             }
         }
+        let dom_id = self.domains[domain_idx].id;
+        let asid = self.domains[domain_idx].vspace_token.asid;
+        self.shootdown_domain_tlb(dom_id, asid);
         Cqe::simple(sqe.user_data, bar.size as i64, 0)
     }
 
@@ -1192,6 +1218,7 @@ impl KernelRuntime {
         ) {
             Ok((cap_id, _)) => {
                 self.iommu_devices.push((iommu_dom, dev_idx));
+                IOMMU_DOMAINS_COUNT.store(self.iommu_devices.len() as u32, Ordering::Relaxed);
                 let ts = self.domain_timestamp_ns(domain_idx);
                 emit_flight(
                     self.domains[domain_idx].flight_page(),
@@ -1230,6 +1257,11 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
+        if self.revoked_iommu_domains.contains(&iommu_dom_id)
+            || !self.iommu_devices.iter().any(|&(dom, _)| dom == iommu_dom_id)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
 
         let iova = sqe.args[0];
         let user_va = sqe.args[1];
@@ -1385,6 +1417,11 @@ impl KernelRuntime {
             Ok(_) => return Cqe::simple(sqe.user_data, errno::ERR_BADCAP, 0),
             Err(e) => return Cqe::simple(sqe.user_data, e, 0),
         };
+        if self.revoked_iommu_domains.contains(&iommu_dom_id)
+            || !self.iommu_devices.iter().any(|&(dom, _)| dom == iommu_dom_id)
+        {
+            return Cqe::simple(sqe.user_data, errno::ERR_REVOKED, 0);
+        }
 
         let iova = sqe.args[0];
         let len = sqe.args[1];
@@ -1468,6 +1505,7 @@ impl KernelRuntime {
                 self.finish_dma_drain_unmap(entry, false);
                 if self.dma_drain.is_empty() {
                     self.earliest_dma_drain_deadline_ns = u64::MAX;
+                    sync_dma_drain_deadline(u64::MAX);
                 }
                 Cqe::simple(sqe.user_data, errno::OK, 0)
             }

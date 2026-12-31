@@ -10,7 +10,10 @@ use crate::{ShellDomainEntry, ShellSystemTelemetry, domain_state_name, trust_tie
 
 use super::header::compute_ops_per_sec;
 use super::render::compute_avg_cpu_tenths;
-use super::{DEFAULT_TERM_COLS, DEFAULT_TERM_ROWS};
+
+/// Minimum supported terminal dimensions for responsive TUI layout.
+pub(super) const MIN_TERM_COLS: usize = 48;
+pub(super) const MIN_TERM_ROWS: usize = 14;
 
 /// Allowed interactive refresh intervals in milliseconds (stepped via `-` / `+`).
 const REFRESH_STEPS_MS: [u64; 5] = [100, 250, 500, 1000, 2000];
@@ -94,8 +97,8 @@ impl TopState {
     /// Create a fresh monitor state sized to `(term_cols, term_rows)`.
     pub fn new(term_cols: usize, term_rows: usize) -> Self {
         Self {
-            term_cols: term_cols.clamp(DEFAULT_TERM_COLS, 240),
-            term_rows: term_rows.clamp(DEFAULT_TERM_ROWS, 120),
+            term_cols: term_cols.clamp(MIN_TERM_COLS, 240),
+            term_rows: term_rows.clamp(MIN_TERM_ROWS, 120),
             prev_telem: None,
             last_telem: None,
             cpu_history: VecDeque::with_capacity(64),
@@ -116,6 +119,21 @@ impl TopState {
             first_frame: true,
             esc_state: 0,
             csi_param: 0,
+        }
+    }
+
+    /// Update terminal dimensions dynamically (e.g. after window resize); returns `true`
+    /// if dimensions changed and a full-screen repaint was scheduled.
+    pub fn resize(&mut self, term_cols: usize, term_rows: usize) -> bool {
+        let nc = term_cols.clamp(MIN_TERM_COLS, 240);
+        let nr = term_rows.clamp(MIN_TERM_ROWS, 120);
+        if nc != self.term_cols || nr != self.term_rows {
+            self.term_cols = nc;
+            self.term_rows = nr;
+            self.first_frame = true;
+            true
+        } else {
+            false
         }
     }
 

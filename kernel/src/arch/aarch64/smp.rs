@@ -322,7 +322,7 @@ fn gicr_virt_for_cpu(cpu_id: usize, mpidr: u64) -> usize {
 }
 
 /// Wakes the calling CPU's GICv3 Redistributor, enables ICC system registers,
-/// and unmasks SGI 0 (`IPI_SGI_INTID`) and Non-Secure Physical Timer PPI 30.
+/// and unmasks SGI 0 (`IPI_SGI_INTID`) and EL1 Virtual Timer PPI 27.
 fn init_ap_gic(cpu_id: usize, mpidr: u64) {
     let gicr = gicr_virt_for_cpu(cpu_id, mpidr);
     unsafe {
@@ -341,7 +341,7 @@ fn init_ap_gic(cpu_id: usize, mpidr: u64) {
             mmio_write32(gicr + GICR_IPRIORITYR + i * 4, 0x8080_8080);
         }
 
-        // Enable SGI 0 (IPI) and Non-Secure Physical Timer PPI 30.
+        // Enable SGI 0 (IPI) and EL1 Virtual Timer PPI 27.
         mmio_write32(
             gicr + GICR_ISENABLER0,
             (1u32 << IPI_SGI_INTID) | (1u32 << super::timer::TIMER_PPI_INTID),
@@ -424,20 +424,17 @@ extern "C" fn cairn_ap_rust_entry(cpu_id: u64) -> ! {
     let mpidr = read_mpidr();
     CPU_MPIDR[cpu_idx].store(mpidr, Ordering::Release);
 
-    // Install EL1 exception vector table.
     super::vectors::install();
 
-    // Wake this CPU's GICv3 redistributor and enable ICC + SGI 0 + PPI 30.
+    // Wake this CPU's GICv3 redistributor and enable ICC + SGI 0 + PPI 27.
     init_ap_gic(cpu_idx, mpidr);
 
-    // Arm this AP's local physical timer (10 ms periodic tick) so EL0 VCores get preemptive IRQs.
+    // Arm this AP's local virtual timer (10 ms periodic tick) so EL0 VCores get preemptive IRQs.
     super::timer::init(10);
     super::cpu::enable_interrupts();
 
-    // Announce online status to BSP.
     CPUS[cpu_idx].online.store(1, Ordering::Release);
 
-    // Jump to the registered secondary-CPU entry function.
     let entry_addr = AP_ENTRY_FN.load(Ordering::Acquire);
     if entry_addr != 0 {
         let entry: fn(u32) -> ! = unsafe { core::mem::transmute(entry_addr) };
@@ -663,7 +660,7 @@ pub fn tlb_shootdown_all() {
 }
 
 /// Broadcasts an Inner-Shareable ASID-targeted EL1/EL0 TLB invalidation across all AArch64 cores
-/// via hardware `tlbi aside1is` (zero IPI overhead).
+/// via hardware `tlbi aside1is`.
 #[inline]
 pub fn tlb_shootdown_asid(asid: u16) {
     if asid == 0 {
@@ -684,28 +681,52 @@ pub fn tlb_shootdown_asid(asid: u16) {
 }
 
 /// Invalidates EL1/EL0 TLB entries for `asid` using AArch64 hardware Inner-Shareable
-/// `tlbi aside1is` broadcast (zero software IPIs; safe even for CPUs that previously ran
-/// `asid` and retain ASID-tagged entries).
+/// `tlbi aside1is` broadcast (covers CPUs that retain ASID-tagged entries without software IPIs).
 #[inline]
 pub fn tlb_shootdown_asid_mask(asid: u16, _cpu_mask: u64) {
     tlb_shootdown_asid(asid);
 }
 
-/// Returns monotonic elapsed nanoseconds from `CNTPCT_EL0` / `CNTFRQ_EL0`
-/// using `u128` intermediate arithmetic to avoid overflow.
+/// Cached fixed-point `(1_000_000_000 << 32) / cntfrq_el0` multiplier (`0` = uninitialized,
+/// `u64::MAX` = fallback to `u128` division) to avoid `mrs cntfrq_el0` and 128-bit division
+/// on every `monotonic_ns()` call.
+static CNT_MULT_SHIFT32: AtomicU64 = AtomicU64::new(0);
+
+/// Returns monotonic elapsed nanoseconds from `CNTVCT_EL0` / `CNTFRQ_EL0`
+/// using precomputed fixed-point `(cnt * mult) >> 32` multiplication (zero `u128` division).
 #[inline]
 pub fn monotonic_ns() -> u64 {
     let cnt: u64;
-    let freq: u64;
     unsafe {
         asm!(
-            "isb",
             "mrs {cnt}, cntvct_el0",
-            "mrs {freq}, cntfrq_el0",
             cnt = out(reg) cnt,
-            freq = out(reg) freq,
             options(nomem, nostack)
         );
+    }
+    let mut mult = CNT_MULT_SHIFT32.load(Ordering::Relaxed);
+    if mult == 0 {
+        let freq: u64;
+        unsafe {
+            asm!("mrs {freq}, cntfrq_el0", freq = out(reg) freq, options(nomem, nostack));
+        }
+        if freq == 0 {
+            return 0;
+        }
+        let m = ((1_000_000_000u128 << 32) + ((freq as u128) >> 1)) / (freq as u128);
+        mult = if m > 0 && m < (u64::MAX as u128) {
+            m as u64
+        } else {
+            u64::MAX
+        };
+        CNT_MULT_SHIFT32.store(mult, Ordering::Relaxed);
+    }
+    if mult != u64::MAX {
+        return (((cnt as u128) * (mult as u128)) >> 32) as u64;
+    }
+    let freq: u64;
+    unsafe {
+        asm!("mrs {freq}, cntfrq_el0", freq = out(reg) freq, options(nomem, nostack));
     }
     if freq == 0 {
         return 0;

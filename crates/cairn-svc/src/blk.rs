@@ -229,6 +229,124 @@ impl BlkServiceClient {
         Ok(())
     }
 
+    /// Reads `buf.len()` bytes (must be a non-zero multiple of 512) starting at `lba`
+    /// in maximal slab-sized multi-sector RPCs (8x-30x fewer IPCs and hardware commands).
+    pub fn read_sectors(
+        &mut self,
+        sys: &mut SystemRing,
+        lba: u64,
+        buf: &mut [u8],
+    ) -> Result<(), i64> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !buf.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(errno::ERR_INVAL);
+        }
+        let max_bytes = (self.rpc.slab().slot_size() as usize / SECTOR_SIZE) * SECTOR_SIZE;
+        if max_bytes == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut off = 0usize;
+        let mut cur_lba = lba;
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(max_bytes);
+            if self
+                .rpc
+                .slab()
+                .validate_range(DEFAULT_IO_SLOT_IDX, DEFAULT_IO_SLAB_OFFSET, chunk as u32)
+                .is_none()
+            {
+                return Err(errno::ERR_INVAL);
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                blk_op::READ_SECTOR,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk as u32,
+                [cur_lba, 0, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            if cqe.result != chunk as i64 {
+                return Err(errno::ERR_INVAL);
+            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            if !self.rpc.slab().read_into(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &mut buf[off..off + chunk],
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+            off += chunk;
+            cur_lba = cur_lba
+                .checked_add((chunk / SECTOR_SIZE) as u64)
+                .ok_or(errno::ERR_OVERFLOW)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `buf.len()` bytes (must be a non-zero multiple of 512) starting at `lba`
+    /// in maximal slab-sized multi-sector RPCs.
+    pub fn write_sectors(
+        &mut self,
+        sys: &mut SystemRing,
+        lba: u64,
+        buf: &[u8],
+    ) -> Result<(), i64> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if !buf.len().is_multiple_of(SECTOR_SIZE) {
+            return Err(errno::ERR_INVAL);
+        }
+        let max_bytes = (self.rpc.slab().slot_size() as usize / SECTOR_SIZE) * SECTOR_SIZE;
+        if max_bytes == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+
+        let mut off = 0usize;
+        let mut cur_lba = lba;
+        while off < buf.len() {
+            let chunk = (buf.len() - off).min(max_bytes);
+            if !self.rpc.slab_mut().write_from(
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                &buf[off..off + chunk],
+            ) {
+                return Err(errno::ERR_INVAL);
+            }
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                blk_op::WRITE_SECTOR,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk as u32,
+                [cur_lba, 0, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            if cqe.result != chunk as i64 {
+                return Err(errno::ERR_INVAL);
+            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            off += chunk;
+            cur_lba = cur_lba
+                .checked_add((chunk / SECTOR_SIZE) as u64)
+                .ok_or(errno::ERR_OVERFLOW)?;
+        }
+        Ok(())
+    }
+
     /// Queries the service's universal self-description (`SVC_OP_DESCRIBE`) into
     /// `out` via shared `BufferSlab` slot 0, returning the number of UTF-8 bytes written.
     pub fn describe(&mut self, sys: &mut SystemRing, out: &mut [u8; 512]) -> Result<usize, i64> {
@@ -319,12 +437,22 @@ impl BlockReader for RemoteBlockDevice<'_> {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
         self.client.read_sector(self.sys, lba, buf)
     }
+
+    #[inline]
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), i64> {
+        self.client.read_sectors(self.sys, lba, buf)
+    }
 }
 
 impl BlockDevice for RemoteBlockDevice<'_> {
     #[inline]
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
         self.client.write_sector(self.sys, lba, buf)
+    }
+
+    #[inline]
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), i64> {
+        self.client.write_sectors(self.sys, lba, buf)
     }
 
     #[inline]

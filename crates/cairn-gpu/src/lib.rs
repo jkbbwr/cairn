@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(canvas.dirty_rect(), None);
         assert_eq!(canvas.dirty_rect_count(), 0);
 
-        // Flush-adjacent characters coalesce into a single dirty rect!
+        // Flush-adjacent characters coalesce into a single dirty rect.
         canvas.draw_str_8x16(16, 16, "Hello!", 0xFFFFFF, Some(0x000000));
         assert_eq!(canvas.dirty_rect_count(), 1);
         let n = canvas.take_dirty_rects(&mut out);
@@ -529,7 +529,7 @@ mod tests {
             .unwrap();
         assert_eq!(merged, expected_union);
 
-        // Backward-compatible take_dirty() returns union and clears multi-rect list.
+        // take_dirty() returns union and clears multi-rect list.
         canvas.fill_rect(4, 4, 10, 10, 0x111111);
         canvas.fill_rect(60, 60, 10, 10, 0x222222);
         assert_eq!(canvas.take_dirty(), DirtyRect::new(4, 4, 66, 66));
@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(drv.iommu_kind(), iommu_kind::ARM_SMMUV3);
 
         // Clear initial full-screen dirty flag, draw a small sub-rect, and verify present()
-        // transfers ONLY that exact sub-rect with the proper byte offset!
+        // transfers only that exact sub-rect with the proper byte offset.
         drv.canvas_mut().clear_dirty();
         drv.canvas_mut().fill_rect(8, 10, 12, 6, 0x38BDF8);
         assert_eq!(drv.dirty_rect(), DirtyRect::new(8, 10, 12, 6));

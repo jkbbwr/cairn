@@ -1,8 +1,7 @@
 //! Pure `#![no_std]` declarative `STONEBUILD` parser and on-device build planner.
 //!
-//! Supports both declarative `STONEBUILD` recipes (e.g. `ports/hello-src/STONEBUILD`)
-//! and bash-array + `build()`/`package()` recipes (e.g. `ports/doom/STONEBUILD`) without
-//! requiring an external shell interpreter during `stone build` / `stone install <pkg>-src`.
+//! Supports both declarative `STONEBUILD` recipes and bash-array + `build()`/`package()`
+//! recipes without requiring an external shell interpreter during `stone build` / `stone install <pkg>-src`.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -461,7 +460,7 @@ fn parse_build_block(
             continue;
         }
 
-        // Detect final link line `$CC -o "build/doom.elf" ...` (without `-c`)
+        // Detect final link line `$CC -o "<output>" ...` (without `-c`).
         if !words.iter().any(|w| w == "-c")
             && let Some(o_idx) = words.iter().position(|w| w == "-o")
             && let Some(out) = words.get(o_idx + 1)
@@ -719,7 +718,7 @@ mod tests {
             vec![String::from("tcc"), String::from("cairn-sdk")]
         );
         assert!(sb.uses_custom_libc_srcs);
-        // 65 doom_core_srcs + 7 cairn_port_srcs + 7 cairn_libc_srcs = 79 files
+        // Verify all declared source arrays expanded into the compile list.
         assert!(
             sb.cc_sources.len() >= 70,
             "expected >= 70 doom C sources, got {}",

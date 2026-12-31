@@ -79,10 +79,13 @@ build_arch() {
 
     if cairn_outputs_up_to_date \
         "$out_dir/hello-c.elf" \
+        "$out_dir/ipc-ping.elf" \
+        "$out_dir/ipc-pong.elf" \
         "$out_dir/hello-cpp.elf" \
         "$out_dir/hello-zig.elf" \
         -- \
         "$REPO_ROOT/sdk/cairn-c-rt/src" \
+        "$REPO_ROOT/sdk/cairn-c-rt/c" \
         "$REPO_ROOT/sdk/cairn-c-rt/Cargo.toml" \
         "$REPO_ROOT/sdk/cairn-libc" \
         "$REPO_ROOT/sdk/c" \
@@ -130,6 +133,16 @@ build_arch() {
         -I"$REPO_ROOT/include"
     )
 
+    # Compile & archive L0 crt0 (`_start -> main`) and native formatter (`cairn_printf` / `cairn_snprintf`).
+    for rt_c_src in crt0 fmt; do
+        zig cc -std=c11 \
+            "${common_cc_flags[@]}" \
+            ${cc_arch_flags[@]+"${cc_arch_flags[@]}"} \
+            -c "$REPO_ROOT/sdk/cairn-c-rt/c/${rt_c_src}.c" \
+            -o "$obj_dir/cairn_${rt_c_src}.o"
+    done
+    zig ar rcs "$rt_lib" "$obj_dir/cairn_crt0.o" "$obj_dir/cairn_fmt.o"
+
     echo "==> [$arch] Compiling & linking hello-c.elf (C11)"
     zig cc -std=c11 \
         "${common_cc_flags[@]}" \
@@ -146,6 +159,26 @@ build_arch() {
         -o "$out_dir/hello-c.elf" \
         "$obj_dir/hello_c.o" \
         "$rt_lib"
+
+    for ipc_name in ipc_ping ipc_pong; do
+        local elf_name="${ipc_name//_/-}.elf"
+        echo "==> [$arch] Compiling & linking $elf_name (C11)"
+        zig cc -std=c11 \
+            "${common_cc_flags[@]}" \
+            ${cc_arch_flags[@]+"${cc_arch_flags[@]}"} \
+            -c "$REPO_ROOT/sdk/c/${ipc_name}.c" \
+            -o "$obj_dir/${ipc_name}.o"
+
+        "$LLD" -flavor gnu \
+            -T "$linker_script" \
+            --gc-sections \
+            --strip-debug \
+            -pie \
+            --no-dynamic-linker \
+            -o "$out_dir/$elf_name" \
+            "$obj_dir/${ipc_name}.o" \
+            "$rt_lib"
+    done
 
     echo "==> [$arch] Compiling & linking hello-cpp.elf (C++20)"
     zig c++ -std=c++20 \
@@ -190,7 +223,7 @@ build_arch() {
         "$rt_lib"
 
     echo "==> [$arch] Built:"
-    ls -lh "$out_dir/hello-c.elf" "$out_dir/hello-cpp.elf" "$out_dir/hello-zig.elf"
+    ls -lh "$out_dir/hello-c.elf" "$out_dir/ipc-ping.elf" "$out_dir/ipc-pong.elf" "$out_dir/hello-cpp.elf" "$out_dir/hello-zig.elf"
 }
 
 case "$TARGET_ARG" in

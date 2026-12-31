@@ -1103,7 +1103,7 @@ pub struct FsRouter {
     caps: DirCapTable,
     staged_writes: BTreeMap<u64, StagedWrite>,
     /// Single-entry streaming read cache `(cap_id, rel_path, bytes)` for `READ_CHUNK`.
-    /// Eliminates O(N^2) full-file re-reads across sequential 4 KiB slab chunks while
+    /// Avoids O(N^2) full-file re-reads across sequential 4 KiB slab chunks while
     /// re-reading on `offset == 0` (so external host/9P changes are always observed)
     /// and invalidating on any local mutation, unmount, or sync.
     last_read_cache: Option<(u32, String, Vec<u8>)>,
@@ -3125,7 +3125,7 @@ mount /tmp   from=mem:8M  fs=tmpfs  rights=rwx optional=false
             Err(errno::ERR_PERM)
         );
 
-        // Rights escalation must be strictly rejected!
+        // Rights escalation must be rejected.
         assert_eq!(
             router.attenuate_dir_cap(pub_ro, "", DirRights::READ | DirRights::WRITE),
             Err(errno::ERR_PERM)
@@ -3135,7 +3135,7 @@ mount /tmp   from=mem:8M  fs=tmpfs  rights=rwx optional=false
             Err(errno::ERR_PERM)
         );
 
-        // Path traversal / escape attacks must be strictly rejected on both attenuate and ops!
+        // Path traversal / escape attempts must be rejected on both attenuate and ops.
         for bad in [
             "..",
             "../secret/key.txt",
@@ -3160,7 +3160,7 @@ mount /tmp   from=mem:8M  fs=tmpfs  rights=rwx optional=false
         );
 
         // Cascading REVOKE_DIR_CAP on `pub_ro` must revoke both `pub_ro` and `nested_read`
-        // while keeping `root_cap` alive!
+        // while keeping `root_cap` alive.
         let revoked_count = router.revoke_dir_cap(pub_ro).expect("revoke pub_ro");
         assert_eq!(revoked_count, 2);
         assert_eq!(router.active_dir_cap_count(), 1);

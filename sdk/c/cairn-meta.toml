@@ -1,0 +1,2 @@
+name = "ipc-ping"
+caps = "stdio,proc_spawn"

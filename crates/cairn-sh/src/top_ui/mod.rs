@@ -3,7 +3,7 @@
 //!
 //! Renders 2-column per-CPU utilization bars (user/kernel/`SQPOLL` + role tags)
 //! and Cairn-native `Mem`, `Slb`, and `Qsb` bars alongside live domain/ring/IOMMU
-//! telemetry summaries — `#![no_std]` + `alloc`, zero external dependencies.
+//! telemetry summaries (`#![no_std]` + `alloc`).
 
 mod header;
 mod render;
@@ -44,13 +44,13 @@ pub fn probe_terminal_size_checked<H: ShellHost>(host: &mut H) -> TerminalProbe 
     host.write_str("\x1b[s\x1b[999;999H\x1b[6n\x1b[u");
 
     let start = host.monotonic_ns();
-    let deadline = start.saturating_add(60_000_000); // 60 ms
+    let deadline = start.saturating_add(120_000_000); // 120 ms
     let mut seq = [0u8; 32];
     let mut len = 0usize;
     let mut in_csi = false;
     let mut exit_requested = false;
 
-    const MAX_PROBE_POLLS: usize = 16;
+    const MAX_PROBE_POLLS: usize = 24;
     let mut polls = 0usize;
 
     loop {
@@ -88,8 +88,8 @@ pub fn probe_terminal_size_checked<H: ShellHost>(host: &mut H) -> TerminalProbe 
             if b == b'R' {
                 if let Some((rows, cols)) = parse_cpr_response(&seq[1..len - 1]) {
                     return TerminalProbe {
-                        cols: cols.clamp(80, 240),
-                        rows: rows.clamp(24, 120),
+                        cols: cols.clamp(40, 240),
+                        rows: rows.clamp(12, 120),
                         exit_requested,
                     };
                 }

@@ -502,6 +502,19 @@ impl StorePolicy {
 
         let mut extra_tags: Vec<(&'static str, &'static str)> = Vec::new();
 
+        // Append-only audit protection must inspect `existing.kind()` as well as the incoming
+        // `kind`, so an attacker cannot bypass audit immutability by changing `kind` away from `"audit"`.
+        if let Some(ex) = existing
+            && (ex.kind() == Some("audit") || kind == "audit")
+        {
+            let admin_unsealed = caller_tier == "admin"
+                && !ex.sealed
+                && ex.has_tag(AUDIT_UNSEALED_KEY, AUDIT_UNSEALED_VAL);
+            if !admin_unsealed {
+                return Err(errno::ERR_PERM);
+            }
+        }
+
         match kind {
             "config" => {
                 let caller_schema = caller_tags
@@ -573,15 +586,28 @@ pub fn stamp_auto_metadata(
         return Err(errno::ERR_INVAL);
     }
 
-    let (sniffed_kind, sniffed_format) = sniff_kind_and_format(data);
-
     let explicit_kind = caller_tags
         .iter()
         .rev()
         .find(|(k, _)| *k == "kind")
-        .map(|(_, v)| *v);
+        .map(|(_, v)| *v)
+        .filter(|v| !v.is_empty());
+    let explicit_format = caller_tags
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == "format")
+        .map(|(_, v)| *v)
+        .filter(|v| !v.is_empty());
+
+    // Only run full-payload magic/JSON/UTF-8 sniffing if the caller omitted `kind` or `format`.
+    let sniffed = if explicit_kind.is_none() || explicit_format.is_none() {
+        Some(sniff_kind_and_format(data))
+    } else {
+        None
+    };
+
     let kind = match explicit_kind {
-        Some("") | None => sniffed_kind,
+        None => sniffed.unwrap().0,
         Some(k) => {
             if !is_valid_kind(k) {
                 return Err(errno::ERR_INVAL);
@@ -590,13 +616,8 @@ pub fn stamp_auto_metadata(
         }
     };
 
-    let explicit_format = caller_tags
-        .iter()
-        .rev()
-        .find(|(k, _)| *k == "format")
-        .map(|(_, v)| *v);
     let format_val = match explicit_format {
-        Some("") | None => sniffed_format,
+        None => sniffed.unwrap().1,
         Some(f) => {
             if !is_valid_kind(f) {
                 return Err(errno::ERR_INVAL);

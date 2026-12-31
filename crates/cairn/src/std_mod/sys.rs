@@ -446,3 +446,14 @@ pub fn revoke_domain(cap_id: cairn_abi::CapId) -> Result<u64> {
         Ok(proc.revoke_domain(&mut rt.sys, cap_id)?)
     })
 }
+
+/// Request a clean OS power-off (`proc_op::SHUTDOWN`; requires `sys` capability).
+pub fn shutdown(exit_code: u32) -> Result<()> {
+    try_with_runtime(|rt| {
+        let proc = rt
+            .proc
+            .as_mut()
+            .ok_or(Error::NotAvailable("proc channel"))?;
+        Ok(proc.shutdown(&mut rt.sys, exit_code)?)
+    })
+}

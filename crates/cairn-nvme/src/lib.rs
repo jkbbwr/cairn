@@ -419,7 +419,7 @@ mod tests {
         bar.0[REG_CAP..REG_CAP + 4].copy_from_slice(&(cap_val as u32).to_le_bytes());
         bar.0[REG_CAP + 4..REG_CAP + 8].copy_from_slice(&((cap_val >> 32) as u32).to_le_bytes());
         bar.0[REG_VS..REG_VS + 4].copy_from_slice(&0x0001_0400u32.to_le_bytes());
-        // Start with controller enabled (CC.EN=1, CSTS.RDY=1) to verify disable->enable path!
+        // Start with controller enabled (CC.EN=1, CSTS.RDY=1) to verify disable->enable path.
         bar.0[REG_CC..REG_CC + 4].copy_from_slice(&1u32.to_le_bytes());
         bar.0[REG_CSTS..REG_CSTS + 4].copy_from_slice(&1u32.to_le_bytes());
 
@@ -651,7 +651,7 @@ mod tests {
                                                 rem,
                                             );
                                         } else {
-                                            // PRP2 points to a PRP List page!
+                                            // PRP2 points to a PRP List page.
                                             prp_list_cmd_count += 1;
                                             let list_ptr = iova_to_ptr(sqe.prp2) as *const u64;
                                             let mut idx = 0usize;
@@ -692,7 +692,7 @@ mod tests {
                                                 rem,
                                             );
                                         } else {
-                                            // PRP2 points to a PRP List page!
+                                            // PRP2 points to a PRP List page.
                                             prp_list_cmd_count += 1;
                                             let list_ptr = iova_to_ptr(sqe.prp2) as *const u64;
                                             let mut idx = 0usize;
@@ -768,7 +768,7 @@ mod tests {
             (flush_count, prp_list_cmd_count, trim_cmd_count, io_sq_created, io_cq_created)
         });
 
-        // Bring up NvmeDriver against the mock MMIO controller!
+        // Bring up NvmeDriver against the mock MMIO controller.
         let mut drv = unsafe {
             NvmeDriver::init_from_raw(
                 0,
@@ -801,7 +801,7 @@ mod tests {
             assert_eq!(b, ((i * 7 + 3) & 0xFF) as u8);
         }
 
-        // Write & read back multiple 512-byte sectors (exercises RMW on 4096B native LBA!).
+        // Write & read back multiple 512-byte sectors (exercises RMW on 4096B native LBA).
         let mut pat_a = [0u8; SECTOR_SIZE];
         let mut pat_b = [0u8; SECTOR_SIZE];
         for i in 0..SECTOR_SIZE {
@@ -819,7 +819,7 @@ mod tests {
             assert_eq!(dev.read_sector(expected_512, &mut sec0), Err(errno::ERR_INVAL));
             assert_eq!(dev.write_sector(expected_512, &pat_a), Err(errno::ERR_INVAL));
 
-            // Sector 0 must be untouched (critical check for 4096B RMW!).
+            // Sector 0 must be untouched (verifies 4096B RMW).
             let mut verify0 = [0u8; SECTOR_SIZE];
             dev.read_sector(0, &mut verify0).expect("re-read sector 0");
             assert_eq!(verify0, sec0);
@@ -833,7 +833,7 @@ mod tests {
             assert_eq!(verify9, pat_b);
         }
 
-        // Multi-block transfer spanning 16 pages (64 KiB -> single command via PRP1 + PRP List!)
+        // Multi-block transfer spanning 16 pages (64 KiB -> single command via PRP1 + PRP List)
         // when namespace is large enough; otherwise 2 pages (8 KiB).
         let transfer_bytes = if (nsze as usize) * native_lba_size >= 65536 + 2 * native_lba_size {
             65536
@@ -855,7 +855,7 @@ mod tests {
                 .expect("multi-page PRP read");
             assert_eq!(big_r, big_w);
 
-            // TRIM / Dataset Management Deallocate on the middle range of blocks!
+            // TRIM / Dataset Management Deallocate on the middle range of blocks.
             let trim_start = target_native_lba + 1;
             let trim_count = (blocks_n as u32).saturating_sub(2).max(1);
             drv.trim(trim_start, trim_count).expect("NVMe TRIM / DSM");
@@ -867,7 +867,7 @@ mod tests {
             let mut after_trim = vec![0xFFu8; transfer_bytes];
             drv.read_blocks(target_native_lba, &mut after_trim)
                 .expect("read after TRIM");
-            // First block untouched, trimmed middle blocks zeroed, trailing block untouched!
+            // First block untouched, trimmed middle blocks zeroed, trailing block untouched.
             assert_eq!(&after_trim[..native_lba_size], &big_w[..native_lba_size]);
             let trim_off = native_lba_size;
             let trim_end = trim_off + (trim_count as usize) * native_lba_size;

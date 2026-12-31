@@ -43,7 +43,7 @@ const SYS_CAP_SEND_UD_TAG: u64 = 0x6176_0000_0000_0000;
 pub mod audio_rights {
     /// Authority to open and write playback streams or trigger built-in tones.
     pub const PLAY: u32 = 1 << 0;
-    /// Authority to open and read microphone capture streams (separate from PLAY!).
+    /// Authority to open and read microphone capture streams (separate from PLAY).
     pub const CAPTURE: u32 = 1 << 1;
     /// Authority to adjust master volume/mute and inspect all streams.
     pub const MIXER_CTRL: u32 = 1 << 2;
@@ -421,12 +421,11 @@ impl AudioRouter {
                     srv.reply_error_detail(sqe.user_data, AUDIO_RESP_SLOT_IDX, &detail)
                 } else {
                     let sid = sqe.args[0] as StreamId;
-                    let data = srv
+                    match srv
                         .slab()
                         .slot_slice(sqe.slot_idx, sqe.slab_offset, sqe.len)
-                        .map(<[u8]>::to_vec);
-                    match data {
-                        Some(bytes) => match self.mixer.write_playback(owner_slot, sid, &bytes) {
+                    {
+                        Some(bytes) => match self.mixer.write_playback(owner_slot, sid, bytes) {
                             Ok(n) => Cqe::simple(sqe.user_data, n as i64, 0),
                             Err(e) => Cqe::simple(sqe.user_data, e, 0),
                         },
@@ -1212,7 +1211,7 @@ mod tests {
         let acq = AudioRouter::prepare_sqe(&sqe, &slab_copy, srv.inflight_mut());
         assert_eq!(acq, errno::OK);
 
-        // Client channel has PLAY-only rights (`audio_rights::PLAY`), tries Capture!
+        // Client channel has PLAY-only rights (`audio_rights::PLAY`), tries Capture.
         let act = router.handle_sqe(&mut srv, &sqe, acq, 1, audio_rights::PLAY, hw);
         let ServerAction::Reply(cqe) = act else {
             panic!("expected Reply");

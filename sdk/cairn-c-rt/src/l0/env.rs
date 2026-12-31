@@ -364,6 +364,72 @@ pub unsafe extern "C" fn cairn_env_remove(key_ptr: *const c_char, key_len: usize
     })
 }
 
+/// Writes all active scoped environment variables (`LaunchBlock` string props merged with
+/// the in-process overlay) into `out_buf[0..out_cap]` as NUL-terminated `"KEY=VAL\0"` entries.
+/// Passing `out_buf == NULL` and `out_cap == 0` queries the required byte length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cairn_env_list(out_buf: *mut u8, out_cap: usize) -> i64 {
+    if out_buf.is_null() && out_cap != 0 {
+        return errno::ERR_INVAL;
+    }
+    let out = if out_buf.is_null() {
+        &mut [][..]
+    } else {
+        unsafe { slice::from_raw_parts_mut(out_buf, out_cap) }
+    };
+
+    let mut pos = 0usize;
+    let mut total = 0usize;
+    let mut emit_pair = |k: &[u8], v: &[u8]| {
+        let need = k.len() + 1 + v.len() + 1;
+        total += need;
+        if !out.is_empty() && pos + need <= out.len() {
+            out[pos..pos + k.len()].copy_from_slice(k);
+            pos += k.len();
+            out[pos] = b'=';
+            pos += 1;
+            out[pos..pos + v.len()].copy_from_slice(v);
+            pos += v.len();
+            out[pos] = 0;
+            pos += 1;
+        }
+    };
+
+    ENV_OVERLAY.with_lock(|ov| {
+        RUNTIME.with_lock(|slot| {
+            if let Some(state) = slot.as_ref() {
+                state.with_launch_view(|view| {
+                    let count = view.prop_count();
+                    for idx in 0..count {
+                        if let Some(prop) = view.prop(idx)
+                            && let LaunchPropValue::Str(val) = prop.value
+                        {
+                            let kb = prop.key.as_bytes();
+                            if ov.find_index(kb).is_none() {
+                                emit_pair(kb, val.as_bytes());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for slot in &ov.entries {
+            if slot.state == ENV_SLOT_SET {
+                emit_pair(slot.key_bytes(), slot.val_bytes());
+            }
+        }
+    });
+
+    if out_buf.is_null() {
+        total as i64
+    } else if total > out_cap {
+        errno::ERR_OVERFLOW
+    } else {
+        pos as i64
+    }
+}
+
 /// Returns wall-clock UTC Unix timestamp in seconds read from the platform hardware RTC
 /// via `OP_SYS_INFO(4)` (or `0` if uninitialized / unavailable).
 #[unsafe(no_mangle)]

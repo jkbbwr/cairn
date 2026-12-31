@@ -196,7 +196,7 @@ pub mod fb_op {
 
     /// Supervisor-only: publish packed [`FbDomainRecord`](super::FbDomainRecord) telemetry
     /// snapshots in shared `BufferSlab` slot 0 for authorized `System`-tier GUI monitors
-    /// (`top --gui`).
+    /// (`gtop`).
     ///
     /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const PUBLISH_DOMAINS: u16 = 21;
@@ -241,6 +241,25 @@ pub mod fb_op {
     ///
     /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
     pub const SURFACE_SET_TITLE: u16 = 26;
+
+    /// Supervisor-only: publish the current count of pending SAK Inbox permission requests
+    /// (`args[0] = pending_count as u64`) so the compositor top bar lights up an amber
+    /// `[SAK: N]` badge (clickable to enter SAK).
+    ///
+    /// Completion: `Cqe::simple(ud, OK, 0)`.
+    pub const PUBLISH_SAK_INBOX_COUNT: u16 = 27;
+
+    /// Supervisor-only: post a transient desktop toast notification (`args[0] = accent_rgb`,
+    /// slot 0 payload = `title: str16, body: str16`).
+    ///
+    /// Completion: `Cqe::slab(ud, OK, 0, slab_slot, slab_gen, slot_idx, 0)`.
+    pub const POST_TOAST: u16 = 28;
+
+    /// Supervisor-only: read a chunk of the pending PNG screenshot captured by `Super+Shift+S`:
+    /// - `args[0] = byte_offset`, `args[1] = max_len` (writes into slot 0).
+    ///
+    /// Completion: `Cqe::slab(ud, bytes_written as i64, 0, slab_slot, slab_gen, slot_idx, total_bytes)`.
+    pub const READ_SCREENSHOT: u16 = 29;
 }
 
 /// Action discriminants for dynamic Start Menu entries published via [`fb_op::PUBLISH_LAUNCHER`].
@@ -325,14 +344,16 @@ pub mod fb_spawn_app {
     pub const NONE: u32 = 0;
     /// Spawn an independent graphical terminal emulator (`term`).
     pub const TERM: u32 = 1;
-    /// Spawn an independent graphical live system monitor (`top --gui`).
+    /// Spawn an independent graphical live system monitor (`gtop`).
     pub const MONITOR: u32 = 2;
-    /// Spawn an independent graphical analog/digital clock & stopwatch widget (`clock --gui`).
+    /// Spawn an independent graphical analog/digital clock & stopwatch widget (`gclock`).
     pub const CLOCK: u32 = 3;
     /// Spawn an independent graphical 4-channel MIDI/chiptune tracker (`tracker`).
     pub const TRACKER: u32 = 4;
     /// Supervisor-only trusted-path SAK Admin Terminal (`term --sak` at `TrustTier::System`).
     pub const SAK_ADMIN: u32 = 5;
+    /// Notification to `init` that `fb-svc` captured a PNG screenshot (`fb_op::READ_SCREENSHOT`).
+    pub const SCREENSHOT: u32 = 6;
     /// Spawn a GUI application resolved dynamically by UTF-8 name in slab slot 0.
     pub const BY_NAME: u32 = 0xFFFF;
 }
@@ -929,6 +950,12 @@ pub struct FbServiceClient {
 }
 
 impl FbServiceClient {
+    /// Returns the shared `BufferSlab` backing this supervisor/client channel.
+    #[inline]
+    pub fn slab(&self) -> &SlabView {
+        self.rpc.slab()
+    }
+
     /// Creates a new [`FbServiceClient`] over an established peer SPSC ring, shared
     /// `BufferSlab`, and peer wakeup `Doorbell` capability.
     pub fn new(ring: RingProducer, slab: SlabView, doorbell: CapId) -> Self {
@@ -1721,6 +1748,121 @@ impl FbServiceClient {
         Ok(())
     }
 
+    /// Supervisor-only: publishes the current pending SAK Inbox count so the top bar
+    /// displays an unspoofable amber `[SAK: N]` pill (`fb_op::PUBLISH_SAK_INBOX_COUNT`).
+    pub fn publish_sak_inbox_count(
+        &mut self,
+        sys: &mut SystemRing,
+        pending_count: u32,
+    ) -> Result<(), i64> {
+        let ud = self.rpc.next_user_data();
+        let cqe = self.rpc.submit_sqe(
+            sys,
+            Sqe {
+                opcode: fb_op::PUBLISH_SAK_INBOX_COUNT,
+                user_data: ud,
+                args: [pending_count as u64, 0, 0, 0],
+                ..Sqe::default()
+            },
+        )?;
+        if cqe.result < 0 {
+            Err(cqe.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Supervisor-only: pushes a transient desktop toast notification (`fb_op::POST_TOAST`).
+    #[cfg(feature = "alloc")]
+    pub fn post_toast(
+        &mut self,
+        sys: &mut SystemRing,
+        title: &str,
+        body: &str,
+        accent_rgb: u32,
+    ) -> Result<(), i64> {
+        let mut buf = [0u8; 512];
+        let mut w = WireWriter::new(&mut buf);
+        if !w.write_str16(title) || !w.write_str16(body) {
+            return Err(errno::ERR_INVAL);
+        }
+        let len = w.finish();
+        if !self.rpc.slab_mut().write_from(
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            &buf[..len],
+        ) {
+            return Err(errno::ERR_INVAL);
+        }
+        let ud = self.rpc.next_user_data();
+        let sqe = self.rpc.slab_sqe(
+            fb_op::POST_TOAST,
+            ud,
+            DEFAULT_IO_SLOT_IDX,
+            DEFAULT_IO_SLAB_OFFSET,
+            len as u32,
+            [accent_rgb as u64, 0, 0, 0],
+        );
+        let cqe = self.rpc.submit_sqe(sys, sqe)?;
+        if cqe.result < 0 {
+            return Err(cqe.result);
+        }
+        self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+        Ok(())
+    }
+
+    /// Supervisor-only: drains the pending PNG screenshot captured by `Super+Shift+S`
+    /// in slab-sized chunks via [`fb_op::READ_SCREENSHOT`].
+    #[cfg(feature = "alloc")]
+    pub fn read_screenshot(&mut self, sys: &mut SystemRing) -> Result<alloc::vec::Vec<u8>, i64> {
+        let chunk_max = self.rpc.slab().slot_size() as usize;
+        if chunk_max == 0 {
+            return Err(errno::ERR_INVAL);
+        }
+        let mut out = alloc::vec::Vec::new();
+        let mut offset: usize = 0;
+        let mut tmp = alloc::vec![0u8; chunk_max];
+        loop {
+            let ud = self.rpc.next_user_data();
+            let sqe = self.rpc.slab_sqe(
+                fb_op::READ_SCREENSHOT,
+                ud,
+                DEFAULT_IO_SLOT_IDX,
+                DEFAULT_IO_SLAB_OFFSET,
+                chunk_max as u32,
+                [offset as u64, chunk_max as u64, 0, 0],
+            );
+            let cqe = self.rpc.submit_sqe(sys, sqe)?;
+            if cqe.result < 0 {
+                return Err(cqe.result);
+            }
+            self.rpc.verify_slab_cqe(&cqe, DEFAULT_IO_SLOT_IDX)?;
+            let got = (cqe.result as usize).min(chunk_max);
+            let total = cqe.slab_extra() as usize;
+            if total == 0 {
+                return Err(errno::ERR_INVAL);
+            }
+            if out.capacity() < total {
+                out.reserve(total - out.len());
+            }
+            if got > 0 {
+                if !self.rpc.slab().read_into(
+                    DEFAULT_IO_SLOT_IDX,
+                    DEFAULT_IO_SLAB_OFFSET,
+                    &mut tmp[..got],
+                ) {
+                    return Err(errno::ERR_INVAL);
+                }
+                out.extend_from_slice(&tmp[..got]);
+                offset += got;
+            }
+            if offset >= total || got == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Supervisor-only: publishes domain telemetry snapshots in shared `BufferSlab` slot 0
     /// via [`fb_op::PUBLISH_DOMAINS`].
     pub fn publish_domains(
@@ -2398,7 +2540,7 @@ mod tests {
             .surface_present(&mut client_sys, s1, 8, 16, 120, 32)
             .expect("surface_present");
 
-        // Surface 2 is currently focused; polling input as unfocused surface 1 must return 0!
+        // Surface 2 is currently focused; polling input as unfocused surface 1 must return 0.
         let mut ev_buf = [FbInputEvent::default(); 4];
         assert_eq!(
             client.poll_input(&mut client_sys, s1, &mut ev_buf).expect("poll unfocused"),

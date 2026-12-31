@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Cairn OS Level-1 `#![no_std]` + `alloc` userspace POSIX compatibility shim.
 //!
-//! 100% userspace with zero Ring-0 POSIX state: every POSIX `fd` maps to a per-domain
+//! Userspace-only with no Ring-0 POSIX state: every POSIX `fd` maps to a per-domain
 //! local handle table backed by delegated Cairn capabilities (`PosixMount`, `PosixClock`,
 //! in-domain pipes, console streams, and tracked anonymous memory regions).
 
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(&out[..n], b"inside");
         env.close(ok_fd).unwrap();
 
-        // Attempting to escape dirfd via `..` or absolute path fails with EACCES!
+        // Attempting to escape dirfd via `..` or absolute path fails with EACCES.
         assert_eq!(env.openat(dirfd, "../secret.txt", O_RDONLY, 0), Err(EACCES));
         assert_eq!(
             env.openat(dirfd, "nested/../../secret.txt", O_RDONLY, 0),

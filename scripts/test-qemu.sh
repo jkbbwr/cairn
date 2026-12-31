@@ -105,7 +105,7 @@ run_arch() {
     echo "[cairn-test] Building & testing arch=$ARCH ($TARGET, profile=$CAIRN_PROFILE)"
     echo "============================================================"
 
-    RUSTFLAGS="-C relocation-model=pic" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
+    RUSTFLAGS="-C relocation-model=pic -C force-frame-pointers=yes" cargo build --manifest-path "$ROOT_DIR/Cargo.toml" "${CARGO_PROFILE_ARGS[@]}" -p cairn-kernel -p cairn-init -p cairn-ping -p cairn-pong -p cairn-fault-probe -p cairn-virtio-blk -p cairn-blk-svc -p cairn-fs-svc -p cairn-tty-svc -p cairn-net-svc -p cairn-smp-probe -p cairn-broker-svc -p cairn-dmesg -p cairn-top -p cairn-lspci -p cairn-edit -p cairn-httpd -p cairn-sshd -p cairn-sh-bin -p cairn-stone -p cairn-store-svc -p cairn-vault-svc -p cairn-pty-svc -p cairn-usb-svc -p cairn-hid-svc -p cairn-fb-svc -p cairn-audio-svc -p cairn-play -p cairn-time-svc -p cairn-log-svc -p cairn-session-svc -p cairn-crash-svc -p cairn-dns-svc -p cairn-dev-svc -p cairn-ssh-bin -p cairn-curl -p cairn-nc -p cairn-dig -p cairn-tar -p cairn-hexdump -p cairn-term -p cairn-linux-emu -p cairn-bench --target "$TARGET"
     "$ROOT_DIR/scripts/build-sdk-examples.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-micropython.sh" "$ARCH"
     "$ROOT_DIR/scripts/build-linux-guest.sh" "$ARCH"
@@ -176,13 +176,15 @@ run_arch() {
     cp "$BIN_DIR/linux-emu" "$INITRD_STAGE/linux-emu"
     cp "$BIN_DIR/bench" "$INITRD_STAGE/bench"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-c.elf" "$INITRD_STAGE/hello-c"
+    cp "$ROOT_DIR/build/sdk-bins-$ARCH/ipc-ping.elf" "$INITRD_STAGE/ipc-ping"
+    cp "$ROOT_DIR/build/sdk-bins-$ARCH/ipc-pong.elf" "$INITRD_STAGE/ipc-pong"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-cpp.elf" "$INITRD_STAGE/hello-cpp"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/hello-zig.elf" "$INITRD_STAGE/hello-zig"
     cp "$ROOT_DIR/build/sdk-bins-$ARCH/python.elf" "$INITRD_STAGE/python"
     cp "$ROOT_DIR/build/linux-guest-$ARCH/hello-linux.elf" "$INITRD_STAGE/hello-linux"
 
-    # Stage signed .stone repository artifacts (no bare sqlite3/qjs/git/tcc/trace ELFs in initrd!)
-    # for live QEMU dogfooding test #30 (`stone_repo_dogfood_and_ports`).
+    # Stage signed .stone repository artifacts (no bare port ELFs in initrd)
+    # for `stone_repo_dogfood_and_ports`.
     mkdir -p "$INITRD_STAGE/stone-repo"
     for f in index.stone repo.pub sqlite3.stone qjs.stone git.stone tcc.stone trace.stone; do
         cp "$ROOT_DIR/build/stone-repo-$ARCH/$f" "$INITRD_STAGE/stone-repo/$f"
@@ -305,24 +307,17 @@ EOF
             ;;
     esac
 
-    set +e
-    "${QEMU_CMD[@]}" 2>&1 | tee "$LOG_FILE"
-    local QEMU_RC="${PIPESTATUS[0]}"
-    set -e
-
-    if ! grep -q "\[TEST-SUMMARY\]" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): missing [TEST-SUMMARY] in serial output (qemu rc=$QEMU_RC)" >&2
-        return 1
-    fi
-    if grep -q "\[TEST\].*FAIL" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): one or more userspace tests failed" >&2
-        return 1
-    fi
-    if ! grep -q "\[TEST-SUMMARY\] passed=31 failed=0 skipped=0" "$LOG_FILE"; then
-        echo "[cairn-test] FAIL ($ARCH): expected passed=31 failed=0 skipped=0 (full SMP-4 + IOMMU + fs-svc + net-svc + vault/pty/usb/hid/audio + time/log/session/crash/dns/dev + multi-lang + MicroPython + User sh + Two-Stage Store + Stone Repo Dogfood)" >&2
-        return 1
-    fi
-    echo "[cairn-test] PASS ($ARCH): $(grep '\[TEST-SUMMARY\]' "$LOG_FILE" | tail -n 1)"
+    python3 "$ROOT_DIR/scripts/cairn-test-harness.py" \
+        --mode suite \
+        --arch "$ARCH" \
+        --label "$ARCH" \
+        --log "$LOG_FILE" \
+        --json "$ROOT_DIR/build/test-report-$ARCH.json" \
+        --junit "$ROOT_DIR/build/test-report-$ARCH.xml" \
+        --timeout "${CAIRN_TEST_TIMEOUT:-240}" \
+        --idle-timeout "${CAIRN_TEST_IDLE_TIMEOUT:-60}" \
+        --min-passed 31 \
+        -- "${QEMU_CMD[@]}"
 }
 
 if [[ "$MODE" == "all" ]]; then

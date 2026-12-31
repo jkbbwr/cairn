@@ -1,4 +1,4 @@
-//! Pure `#![no_std]` + `alloc` read/write FAT32 filesystem driver over [`BlockDevice`].
+//! `#![no_std]` + `alloc` read/write FAT32 filesystem driver over [`BlockDevice`].
 //!
 //! Features:
 //! - Strict FAT32 BIOS Parameter Block (BPB) parser and validator (superfloppy & MBR).
@@ -7,7 +7,7 @@
 //!   with automatic collision-free numeric tail (`~1`, `~2`, ...) synthesis.
 //! - Complete file & directory operations: `list_dir`, `stat`, `read_file`, `write_file`,
 //!   `mkdir`, `remove`, `rename`, and `sync` (including FSInfo updates).
-//! - Implements [`MountFs`] for seamless mounting into [`crate::vfs::MountTable`].
+//! - Implements [`MountFs`] for mounting into [`crate::vfs::MountTable`].
 
 use alloc::string::{String, ToString};
 use alloc::vec;

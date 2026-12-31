@@ -123,7 +123,7 @@ fn print_help() {
     println!("  stone repo list                         List configured repositories & cache state");
     println!("  stone update [repo] [--insecure]        Sync & Ed25519-verify repo index.stone");
     println!("  stone search [query]                    Search cached verified repo indexes");
-    println!("  stone install <pkg|file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]");
+    println!("  stone install <pkg|file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build] [--no-wait]");
     println!("                                          Install binary, SDK, or build -src from source");
     println!("  stone build <dir> [--yes] [--seal] [--insecure]");
     println!("                                          Compile & install a directory with STONEBUILD");
@@ -1599,6 +1599,83 @@ fn build_multi_meta_receipt(raw_bundle: &[u8], bundle: &StoneBundle<'_>) -> Resu
     Ok(meta)
 }
 
+/// Returns `Some(caps_spec)` if a binary package manifest declares capabilities beyond
+/// `ProcCaps::DEFAULT_USER` (e.g. `proc`/`proc_spawn`, `sys`/`sys_inspect`, or
+/// `tier=system`/`launch_tier=system` in tags), requiring a signed SAK launch attestation.
+#[forbid(unsafe_code)]
+fn extra_caps_needing_attestation(manifest: &StoneManifest) -> Option<String> {
+    if manifest.kind != PackageKind::Bin {
+        return None;
+    }
+    let mut has_extra = false;
+    let mut tokens: Vec<&str> = Vec::new();
+    for raw in manifest.caps.split(',') {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        tokens.push(tok);
+        if !matches!(
+            tok,
+            "none"
+                | "stdio"
+                | "gui"
+                | "audio"
+                | "fs"
+                | "fs:r"
+                | "fs:w"
+                | "fs:rw"
+                | "fs_read"
+                | "fs_write"
+                | "store"
+                | "store:r"
+                | "store:w"
+                | "store:rw"
+                | "store_read"
+                | "store_write"
+                | "net"
+        ) {
+            has_extra = true;
+        }
+    }
+    let declares_system_tier = manifest.tags.iter().any(|(k, v)| {
+        (k == "tier" || k == "launch_tier") && v.eq_ignore_ascii_case("system")
+    });
+    if declares_system_tier {
+        has_extra = true;
+        if !tokens.iter().any(|t| matches!(*t, "sys" | "sys_inspect")) {
+            tokens.push("sys");
+        }
+    }
+    if !has_extra {
+        return None;
+    }
+    Some(tokens.join(","))
+}
+
+/// Submits a non-blocking, non-elevated `ATTEST_BINARY` request to `init`'s SAK Inbox
+/// (lighting up `[SAK: N]`) and prints instructions for interactive SAK review.
+#[forbid(unsafe_code)]
+fn submit_sak_attestation_request(target: &str, caps_spec: &str, bin_sha256: &[u8; 32]) {
+    let sha_full = hex_encode(bin_sha256);
+    let sha_short = short_hex(&sha_full, 12);
+    match cairn::perm::request_attestation(target, caps_spec, bin_sha256) {
+        Ok((req_id, _state)) => {
+            println!(
+                "  {YELLOW}sak:{RESET}       attestation #{req_id} queued for '{target}' (caps={caps_spec}, sha256:{sha_short})"
+            );
+            println!(
+                "             review & approve in SAK: Ctrl+] -> inbox -> approve {req_id}"
+            );
+        }
+        Err(err) => {
+            println!(
+                "  {YELLOW}sak:{RESET}       attestation request for '{target}' (caps={caps_spec}) skipped ({err}); grant manually in SAK: Ctrl+] -> capset {target} {caps_spec}"
+            );
+        }
+    }
+}
+
 #[forbid(unsafe_code)]
 fn install_verified_bundle(
     raw_bundle: &[u8],
@@ -1610,7 +1687,7 @@ fn install_verified_bundle(
     pubkey_hex: &str,
     seal_active: bool,
     sdk_journal: &mut SdkFsJournal,
-) -> Result<()> {
+) -> Result<Option<[u8; 32]>> {
     let prefix_len = STONE_HEADER_LEN + (bundle.manifest_len as usize);
     let bundle_sha_hex = hex_encode(&sha256(raw_bundle));
 
@@ -1660,10 +1737,10 @@ fn install_verified_bundle(
             store::seal(meta_obj)?;
             store::seal(bin_obj)?;
         }
-        return Ok(());
+        return Ok(None);
     }
 
-    // Multi-object binary bundle (e.g. `doom.stone` containing `doom` + `DOOM.wad`).
+    // Multi-object binary bundle containing an executable and package assets.
     if bundle.is_multi_object() {
         let entries = bundle.parse_entries().map_err(Error::msg)?;
         let meta_bytes = build_multi_meta_receipt(raw_bundle, bundle)?;
@@ -1677,7 +1754,8 @@ fn install_verified_bundle(
             })
             .ok_or_else(|| Error::msg("multi-object bin bundle missing primary binary entry"))?;
 
-        let bin_digest_hex = hex_encode(&sha256(primary_bin.data));
+        let bin_sha256 = sha256(primary_bin.data);
+        let bin_digest_hex = hex_encode(&bin_sha256);
         let actual_blob = write_sealed_blob(
             blob_obj,
             primary_bin.data,
@@ -1759,10 +1837,11 @@ fn install_verified_bundle(
             store::seal(meta_obj)?;
             store::seal(bin_obj)?;
         }
-        return Ok(());
+        return Ok(Some(bin_sha256));
     }
 
-    // Legacy / single-object binary bundle: 100% backwards compatible.
+    // Single-object binary bundle.
+    let bin_sha256 = sha256(bundle.payload);
     let actual_blob = write_sealed_blob(
         blob_obj,
         bundle.payload,
@@ -1812,7 +1891,7 @@ fn install_verified_bundle(
         store::seal(bin_obj)?;
     }
 
-    Ok(())
+    Ok(Some(bin_sha256))
 }
 
 // ============================================================================
@@ -2375,6 +2454,21 @@ fn cmd_update(args: &[String]) -> Result<()> {
         let idx_obj = repo_index_obj_name(&r.name);
         let existed = find_store_obj(&idx_obj)?.is_some();
 
+        // Enforce monotonic index timestamps against replay/rollback attacks.
+        if existed
+            && let Ok(cached_raw) = store::get(&idx_obj)
+            && let Ok(cached_text) = core::str::from_utf8(&cached_raw)
+            && let Ok(cached_idx) = StoneRepoIndex::parse(cached_text)
+            && index.generated_unix < cached_idx.generated_unix
+        {
+            println!(
+                "{BOLD_RED}stone update:{RESET} repo '{}' rollback detected (index generated_unix={} < cached {})",
+                r.name, index.generated_unix, cached_idx.generated_unix
+            );
+            failures += 1;
+            continue;
+        }
+
         store::put(&idx_obj, &raw).map_err(|e| {
             Error::exit_with(
                 1,
@@ -2529,6 +2623,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
             "--yes" | "-y" => assume_yes = true,
             "--insecure" | "-k" => insecure = true,
             "--no-build" => no_build = true,
+            "--no-wait" => {}
             "--reinstall" | "--force" | "-f" => reinstall = true,
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
@@ -2540,7 +2635,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
                 if target_arg.is_some() {
                     return Err(Error::exit_with(
                         1,
-                        "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]",
+                        "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build] [--no-wait]",
                     ));
                 }
                 target_arg = Some(other);
@@ -2551,7 +2646,7 @@ fn cmd_install(args: &[String]) -> Result<()> {
     let Some(target) = target_arg else {
         return Err(Error::exit_with(
             1,
-            "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build]",
+            "usage: stone install <pkg_or_file.stone> [--yes] [--reinstall] [--seal] [--insecure] [--no-build] [--no-wait]",
         ));
     };
 
@@ -2570,6 +2665,7 @@ struct AppliedSummary {
     layer: String,
     payload_size: u64,
     signer_label: String,
+    pending_attestation: Option<(String, [u8; 32])>,
 }
 
 struct VerifiedPlanBundle<'a> {
@@ -2586,10 +2682,9 @@ fn apply_planned_installs(
     insecure: bool,
     cmd_label: &str,
 ) -> Result<Vec<AppliedSummary>> {
-    let trusted_pubkeys: Vec<[u8; 32]> = trusted.iter().map(|k| k.pubkey).collect();
     let mut installed_now: BTreeSet<String> = load_installed_packages()?.into_keys().collect();
 
-    // Phase 1: Fetch, size-check, SHA-256 check, parse, and Ed25519-verify ALL planned
+    // Fetch, size-check, SHA-256 check, parse, and Ed25519-verify all planned
     // bundles before mutating either `/ext4/sdk` or `cairn-store`.
     let mut verified: Vec<VerifiedPlanBundle<'_>> = Vec::with_capacity(plan.len());
     for item in plan {
@@ -2638,7 +2733,8 @@ fn apply_planned_installs(
         validate_ident("package name", &bundle.manifest.name)?;
         validate_ident("version", &bundle.manifest.version)?;
 
-        if let Err(msg) = bundle.verify(&trusted_pubkeys) {
+        let allowed_pubkeys = allowed_pubkeys_for_repo(repo, trusted, cmd_label)?;
+        if let Err(msg) = bundle.verify(&allowed_pubkeys) {
             return Err(Error::exit_with(
                 1,
                 format!(
@@ -2670,7 +2766,7 @@ fn apply_planned_installs(
         });
     }
 
-    // Phase 2: Commit all verified bundles, rolling back any `/ext4/sdk` filesystem mutations
+    // Commit all verified bundles, rolling back any `/ext4/sdk` filesystem mutations
     // if any commit step fails (the caller rolls back the `cairn-store` CoW snapshot).
     let mut sdk_journal = SdkFsJournal::new();
     let mut summaries = Vec::with_capacity(verified.len());
@@ -2688,7 +2784,7 @@ fn apply_planned_installs(
             let digest_hex = hex_encode(&bundle.sha256_digest);
             let pubkey_hex = hex_encode(&bundle.publisher_pubkey);
 
-            install_verified_bundle(
+            let installed_bin_sha256 = install_verified_bundle(
                 &vb.raw,
                 &bundle,
                 &blob_obj,
@@ -2700,6 +2796,11 @@ fn apply_planned_installs(
                 &mut sdk_journal,
             )?;
 
+            let pending_attestation = installed_bin_sha256.and_then(|bin_sha| {
+                extra_caps_needing_attestation(&bundle.manifest)
+                    .map(|caps_spec| (caps_spec, bin_sha))
+            });
+
             summaries.push(AppliedSummary {
                 pkg: pkg_name.clone(),
                 previous_version: vb.item.previous_version.clone(),
@@ -2708,6 +2809,7 @@ fn apply_planned_installs(
                 layer: String::from(bundle.layer_str()),
                 payload_size: bundle.payload.len() as u64,
                 signer_label: vb.signer_label.clone(),
+                pending_attestation,
             });
         }
         Ok(())
@@ -2759,6 +2861,9 @@ fn execute_atomic_plan(
                     format_human_size(s.payload_size),
                     s.signer_label
                 );
+                if let Some((caps_spec, bin_sha256)) = &s.pending_attestation {
+                    submit_sak_attestation_request(&s.pkg, caps_spec, bin_sha256);
+                }
             }
             Ok(())
         }
@@ -2808,7 +2913,7 @@ fn install_from_repo(
 
     let candidates = best_candidates(&loaded, current_arch());
 
-    // Paru-style `-src` source package workflow!
+    // Source package (`-src`) build and install workflow.
     if let Some(cand) = candidates.get(pkg_name)
         && cand.entry.kind == "src"
     {
@@ -3043,7 +3148,7 @@ fn ensure_makedepends(
         return Ok(());
     }
 
-    // Resolve & auto-install missing build dependencies from synced repos (paru-style).
+    // Resolve and auto-install missing build dependencies from synced repos.
     let (owned_trusted, owned_cands);
     let (trusted, candidates) = match repo_ctx {
         Some((t, c)) => (t, c),
@@ -3143,8 +3248,8 @@ fn handle_verified_src_bundle(
 fn run_tcc_step(work_dir: &str, args: &[String], step_label: &str) -> Result<()> {
     let mut cmd = process::Command::new("tcc");
     if args.len() > TCC_MAX_DIRECT_ARGS {
-        // TinyCC natively supports `@listfile` response files, cleanly bypassing Cairn's
-        // 16-argument launch limit for multi-file links like DOOM.
+        // TinyCC natively supports `@listfile` response files, bypassing Cairn's
+        // 16-argument launch limit for multi-file links.
         let rsp_path = format!("{}/build/tcc.rsp", work_dir.trim_end_matches('/'));
         let mut rsp_body = String::new();
         for a in args {
@@ -3435,6 +3540,7 @@ fn cmd_upgrade(args: &[String]) -> Result<()> {
             "--seal" => seal_active = true,
             "--no-seal" => seal_active = false,
             "--insecure" | "-k" => insecure = true,
+            "--no-wait" => {}
             "--reinstall" | "--force" | "-f" => reinstall = true,
             other if other.starts_with('-') => {
                 return Err(Error::exit_with(
@@ -3665,7 +3771,7 @@ fn install_direct_bundle(
     })?;
 
     let mut sdk_journal = SdkFsJournal::new();
-    if let Err(err) = install_verified_bundle(
+    let installed_bin_sha256 = match install_verified_bundle(
         &raw,
         &bundle,
         &blob_obj,
@@ -3676,21 +3782,24 @@ fn install_direct_bundle(
         seal_active,
         &mut sdk_journal,
     ) {
-        sdk_journal.rollback();
-        let rb_note = match store::rollback(&snap_label) {
-            Ok(()) => format!("rolled back cairn-store to '{snap_label}'"),
-            Err(rb_err) => format!("rollback to '{snap_label}' failed ({rb_err})"),
-        };
-        let hint = if err.errno() == Some(errno::ERR_PERM) {
-            " (target object is sealed immutable)"
-        } else {
-            ""
-        };
-        return Err(Error::exit_with(
-            1,
-            format!("{BOLD_RED}stone add:{RESET} install failed ({err}){hint}; {rb_note}"),
-        ));
-    }
+        Ok(sha) => sha,
+        Err(err) => {
+            sdk_journal.rollback();
+            let rb_note = match store::rollback(&snap_label) {
+                Ok(()) => format!("rolled back cairn-store to '{snap_label}'"),
+                Err(rb_err) => format!("rollback to '{snap_label}' failed ({rb_err})"),
+            };
+            let hint = if err.errno() == Some(errno::ERR_PERM) {
+                " (target object is sealed immutable)"
+            } else {
+                ""
+            };
+            return Err(Error::exit_with(
+                1,
+                format!("{BOLD_RED}stone add:{RESET} install failed ({err}){hint}; {rb_note}"),
+            ));
+        }
+    };
 
     let active_badge = if seal_active {
         format!("{BOLD_GREEN}[sealed]{RESET}")
@@ -3717,6 +3826,11 @@ fn install_direct_bundle(
         );
     }
     println!("  verified:  Ed25519 OK (trusted key '{signer_label}')");
+    if let Some(bin_sha256) = installed_bin_sha256
+        && let Some(caps_spec) = extra_caps_needing_attestation(&bundle.manifest)
+    {
+        submit_sak_attestation_request(bin_obj, &caps_spec, &bin_sha256);
+    }
     Ok(())
 }
 
@@ -4358,7 +4472,7 @@ fn cmd_rm(args: &[String]) -> Result<()> {
         )
     })?;
 
-    // Collect all unsealed store objects belonging to `pkg=<name>` (binary, assets like DOOM.wad,
+    // Collect all unsealed store objects belonging to `pkg=<name>` (binary, bundled assets,
     // metadata receipt `<name>-meta`, etc.). Sealed versioned blobs `<name>@<ver>` are skipped.
     let mut to_delete: Vec<String> = Vec::new();
     if let Some(ref obj) = primary_obj
@@ -4535,13 +4649,13 @@ mod tests {
 
             cmd_verify(&[String::from("doom")])?;
 
-            // Tampering bundled asset `DOOM.wad` must be caught by `stone verify`.
+            // Tampering a bundled asset must be caught by `stone verify`.
             store::put("DOOM.wad", b"IWAD-tampered")?;
             assert!(cmd_verify(&[String::from("doom")]).is_err());
             store::put("DOOM.wad", b"IWAD-mock-wad")?;
             cmd_verify(&[String::from("doom")])?;
 
-            // Tampering unsealed `blob` tag on `doom-meta` to a nonexistent blob must fail closed.
+            // Tampering the unsealed `blob` tag on the metadata receipt to a nonexistent blob must fail closed.
             let _ = store::tag("doom-meta", "blob", None);
             store::tag("doom-meta", "blob", Some("missing-blob"))?;
             assert!(cmd_verify(&[String::from("doom")]).is_err());
@@ -4549,7 +4663,7 @@ mod tests {
             store::tag("doom-meta", "blob", Some("doom@1.10"))?;
             cmd_verify(&[String::from("doom")])?;
 
-            // `stone rm doom` must remove BOTH `doom` and `DOOM.wad` + `doom-meta`.
+            // Removing a multi-object package must remove its binary, assets, and metadata receipt.
             cmd_rm(&[String::from("doom")])?;
             assert!(find_store_obj("doom")?.is_none());
             assert!(find_store_obj("DOOM.wad")?.is_none());
@@ -4766,5 +4880,93 @@ mod tests {
             Ok(())
         });
         res.expect("repo add auto-import pub file");
+    }
+
+    #[test]
+    fn extra_caps_attestation_submitted_non_blocking_on_install() {
+        let seed = [0x66u8; 32];
+        let elf_bytes = b"\x7fELF-priv-tool-payload";
+        let expected_sha = sha256(elf_bytes);
+
+        let priv_manifest = StoneManifest {
+            name: String::from("privtool"),
+            version: String::from("1.0.0"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("stdio,fs,store,net,proc"),
+            description: String::from("Tool needing proc_spawn"),
+            entry: String::from("privtool"),
+            depends: Vec::new(),
+            kind: PackageKind::Bin,
+            makedepends: Vec::new(),
+            tags: Vec::new(),
+        };
+        assert_eq!(
+            extra_caps_needing_attestation(&priv_manifest).as_deref(),
+            Some("stdio,fs,store,net,proc")
+        );
+
+        let default_manifest = StoneManifest {
+            name: String::from("plaintool"),
+            version: String::from("1.0.0"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("stdio,fs,store,net"),
+            description: String::from("Default-user tool"),
+            entry: String::from("plaintool"),
+            depends: Vec::new(),
+            kind: PackageKind::Bin,
+            makedepends: Vec::new(),
+            tags: Vec::new(),
+        };
+        assert_eq!(extra_caps_needing_attestation(&default_manifest), None);
+
+        let sys_tier_manifest = StoneManifest {
+            name: String::from("systool"),
+            version: String::from("1.0.0"),
+            arch: String::from("aarch64"),
+            layer: String::from("native"),
+            caps: String::from("stdio,fs"),
+            description: String::from("System-tier tool"),
+            entry: String::from("systool"),
+            depends: Vec::new(),
+            kind: PackageKind::Bin,
+            makedepends: Vec::new(),
+            tags: vec![(String::from("tier"), String::from("system"))],
+        };
+        assert_eq!(
+            extra_caps_needing_attestation(&sys_tier_manifest).as_deref(),
+            Some("stdio,fs,sys")
+        );
+
+        let priv_raw = StoneBundle::pack(&priv_manifest, 0, 0, elf_bytes, &seed).unwrap();
+        let plain_raw = StoneBundle::pack(&default_manifest, 0, 0, b"\x7fELF-plain", &seed).unwrap();
+
+        let host = MockHost::new()
+            .with_file("/host/privtool.stone", &priv_raw)
+            .with_file("/host/plaintool.stone", &plain_raw);
+        let (final_host, res) = with_mock_runtime(host, || -> Result<()> {
+            seed_trusted_key(&seed);
+
+            // Default-user package installs cleanly without submitting an attestation request.
+            cmd_install(&[String::from("/host/plaintool.stone"), String::from("--no-wait")])?;
+
+            // Extra-caps package installs cleanly (non-blocking) and submits ATTEST_BINARY.
+            cmd_install(&[String::from("/host/privtool.stone"), String::from("--no-wait")])?;
+            Ok(())
+        });
+        res.expect("install with attestation");
+
+        assert_eq!(final_host.perm_requests.len(), 1);
+        let req = &final_host.perm_requests[0];
+        assert_eq!(req.cap_kind, cairn::perm::cap::ATTEST_BINARY);
+        assert_eq!(req.scope, cairn::perm::scope::ONCE);
+        assert_eq!(req.target, "privtool");
+        assert_eq!(req.reason, "stdio,fs,store,net,proc");
+        assert_eq!(req.binary_sha256, expected_sha);
+
+        let out = final_host.stdout_str();
+        assert!(out.contains("attestation #1 queued for 'privtool'"));
+        assert!(out.contains("Ctrl+] -> inbox -> approve 1"));
     }
 }
